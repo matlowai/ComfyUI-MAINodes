@@ -1863,8 +1863,25 @@ class H3ExactRecover:
         return (images[torch.tensor(starts)].cpu(),)
 
 
-_TRUE_CLOCK = {"spans": None,   # armed per run; never left set (see _wrap)
-               "fine_bands": 0}  # leading temporal RoPE bands kept on the stock grid
+_TRUE_CLOCK = {"spans": None,    # armed per run; never left set (see _wrap)
+               "fine_bands": 0,  # leading temporal RoPE bands kept on the stock grid
+               "suppress": False}  # suppresses override while building reference-video blocks
+
+
+def _has_patch(fn, attr):
+    """Walk the wrapper chain (_h3_prev) to check if `attr` is already installed.
+
+    Checking only the outermost wrapper breaks when two patches wrap the same
+    method (e.g. H3TrueClock fine bands, then H3DyRoPE, then H3TrueClock again):
+    the outer wrapper hides the inner attribute and causes double-wrapping."""
+    cur = fn
+    seen = set()
+    while cur is not None and id(cur) not in seen:
+        if getattr(cur, attr, False):
+            return True
+        seen.add(id(cur))
+        cur = getattr(cur, "_h3_prev", None)
+    return False
 
 
 def _install_fine_band_patch():
@@ -1877,7 +1894,7 @@ def _install_fine_band_patch():
     lattice phase on the stock grid). Same gating as the other patches: a
     no-op unless armed by H3TrueClock's sampler, disarmed in a finally."""
     import comfy.ldm.minimax.model as _mm
-    if getattr(_mm.MiniMaxH3Model.rope_freqs, "_h3_fine_bands", False):
+    if _has_patch(_mm.MiniMaxH3Model.rope_freqs, "_h3_fine_bands"):
         return
     prev = _mm.MiniMaxH3Model.rope_freqs
 
@@ -1885,7 +1902,7 @@ def _install_fine_band_patch():
         angles = prev(self, position_ids, device)
         k = int(_TRUE_CLOCK.get("fine_bands") or 0)
         spans = _TRUE_CLOCK["spans"]
-        if k <= 0 or spans is None:
+        if k <= 0 or spans is None or _TRUE_CLOCK.get("suppress"):
             return angles
         n = len(spans)
         if int(position_ids.shape[0]) < n:
@@ -1912,6 +1929,7 @@ def _install_fine_band_patch():
         return out
 
     patched._h3_fine_bands = True
+    patched._h3_prev = prev
     _mm.MiniMaxH3Model.rope_freqs = patched
 
 
@@ -1923,21 +1941,66 @@ def _install_true_clock_patch():
     built in extra_conds BEFORE sampler.sample runs, so the override lives in
     module state, is armed at node-execution time and disarmed in a finally.
     We chain whatever is currently bound (so loading order with h3-motion-lab
-    does not matter and both warps compose) and guard on exact token count, so
-    reference-video blocks and any other call keep the stock grid."""
+    does not matter and both warps compose) and guard on exact token count.
+
+    Reference-video safety: when PackedLayout carries reference videos (`refs`),
+    `_video_t_spans` is suppressed while reference blocks are laid out so a
+    reference video with the same latent length as the target never inherits
+    the target's clock; only the final target `"video"` segment is retimed."""
     import comfy.ldm.minimax.model as _mm
-    if getattr(_mm._video_t_spans, "_h3_true_clock", False):
-        return
-    prev = _mm._video_t_spans
+    if not _has_patch(_mm._video_t_spans, "_h3_true_clock"):
+        prev = _mm._video_t_spans
 
-    def patched(n):
-        spans = _TRUE_CLOCK["spans"]
-        if spans is not None and len(spans) == n:   # exact-length guard
-            return list(spans)
-        return prev(n)
+        def patched(n):
+            spans = _TRUE_CLOCK["spans"]
+            if spans is not None and not _TRUE_CLOCK.get("suppress") and len(spans) == n:
+                return list(spans)
+            return prev(n)
 
-    patched._h3_true_clock = True
-    _mm._video_t_spans = patched
+        patched._h3_true_clock = True
+        patched._h3_prev = prev
+        _mm._video_t_spans = patched
+
+    if hasattr(_mm, "_ref_t_span") and not _has_patch(_mm._ref_t_span, "_h3_true_clock_ref"):
+        prev_ref = _mm._ref_t_span
+
+        def patched_ref(blk):
+            prev_sup = _TRUE_CLOCK.get("suppress", False)
+            _TRUE_CLOCK["suppress"] = True
+            try:
+                return prev_ref(blk)
+            finally:
+                _TRUE_CLOCK["suppress"] = prev_sup
+
+        patched_ref._h3_true_clock_ref = True
+        patched_ref._h3_prev = prev_ref
+        _mm._ref_t_span = patched_ref
+
+    if hasattr(_mm, "PackedLayout") and not _has_patch(_mm.PackedLayout.__init__, "_h3_true_clock_refs"):
+        prev_pl = _mm.PackedLayout.__init__
+
+        def patched_pl(self, text_len, latent_t, latent_h, latent_w, audio_t,
+                       keyframes=None, refs=None):
+            spans = _TRUE_CLOCK["spans"]
+            if refs and spans is not None and not _TRUE_CLOCK.get("suppress") and len(spans) == int(latent_t):
+                _TRUE_CLOCK["suppress"] = True
+                try:
+                    prev_pl(self, text_len, latent_t, latent_h, latent_w, audio_t,
+                            keyframes=keyframes, refs=refs)
+                finally:
+                    _TRUE_CLOCK["suppress"] = False
+                n = len(spans)
+                start, rpf = dyrope_video_rows(self.position_ids, n)
+                origin = float(self.position_ids[start, 0])
+                grid = dyrope_grid(spans, origin)
+                self.position_ids = dyrope_retimed_position_ids(self.position_ids, start, rpf, grid)
+                return
+            prev_pl(self, text_len, latent_t, latent_h, latent_w, audio_t,
+                    keyframes=keyframes, refs=refs)
+
+        patched_pl._h3_true_clock_refs = True
+        patched_pl._h3_prev = prev_pl
+        _mm.PackedLayout.__init__ = patched_pl
 
 
 class _TrueClockSampler:
@@ -2156,7 +2219,7 @@ def _install_dyrope_rope_patch():
     bound, gate on module state armed by the sampler wrapper and disarmed in
     a finally, so an unarmed process is untouched."""
     import comfy.ldm.minimax.model as _mm
-    if getattr(_mm.MiniMaxH3Model.rope_freqs, "_h3_dyrope", False):
+    if _has_patch(_mm.MiniMaxH3Model.rope_freqs, "_h3_dyrope"):
         return
     prev = _mm.MiniMaxH3Model.rope_freqs
 
@@ -2232,6 +2295,7 @@ def _install_dyrope_rope_patch():
         return angles
 
     patched._h3_dyrope = True
+    patched._h3_prev = prev
     _mm.MiniMaxH3Model.rope_freqs = patched
 
 
@@ -3494,7 +3558,7 @@ def _install_guide_layout_patch():
     The layout is built in extra_conds BEFORE sampler.sample runs, which is
     why the retime happens here and not in the sampler wrapper."""
     import comfy.ldm.minimax.model as _mm
-    if getattr(_mm.PackedLayout.__init__, "_h3_guide_rows", False):
+    if _has_patch(_mm.PackedLayout.__init__, "_h3_guide_rows"):
         return
     prev = _mm.PackedLayout.__init__
 
@@ -3504,12 +3568,14 @@ def _install_guide_layout_patch():
              keyframes=keyframes, refs=refs)
         record = guide_layout_record(self, latent_t, keyframes)
         if record is None:
+            _GUIDE_LAYOUTS.pop(int(self.seq_len), None)
             return
         _GUIDE_LAYOUTS[int(self.seq_len)] = record
         self.position_ids = guide_retimed_position_ids(
             self.position_ids, record, _guide_clock_name())
 
     patched._h3_guide_rows = True
+    patched._h3_prev = prev
     _mm.PackedLayout.__init__ = patched
 
 
