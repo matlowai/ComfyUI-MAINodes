@@ -1,0 +1,466 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  },
+  "_meta": {
+   "title": "Load H3 DiT"
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+   "type": "minimax",
+   "device": "default"
+  },
+  "_meta": {
+   "title": "Load H3 Text Encoder"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+  },
+  "_meta": {
+   "title": "Load Video VAE"
+  }
+ },
+ "4": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+  },
+  "_meta": {
+   "title": "Load Audio VAE"
+  }
+ },
+ "5": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "lora_name": "pika_h3_flex_fl2va_v1_bf16.safetensors",
+   "strength_model": 1.0
+  },
+  "_meta": {
+   "title": "Load Pika 6-Step Turbo LoRA"
+  }
+ },
+ "10": {
+  "class_type": "LoadVideo",
+  "inputs": {
+   "file": "source_clip.mp4"
+  },
+  "_meta": {
+   "title": "Load Source Video"
+  }
+ },
+ "11": {
+  "class_type": "GetVideoComponents",
+  "inputs": {
+   "video": [
+    "10",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Extract Frames & Audio"
+  }
+ },
+ "12": {
+  "class_type": "H3VideoFit",
+  "inputs": {
+   "images": [
+    "11",
+    0
+   ],
+   "fps": 24,
+   "mode": "trim_end",
+   "audio": [
+    "11",
+    1
+   ]
+  },
+  "_meta": {
+   "title": "Fit to 17k+5 Grid"
+  }
+ },
+ "13": {
+  "class_type": "ImageScale",
+  "inputs": {
+   "image": [
+    "12",
+    0
+   ],
+   "upscale_method": "lanczos",
+   "width": 864,
+   "height": 480,
+   "crop": "disabled"
+  },
+  "_meta": {
+   "title": "Scale to Working Res"
+  }
+ },
+ "14": {
+  "class_type": "H3ManualHoldMap",
+  "inputs": {
+   "length": [
+    "12",
+    2
+   ],
+   "fps": 24,
+   "ranges": "40-62",
+   "hold": 4,
+   "ramp": true,
+   "bridge": 8
+  },
+  "_meta": {
+   "title": "Manual Hold Map (or swap H3JerkOracle)"
+  }
+ },
+ "15": {
+  "class_type": "H3TimeSmear",
+  "inputs": {
+   "images": [
+    "13",
+    0
+   ],
+   "dilation": 4,
+   "hold_map": [
+    "14",
+    0
+   ],
+   "fps": 24,
+   "expand_to_end": true
+  },
+  "_meta": {
+   "title": "Time-Smear Held Spans"
+  }
+ },
+ "16": {
+  "class_type": "VAEEncode",
+  "inputs": {
+   "pixels": [
+    "15",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Encode Smeared Frames"
+  }
+ },
+ "17": {
+  "class_type": "H3V2VInit",
+  "inputs": {
+   "video_latent": [
+    "16",
+    0
+   ],
+   "fps": 24
+  },
+  "_meta": {
+   "title": "Pack Joint AV Latent"
+  }
+ },
+ "18": {
+  "class_type": "MiniMaxH3ImageToVideo",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ],
+   "prompt": "Describe the scene, subject, camera motion, and action here.",
+   "width": 864,
+   "height": 480,
+   "length": [
+    "15",
+    2
+   ],
+   "batch_size": 1,
+   "fps": 24
+  },
+  "_meta": {
+   "title": "Encode Text Conditioning"
+  }
+ },
+ "20": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+  },
+  "_meta": {
+   "title": "Pika 6-Step Sigma Grid"
+  }
+ },
+ "21": {
+  "class_type": "SplitSigmas",
+  "inputs": {
+   "sigmas": [
+    "20",
+    0
+   ],
+   "step": 1
+  },
+  "_meta": {
+   "title": "Entry Sigma (1=0.973, 2=0.923, 3=0.80)"
+  }
+ },
+ "22": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  },
+  "_meta": {
+   "title": "Deterministic Euler Base"
+  }
+ },
+ "23": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 20260923
+  },
+  "_meta": {
+   "title": "Pass-1 Noise"
+  }
+ },
+ "24": {
+  "class_type": "DisableNoise",
+  "inputs": {},
+  "_meta": {
+   "title": "Pass-2 DisableNoise"
+  }
+ },
+ "25": {
+  "class_type": "SamplerSelfRefinePlus",
+  "inputs": {
+   "steps": 3,
+   "max_substeps": 2,
+   "substeps_curve": "[[0.0, 0.0], [0.5, 1.0], [1.0, 0.5]]",
+   "perturb_strength_scale": 1.0,
+   "perturb_curve": "[[0.0, 1.0], [1.0, 1.0]]",
+   "uncertainty_metric": "l1_mean",
+   "uncertainty_threshold": 0.2,
+   "certain_percentage": 0.999,
+   "seed": 20260923,
+   "verbose": false,
+   "sampler": [
+    "22",
+    0
+   ],
+   "latent": [
+    "17",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "SelfRefine+ (Fixed Sigma 1.0, Identity-Locked [0,2,1])"
+  }
+ },
+ "26": {
+  "class_type": "H3Stage2Clock",
+  "inputs": {
+   "sampler": [
+    "25",
+    0
+   ],
+   "hold_map": [
+    "15",
+    1
+   ],
+   "keep_fine_bands": 3,
+   "rys_window": "16-32 (balanced, best w/ SelfRefine+)",
+   "rys_alpha": 0.2,
+   "sigmas": [
+    "21",
+    1
+   ],
+   "handoff_sigma": 0.65,
+   "custom_loop_start": 16,
+   "custom_loop_end": 32
+  },
+  "_meta": {
+   "title": "H3 Stage-2 Clock (K=3 + RYS Two-Pass)"
+  }
+ },
+ "27": {
+  "class_type": "BasicGuider",
+  "inputs": {
+   "model": [
+    "6",
+    0
+   ],
+   "conditioning": [
+    "18",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Pass-1 Guider (K=3 Clock LoRA)"
+  }
+ },
+ "28": {
+  "class_type": "BasicGuider",
+  "inputs": {
+   "model": [
+    "5",
+    0
+   ],
+   "conditioning": [
+    "18",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Pass-2 Guider (Pure Native Stock)"
+  }
+ },
+ "30": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "noise": [
+    "23",
+    0
+   ],
+   "guider": [
+    "27",
+    0
+   ],
+   "sampler": [
+    "26",
+    0
+   ],
+   "sigmas": [
+    "26",
+    1
+   ],
+   "latent_image": [
+    "17",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Pass 1: High-Sigma Structure (K=3 + RYS)"
+  }
+ },
+ "31": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "noise": [
+    "24",
+    0
+   ],
+   "guider": [
+    "28",
+    0
+   ],
+   "sampler": [
+    "22",
+    0
+   ],
+   "sigmas": [
+    "26",
+    2
+   ],
+   "latent_image": [
+    "30",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Pass 2: Pure Stock Finishing (sigma <= 0.571)"
+  }
+ },
+ "32": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "31",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Decode Video"
+  }
+ },
+ "33": {
+  "class_type": "H3ExactRecover",
+  "inputs": {
+   "images": [
+    "32",
+    0
+   ],
+   "hold_map": [
+    "15",
+    1
+   ]
+  },
+  "_meta": {
+   "title": "Exact 24fps Recovery"
+  }
+ },
+ "34": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "fps": 24,
+   "bit_depth": 8,
+   "images": [
+    "33",
+    0
+   ],
+   "audio": [
+    "12",
+    1
+   ]
+  },
+  "_meta": {
+   "title": "Assemble Recovered Video"
+  }
+ },
+ "35": {
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "video/h3_stage2_k3_rys_srp_lora",
+   "format": "auto",
+   "codec": "auto",
+   "video": [
+    "34",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Save Recovered Clip"
+  }
+ },
+ "6": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "model": [
+    "5",
+    0
+   ],
+   "lora_name": "minimax_h3_variable_clock/minimax_h3_variable_clock_k3_hisigma_flow_step1000_lateattn_r16.safetensors",
+   "strength_model": 1.0
+  },
+  "_meta": {
+   "title": "Load K=3 High-Sigma Clock LoRA (Pass 1 ONLY)"
+  }
+ }
+}

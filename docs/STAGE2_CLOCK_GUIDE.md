@@ -61,22 +61,34 @@ Two rules are critical when using `SelfRefiningSamplerPlus` on H3:
 | **Fast-action anime at medium denoise (`σ = 0.80`)** | `0.800` | `K=3`, RYS `16-32`, `α=0.20`, `handoff=0.65` | `SelfRefine+` (`scale=1.0`, `1` Pass-1 step) + `euler` *(or plain `euler`)* | **None** *(or `K=3` LoRA)* | Solid sharp blades, zero background ghosting, exact source pose & palette. |
 | **Maximum source identity & color lock** | `0.923` | `K=3`, RYS `16-32`, `α=0.20`, `handoff=0.65` | `SelfRefine+` (`scale=1.0`, 2 Pass-1 steps) + `euler` | **None** | Locks original face, silhouette, golden-hour warmth, and ~1.0× natural speed without touching `σ=0.973`. |
 
-> **Note on LoRAs:** Everything in the table works **with no clock LoRA at all**. Legacy `run f` was trained at `K=2`, so inside `K=3 + SelfRefine+ + RYS 16-32`, dropping `run f` actually improved smoothness and background stability. Dedicated `K=3` sustained-hold LoRAs trained across live-action and anime clips can be dropped straight into Pass 1's optional LoRA slot (always keep Pass 2 LoRA-free).
+> **Recommended `K=3` Pass-1 LoRAs (optional — download from [`MATLOWAI/MiniMax-H3-Variable-Clock`](https://huggingface.co/MATLOWAI/MiniMax-H3-Variable-Clock)):**
+> Everything in the table works with **no clock LoRA at all**. Legacy `run f` was trained at `K=2`, so inside `K=3 + SelfRefine+ + RYS 16-32`, dropping `run f` actually improved smoothness. Three dedicated **`K=3` sustained-hold LoRAs** (trained across 108 clips / 27 live-action + anime sources with chunk starts inside `hold=4` plateaus) beat both `NO LoRA` and `run f` across all 4 benchmark scenes — always load on **Pass 1 only** and keep **Pass 2 pure native stock**:
+>
+> | LoRA file (Pass 1 only, strength `1.0`) | Trained on | Best for | Key measured wins (1 seed/scene) |
+> | :--- | :--- | :--- | :--- |
+> | **`minimax_h3_variable_clock_k3_hisigma_flow_step1000_lateattn_r16.safetensors`** | High-sigma only (`σ ∈ [0.55, 1.00]`), DIS smooth-flow `K=3`, blocks `0-34` + late attention (`lateattn` trim) | **Best all-around Pass-1 LoRA** (calmest horizon + lowest exit stutter + clean anime) | `pier`: `dy_hf 0.113 px`, `exSt 1.63`, `sharp 2.17`; `bamboo`: solid red katana + `held_dy_hf 0.354` (2.7× calmer than `run f`); `panrun`: `chunk 1.14` |
+> | **`minimax_h3_variable_clock_k3_flow_step400_r16.safetensors`** | Full-sigma DIS smooth-flow `K=3`, step 400 sweet spot | **Smoothest overall motion** across live + anime | `pier`: `midSt 1.48` (smoother than source `1.51`), `f147pk 2.15×`, clean RYS `dy_hf 0.110 px`; `bamboo`: `1.004×` sharp, `held_dy_hf 0.348`; `panrun`: `stutter 3.30`; `rooftop`: `chunk 0.41` |
+> | **`minimax_h3_variable_clock_k3_hisigma_flow_step1000_r16.safetensors`** | High-sigma only (`σ ∈ [0.55, 1.00]`), DIS smooth-flow `K=3`, all 50 blocks | **Maximum sharpness & lowest chunk jump** | `pier`: `sharp 2.323`, `chunk 0.41`, `f147pk 2.28×`; `panrun`: `chunk 1.12` |
+> | **`minimax_h3_variable_clock_k3_repeat_step1000_r16.safetensors`** | Full-sigma repeated-frame `K=3`, step 1000 | **Tightest horizon lock** on panning shots | `pier`: `dy_hf 0.111 px / dy_mx 0.23 px` (3.3× calmer than source `0.75 px`); `rooftop`: `sharp 2.265` |
 
 ---
 
 ## 3. Included Experimental Workflows
 
-Both workflows live in `examples/experimental/` (each with a ComfyUI UI `.json` and headless `_api.json`):
+All three workflows live in `examples/experimental/` (each with a ComfyUI UI `.json` and headless `_api.json`):
 
 1. **`examples/experimental/stage2_derope_k3_rys_twopass.json`**
-   - **Dependencies:** Core ComfyUI + `ComfyUI-MAINodes` only (no third-party sampler required).
+   - **Dependencies:** Core ComfyUI + `ComfyUI-MAINodes` only (no third-party sampler, no clock LoRA required).
    - **Default setup:** `H3Stage2Clock` (`K=3`, RYS `20-36`, `α=0.20`, `handoff_sigma=0.65`) → `SamplerCustomAdvanced` Pass 1 → `SamplerCustomAdvanced` Pass 2 (pure stock `euler` + `DisableNoise`).
    - Change the `SplitSigmas` entry step to switch between `σ = 0.973` (`step = 1`), `σ = 0.923` (`step = 2`), and `σ = 0.800` (`step = 3`) — `H3Stage2Clock` splits Pass 1 and Pass 2 automatically.
 
 2. **`examples/experimental/stage2_derope_k3_rys_selfrefine.json`**
-   - **Dependencies:** Core ComfyUI + `ComfyUI-MAINodes` + [`ComfyUI-SelfRefiningSamplerPlus`](https://github.com/Alex240z/ComfyUI-SelfRefiningSamplerPlus).
+   - **Dependencies:** Core ComfyUI + `ComfyUI-MAINodes` + [`ComfyUI-SelfRefiningSamplerPlus`](https://github.com/Alex240z/ComfyUI-SelfRefiningSamplerPlus) (no clock LoRA required).
    - **Default setup:** `SamplerSelfRefinePlus` (`perturb_strength_scale=1.0`, `l1_mean`, Identity-Locked curve `[[0.0, 0.0], [0.5, 1.0], [1.0, 0.5]]`) → `H3Stage2Clock` (`K=3`, RYS `16-32`, `α=0.20`, `handoff_sigma=0.65`) → two-pass `euler` finishing.
+
+3. **`examples/experimental/stage2_derope_k3_rys_selfrefine_lora.json`** *(Full Champion Stack)*
+   - **Dependencies:** Core ComfyUI + `ComfyUI-MAINodes` + `ComfyUI-SelfRefiningSamplerPlus` + [`minimax_h3_variable_clock_k3_hisigma_flow_step1000_lateattn_r16.safetensors`](https://huggingface.co/MATLOWAI/MiniMax-H3-Variable-Clock) (or `k3_flow_step400`).
+   - **Default setup:** Loads the `K=3` clock LoRA **only onto Pass 1** (`Pass-1 Guider`) while keeping **Pass 2 strictly on the stock Pika model** (`Pass-2 Guider`, `DisableNoise`).
 
 ---
 
