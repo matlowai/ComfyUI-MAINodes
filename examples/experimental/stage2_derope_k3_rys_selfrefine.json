@@ -1,24 +1,49 @@
 {
- "last_node_id": 99,
- "last_link_id": 41,
+ "id": "3617d500-e9c2-4701-a289-496f69593ec5",
+ "revision": 0,
+ "last_node_id": 35,
+ "last_link_id": 40,
  "nodes": [
   {
    "id": 1,
    "type": "UNETLoader",
    "pos": [
-    40,
-    40
+    100,
+    130
    ],
    "size": [
-    320,
+    270,
     82
    ],
    "flags": {},
    "order": 0,
    "mode": 0,
-   "inputs": [],
+   "properties": {
+    "Node name for S&R": "UNETLoader"
+   },
+   "inputs": [
+    {
+     "localized_name": "unet_name",
+     "name": "unet_name",
+     "type": "COMBO",
+     "widget": {
+      "name": "unet_name"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "weight_dtype",
+     "name": "weight_dtype",
+     "type": "COMBO",
+     "widget": {
+      "name": "weight_dtype"
+     },
+     "link": null
+    }
+   ],
    "outputs": [
     {
+     "localized_name": "MODEL",
      "name": "MODEL",
      "type": "MODEL",
      "links": [
@@ -26,32 +51,65 @@
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "UNETLoader"
-   },
-   "title": "Load H3 DiT",
    "widgets_values": [
     "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
     "default"
-   ]
+   ],
+   "widgets_values_named": {
+    "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "weight_dtype": "default"
+   }
   },
   {
    "id": 2,
    "type": "CLIPLoader",
    "pos": [
-    40,
-    160
+    100,
+    342
    ],
    "size": [
-    320,
+    270,
     106
    ],
    "flags": {},
    "order": 1,
    "mode": 0,
-   "inputs": [],
+   "properties": {
+    "Node name for S&R": "CLIPLoader"
+   },
+   "inputs": [
+    {
+     "localized_name": "clip_name",
+     "name": "clip_name",
+     "type": "COMBO",
+     "widget": {
+      "name": "clip_name"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "type",
+     "name": "type",
+     "type": "COMBO",
+     "widget": {
+      "name": "type"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "device",
+     "name": "device",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "device"
+     },
+     "link": null
+    }
+   ],
    "outputs": [
     {
+     "localized_name": "CLIP",
      "name": "CLIP",
      "type": "CLIP",
      "links": [
@@ -59,107 +117,158 @@
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "CLIPLoader"
-   },
-   "title": "Load H3 Text Encoder",
    "widgets_values": [
     "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
     "minimax",
     "default"
-   ]
+   ],
+   "widgets_values_named": {
+    "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    "type": "minimax",
+    "device": "default"
+   }
   },
   {
    "id": 3,
    "type": "VAELoader",
    "pos": [
-    40,
-    300
+    100,
+    578
    ],
    "size": [
-    320,
+    270,
     58
    ],
    "flags": {},
    "order": 2,
    "mode": 0,
-   "inputs": [],
+   "properties": {
+    "Node name for S&R": "VAELoader"
+   },
+   "inputs": [
+    {
+     "localized_name": "vae_name",
+     "name": "vae_name",
+     "type": "COMBO",
+     "widget": {
+      "name": "vae_name"
+     },
+     "link": null
+    }
+   ],
    "outputs": [
     {
+     "localized_name": "VAE",
      "name": "VAE",
      "type": "VAE",
      "links": [
       10,
       13,
-      36
+      35
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "VAELoader"
-   },
-   "title": "Load Video VAE",
    "widgets_values": [
     "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
-   ]
+   ],
+   "widgets_values_named": {
+    "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+   }
   },
   {
    "id": 5,
    "type": "LoraLoaderModelOnly",
    "pos": [
-    400,
-    40
+    470,
+    130
    ],
    "size": [
-    320,
+    270,
     82
    ],
    "flags": {},
-   "order": 3,
+   "order": 8,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "LoraLoaderModelOnly"
+   },
    "inputs": [
     {
+     "localized_name": "model",
      "name": "model",
      "type": "MODEL",
      "link": 1
+    },
+    {
+     "localized_name": "lora_name",
+     "name": "lora_name",
+     "type": "COMBO",
+     "widget": {
+      "name": "lora_name"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "strength_model",
+     "name": "strength_model",
+     "type": "FLOAT",
+     "widget": {
+      "name": "strength_model"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "MODEL",
      "name": "MODEL",
      "type": "MODEL",
      "links": [
-      21,
-      23
+      20,
+      22
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "LoraLoaderModelOnly"
-   },
-   "title": "Load Pika 6-Step Turbo LoRA",
    "widgets_values": [
     "pika_h3_flex_fl2va_v1_bf16.safetensors",
-    1.0
-   ]
+    1
+   ],
+   "widgets_values_named": {
+    "lora_name": "pika_h3_flex_fl2va_v1_bf16.safetensors",
+    "strength_model": 1
+   }
   },
   {
    "id": 10,
    "type": "LoadVideo",
    "pos": [
-    40,
-    420
+    100,
+    766
    ],
    "size": [
-    320,
-    100
+    270,
+    222.5
    ],
    "flags": {},
-   "order": 4,
+   "order": 3,
    "mode": 0,
-   "inputs": [],
+   "properties": {
+    "Node name for S&R": "LoadVideo"
+   },
+   "inputs": [
+    {
+     "localized_name": "file",
+     "name": "file",
+     "type": "COMBO",
+     "widget": {
+      "name": "file"
+     },
+     "link": null
+    }
+   ],
    "outputs": [
     {
+     "localized_name": "VIDEO",
      "name": "VIDEO",
      "type": "VIDEO",
      "links": [
@@ -167,30 +276,35 @@
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "LoadVideo"
-   },
-   "title": "Load Source Video",
    "widgets_values": [
-    "source_clip.mp4"
-   ]
+    "source_clip.mp4",
+    "image"
+   ],
+   "widgets_values_named": {
+    "file": "source_clip.mp4",
+    "upload": "image"
+   }
   },
   {
    "id": 11,
    "type": "GetVideoComponents",
    "pos": [
-    400,
-    420
+    470,
+    342
    ],
    "size": [
-    220,
-    70
+    193.530859375,
+    106
    ],
    "flags": {},
-   "order": 5,
+   "order": 9,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "GetVideoComponents"
+   },
    "inputs": [
     {
+     "localized_name": "video",
      "name": "video",
      "type": "VIDEO",
      "link": 2
@@ -198,58 +312,7 @@
    ],
    "outputs": [
     {
-     "name": "images",
-     "type": "IMAGE",
-     "links": [
-      3
-     ]
-    },
-    {
-     "name": "audio",
-     "type": "AUDIO",
-     "links": [
-      4
-     ]
-    },
-    {
-     "name": "fps",
-     "type": "FLOAT",
-     "links": []
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "GetVideoComponents"
-   },
-   "title": "Extract Frames & Audio"
-  },
-  {
-   "id": 12,
-   "type": "H3VideoFit",
-   "pos": [
-    660,
-    420
-   ],
-   "size": [
-    240,
-    120
-   ],
-   "flags": {},
-   "order": 6,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "images",
-     "type": "IMAGE",
-     "link": 3
-    },
-    {
-     "name": "audio",
-     "type": "AUDIO",
-     "link": 4
-    }
-   ],
-   "outputs": [
-    {
+     "localized_name": "images",
      "name": "images",
      "type": "IMAGE",
      "links": [
@@ -257,93 +320,334 @@
      ]
     },
     {
+     "localized_name": "audio",
      "name": "audio",
      "type": "AUDIO",
      "links": [
-      40
+      4
      ]
     },
     {
+     "localized_name": "fps",
+     "name": "fps",
+     "type": "FLOAT",
+     "links": null
+    },
+    {
+     "localized_name": "bit_depth",
+     "name": "bit_depth",
+     "type": "COMBO",
+     "links": null
+    },
+    {
+     "localized_name": "color_space",
+     "name": "color_space",
+     "type": "COMBO",
+     "links": null
+    }
+   ]
+  },
+  {
+   "id": 12,
+   "type": "H3VideoFit",
+   "pos": [
+    1320,
+    130
+   ],
+   "size": [
+    427.5875,
+    166
+   ],
+   "flags": {},
+   "order": 13,
+   "mode": 0,
+   "properties": {
+    "Node name for S&R": "H3VideoFit"
+   },
+   "inputs": [
+    {
+     "localized_name": "images",
+     "name": "images",
+     "type": "IMAGE",
+     "link": 3
+    },
+    {
+     "localized_name": "mode",
+     "name": "mode",
+     "type": "COMBO",
+     "widget": {
+      "name": "mode"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "max_frames",
+     "name": "max_frames",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "max_frames"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "fps",
+     "name": "fps",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "fps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "audio",
+     "name": "audio",
+     "shape": 7,
+     "type": "AUDIO",
+     "link": 4
+    }
+   ],
+   "outputs": [
+    {
+     "localized_name": "images",
+     "name": "images",
+     "type": "IMAGE",
+     "links": [
+      7
+     ]
+    },
+    {
+     "localized_name": "length",
      "name": "length",
      "type": "INT",
      "links": [
       6
      ]
+    },
+    {
+     "localized_name": "audio",
+     "name": "audio",
+     "type": "AUDIO",
+     "links": [
+      39
+     ]
+    },
+    {
+     "localized_name": "report",
+     "name": "report",
+     "type": "STRING",
+     "links": null
     }
    ],
-   "properties": {
-    "Node name for S&R": "H3VideoFit"
-   },
-   "title": "Fit to 17k+5 Grid",
    "widgets_values": [
-    24,
-    "trim_end"
-   ]
+    "trim tail (default)",
+    0,
+    24
+   ],
+   "widgets_values_named": {
+    "mode": "trim tail (default)",
+    "max_frames": 0,
+    "fps": 24
+   }
   },
   {
    "id": 13,
    "type": "ImageScale",
    "pos": [
-    940,
-    420
+    950,
+    130
    ],
    "size": [
-    260,
+    270,
     130
    ],
    "flags": {},
-   "order": 7,
+   "order": 12,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "ImageScale"
+   },
    "inputs": [
     {
+     "localized_name": "image",
      "name": "image",
      "type": "IMAGE",
      "link": 5
+    },
+    {
+     "localized_name": "upscale_method",
+     "name": "upscale_method",
+     "type": "COMBO",
+     "widget": {
+      "name": "upscale_method"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "width",
+     "name": "width",
+     "type": "INT",
+     "widget": {
+      "name": "width"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "height",
+     "name": "height",
+     "type": "INT",
+     "widget": {
+      "name": "height"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "crop",
+     "name": "crop",
+     "type": "COMBO",
+     "widget": {
+      "name": "crop"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "IMAGE",
      "name": "IMAGE",
      "type": "IMAGE",
      "links": [
-      7
+      3
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "ImageScale"
-   },
-   "title": "Scale to Working Res",
    "widgets_values": [
     "lanczos",
     864,
     480,
-    "disabled"
-   ]
+    "center"
+   ],
+   "widgets_values_named": {
+    "upscale_method": "lanczos",
+    "width": 864,
+    "height": 480,
+    "crop": "center"
+   }
   },
   {
    "id": 14,
    "type": "H3ManualHoldMap",
    "pos": [
-    940,
-    590
+    1847.5875,
+    130
    ],
    "size": [
-    260,
-    170
+    442.32578125,
+    320
    ],
    "flags": {},
-   "order": 8,
+   "order": 14,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "H3ManualHoldMap"
+   },
    "inputs": [
     {
+     "localized_name": "length",
      "name": "length",
      "type": "INT",
+     "widget": {
+      "name": "length"
+     },
      "link": 6
+    },
+    {
+     "localized_name": "fps",
+     "name": "fps",
+     "type": "INT",
+     "widget": {
+      "name": "fps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "ranges",
+     "name": "ranges",
+     "type": "STRING",
+     "widget": {
+      "name": "ranges"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "hold",
+     "name": "hold",
+     "type": "INT",
+     "widget": {
+      "name": "hold"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "ramp",
+     "name": "ramp",
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "ramp"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "bridge",
+     "name": "bridge",
+     "type": "INT",
+     "widget": {
+      "name": "bridge"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "oracle_hold_map",
+     "name": "oracle_hold_map",
+     "shape": 7,
+     "type": "STRING",
+     "link": null
+    },
+    {
+     "localized_name": "s_per_step",
+     "name": "s_per_step",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "s_per_step"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "est_steps",
+     "name": "est_steps",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "est_steps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "overhead_s",
+     "name": "overhead_s",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "overhead_s"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "hold_map",
      "name": "hold_map",
      "type": "STRING",
      "links": [
@@ -351,51 +655,138 @@
      ]
     },
     {
+     "localized_name": "segments",
+     "name": "segments",
+     "type": "STRING",
+     "links": null
+    },
+    {
+     "localized_name": "report",
      "name": "report",
      "type": "STRING",
-     "links": []
+     "links": null
     }
    ],
-   "properties": {
-    "Node name for S&R": "H3ManualHoldMap"
-   },
-   "title": "Manual Hold Map",
    "widgets_values": [
+    124,
     24,
     "40-62",
     4,
     true,
-    8
-   ]
+    8,
+    0,
+    18,
+    6.7
+   ],
+   "widgets_values_named": {
+    "length": 124,
+    "fps": 24,
+    "ranges": "40-62",
+    "hold": 4,
+    "ramp": true,
+    "bridge": 8,
+    "s_per_step": 0,
+    "est_steps": 18,
+    "overhead_s": 6.7
+   }
   },
   {
    "id": 15,
    "type": "H3TimeSmear",
    "pos": [
-    1240,
-    420
+    2389.91328125,
+    130
    ],
    "size": [
-    280,
-    160
+    302.7564453125,
+    262
    ],
    "flags": {},
-   "order": 9,
+   "order": 15,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "H3TimeSmear"
+   },
    "inputs": [
     {
+     "localized_name": "images",
      "name": "images",
      "type": "IMAGE",
      "link": 7
     },
     {
+     "localized_name": "dilation",
+     "name": "dilation",
+     "type": "INT",
+     "widget": {
+      "name": "dilation"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "hold_map",
      "name": "hold_map",
+     "shape": 7,
      "type": "STRING",
+     "widget": {
+      "name": "hold_map"
+     },
      "link": 8
+    },
+    {
+     "localized_name": "expand_to_end",
+     "name": "expand_to_end",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "expand_to_end"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "fps",
+     "name": "fps",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "fps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "s_per_step",
+     "name": "s_per_step",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "s_per_step"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "est_steps",
+     "name": "est_steps",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "est_steps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "overhead_s",
+     "name": "overhead_s",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "overhead_s"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "images",
      "name": "images",
      "type": "IMAGE",
      "links": [
@@ -403,14 +794,16 @@
      ]
     },
     {
+     "localized_name": "hold_map_used",
      "name": "hold_map_used",
      "type": "STRING",
      "links": [
-      19,
-      38
+      18,
+      37
      ]
     },
     {
+     "localized_name": "length",
      "name": "length",
      "type": "INT",
      "links": [
@@ -418,42 +811,57 @@
      ]
     },
     {
+     "localized_name": "report",
      "name": "report",
      "type": "STRING",
-     "links": []
+     "links": null
     }
    ],
-   "properties": {
-    "Node name for S&R": "H3TimeSmear"
-   },
-   "title": "Time-Smear Held Spans",
    "widgets_values": [
     4,
+    "",
     true,
-    24
-   ]
+    24,
+    0,
+    18,
+    6.7
+   ],
+   "widgets_values_named": {
+    "dilation": 4,
+    "hold_map": "",
+    "expand_to_end": true,
+    "fps": 24,
+    "s_per_step": 0,
+    "est_steps": 18,
+    "overhead_s": 6.7
+   }
   },
   {
    "id": 16,
    "type": "VAEEncode",
    "pos": [
-    1560,
-    420
+    2792.6697265625003,
+    130
    ],
    "size": [
-    200,
-    60
+    140,
+    46
    ],
    "flags": {},
-   "order": 10,
+   "order": 16,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "VAEEncode"
+   },
    "inputs": [
     {
+     "localized_name": "pixels",
      "name": "pixels",
      "type": "IMAGE",
      "link": 9
     },
     {
+     "localized_name": "vae",
      "name": "vae",
      "type": "VAE",
      "link": 10
@@ -461,132 +869,338 @@
    ],
    "outputs": [
     {
+     "localized_name": "LATENT",
      "name": "LATENT",
      "type": "LATENT",
      "links": [
       11
      ]
     }
-   ],
-   "properties": {
-    "Node name for S&R": "VAEEncode"
-   },
-   "title": "Encode Smeared Frames"
+   ]
   },
   {
    "id": 17,
    "type": "H3V2VInit",
    "pos": [
-    1800,
-    420
+    3292.6697265625003,
+    130
    ],
    "size": [
-    220,
-    80
+    313.080078125,
+    334
    ],
    "flags": {},
-   "order": 11,
+   "order": 19,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "H3V2VInit"
+   },
    "inputs": [
     {
-     "name": "video_latent",
+     "localized_name": "samples",
+     "name": "samples",
      "type": "LATENT",
      "link": 11
+    },
+    {
+     "localized_name": "length",
+     "name": "length",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "length"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "oracle_samples",
+     "name": "oracle_samples",
+     "shape": 7,
+     "type": "LATENT",
+     "link": null
+    },
+    {
+     "localized_name": "freeze_threshold",
+     "name": "freeze_threshold",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "freeze_threshold"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "freeze_grow",
+     "name": "freeze_grow",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "freeze_grow"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "mask",
+     "name": "mask",
+     "shape": 7,
+     "type": "MASK",
+     "link": null
+    },
+    {
+     "localized_name": "mask_feather",
+     "name": "mask_feather",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "mask_feather"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "invert_mask",
+     "name": "invert_mask",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "invert_mask"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "time_varying",
+     "name": "time_varying",
+     "shape": 7,
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "time_varying"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "audio_latent",
+     "name": "audio_latent",
+     "shape": 7,
+     "type": "LATENT",
+     "link": null
+    },
+    {
+     "localized_name": "audio_mode",
+     "name": "audio_mode",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "audio_mode"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "audio_strength",
+     "name": "audio_strength",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "audio_strength"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "audio_prefix_ticks",
+     "name": "audio_prefix_ticks",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "audio_prefix_ticks"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "audio_prefix_release_ticks",
+     "name": "audio_prefix_release_ticks",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "audio_prefix_release_ticks"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "LATENT",
      "name": "LATENT",
      "type": "LATENT",
      "links": [
-      17,
-      29
+      28
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "H3V2VInit"
-   },
-   "title": "Pack Joint AV Latent",
    "widgets_values": [
-    24
-   ]
+    0,
+    0,
+    2,
+    0,
+    false,
+    false,
+    "custom (use audio_strength)",
+    1,
+    0,
+    0
+   ],
+   "widgets_values_named": {
+    "length": 0,
+    "freeze_threshold": 0,
+    "freeze_grow": 2,
+    "mask_feather": 0,
+    "invert_mask": false,
+    "time_varying": false,
+    "audio_mode": "custom (use audio_strength)",
+    "audio_strength": 1,
+    "audio_prefix_ticks": 0,
+    "audio_prefix_release_ticks": 0
+   }
   },
   {
    "id": 18,
    "type": "MiniMaxH3ImageToVideo",
    "pos": [
-    1560,
-    160
+    2792.6697265625003,
+    674
    ],
    "size": [
-    340,
-    210
+    400,
+    220
    ],
    "flags": {},
-   "order": 12,
+   "order": 18,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "MiniMaxH3ImageToVideo"
+   },
    "inputs": [
     {
+     "localized_name": "clip",
      "name": "clip",
      "type": "CLIP",
      "link": 12
     },
     {
+     "localized_name": "vae",
      "name": "vae",
      "type": "VAE",
      "link": 13
     },
     {
+     "localized_name": "prompt",
+     "name": "prompt",
+     "type": "STRING",
+     "widget": {
+      "name": "prompt"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "width",
+     "name": "width",
+     "type": "INT",
+     "widget": {
+      "name": "width"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "height",
+     "name": "height",
+     "type": "INT",
+     "widget": {
+      "name": "height"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "length",
      "name": "length",
      "type": "INT",
+     "widget": {
+      "name": "length"
+     },
      "link": 14
+    },
+    {
+     "localized_name": "first_frame",
+     "name": "first_frame",
+     "shape": 7,
+     "type": "IMAGE",
+     "link": null
+    },
+    {
+     "localized_name": "last_frame",
+     "name": "last_frame",
+     "shape": 7,
+     "type": "IMAGE",
+     "link": null
     }
    ],
    "outputs": [
     {
-     "name": "conditioning",
+     "localized_name": "positive",
+     "name": "positive",
      "type": "CONDITIONING",
      "links": [
-      22,
-      24
+      21,
+      23
      ]
     },
     {
-     "name": "latent",
+     "localized_name": "LATENT",
+     "name": "LATENT",
      "type": "LATENT",
-     "links": []
+     "links": null
     }
    ],
-   "properties": {
-    "Node name for S&R": "MiniMaxH3ImageToVideo"
-   },
-   "title": "Encode Text Conditioning",
    "widgets_values": [
     "Describe the scene, subject, camera motion, and action here.",
     864,
     480,
-    1,
-    24
-   ]
+    124
+   ],
+   "widgets_values_named": {
+    "prompt": "Describe the scene, subject, camera motion, and action here.",
+    "width": 864,
+    "height": 480,
+    "length": 124
+   }
   },
   {
    "id": 20,
    "type": "ManualSigmas",
    "pos": [
-    1240,
-    640
+    100,
+    978
    ],
    "size": [
-    300,
-    70
+    270,
+    58
    ],
    "flags": {},
-   "order": 13,
+   "order": 4,
    "mode": 0,
-   "inputs": [],
+   "properties": {
+    "Node name for S&R": "ManualSigmas"
+   },
+   "inputs": [
+    {
+     "localized_name": "sigmas",
+     "name": "sigmas",
+     "type": "STRING",
+     "widget": {
+      "name": "sigmas"
+     },
+     "link": null
+    }
+   ],
    "outputs": [
     {
+     "localized_name": "SIGMAS",
      "name": "SIGMAS",
      "type": "SIGMAS",
      "links": [
@@ -594,269 +1208,490 @@
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "ManualSigmas"
-   },
-   "title": "Pika 6-Step Sigma Grid",
    "widgets_values": [
     "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
-   ]
+   ],
+   "widgets_values_named": {
+    "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+   }
   },
   {
    "id": 21,
    "type": "SplitSigmas",
    "pos": [
-    1580,
-    640
+    470,
+    578
    ],
    "size": [
-    240,
-    82
+    270,
+    78
    ],
    "flags": {},
-   "order": 14,
+   "order": 10,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "SplitSigmas"
+   },
    "inputs": [
     {
+     "localized_name": "sigmas",
      "name": "sigmas",
      "type": "SIGMAS",
      "link": 15
+    },
+    {
+     "localized_name": "step",
+     "name": "step",
+     "type": "INT",
+     "widget": {
+      "name": "step"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "high_sigmas",
      "name": "high_sigmas",
      "type": "SIGMAS",
-     "links": []
+     "links": null
     },
     {
+     "localized_name": "low_sigmas",
      "name": "low_sigmas",
      "type": "SIGMAS",
      "links": [
-      20
+      19
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "SplitSigmas"
-   },
-   "title": "Entry Sigma (1=0.973, 2=0.923, 3=0.80)",
    "widgets_values": [
     1
-   ]
+   ],
+   "widgets_values_named": {
+    "step": 1
+   }
   },
   {
    "id": 22,
    "type": "KSamplerSelect",
    "pos": [
-    1580,
-    760
+    100,
+    1166
    ],
    "size": [
-    240,
+    270,
     58
    ],
    "flags": {},
-   "order": 15,
+   "order": 5,
    "mode": 0,
-   "inputs": [],
+   "properties": {
+    "Node name for S&R": "KSamplerSelect"
+   },
+   "inputs": [
+    {
+     "localized_name": "sampler_name",
+     "name": "sampler_name",
+     "type": "COMBO",
+     "widget": {
+      "name": "sampler_name"
+     },
+     "link": null
+    }
+   ],
    "outputs": [
     {
+     "localized_name": "SAMPLER",
      "name": "SAMPLER",
      "type": "SAMPLER",
      "links": [
       16,
-      32
+      31
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "KSamplerSelect"
-   },
-   "title": "Deterministic Euler Base",
    "widgets_values": [
     "euler"
-   ]
+   ],
+   "widgets_values_named": {
+    "sampler_name": "euler"
+   }
   },
   {
    "id": 23,
    "type": "RandomNoise",
    "pos": [
-    2100,
-    120
+    100,
+    1354
    ],
    "size": [
-    220,
+    270,
     82
    ],
    "flags": {},
-   "order": 16,
+   "order": 6,
    "mode": 0,
-   "inputs": [],
-   "outputs": [
-    {
-     "name": "NOISE",
-     "type": "NOISE",
-     "links": [
-      25
-     ]
-    }
-   ],
    "properties": {
     "Node name for S&R": "RandomNoise"
    },
-   "title": "Pass-1 Noise",
+   "inputs": [
+    {
+     "localized_name": "noise_seed",
+     "name": "noise_seed",
+     "type": "INT",
+     "widget": {
+      "name": "noise_seed"
+     },
+     "link": null
+    }
+   ],
+   "outputs": [
+    {
+     "localized_name": "NOISE",
+     "name": "NOISE",
+     "type": "NOISE",
+     "links": [
+      24
+     ]
+    }
+   ],
    "widgets_values": [
     20260923,
-    "fixed"
-   ]
+    "randomize"
+   ],
+   "widgets_values_named": {
+    "noise_seed": 20260923,
+    "control_after_generate": "randomize"
+   }
   },
   {
    "id": 24,
    "type": "DisableNoise",
    "pos": [
-    2440,
-    120
+    100,
+    1566
    ],
    "size": [
-    200,
-    40
+    140,
+    26
    ],
    "flags": {},
-   "order": 17,
+   "order": 7,
    "mode": 0,
-   "inputs": [],
-   "outputs": [
-    {
-     "name": "NOISE",
-     "type": "NOISE",
-     "links": [
-      30
-     ]
-    }
-   ],
    "properties": {
     "Node name for S&R": "DisableNoise"
    },
-   "title": "Pass-2 DisableNoise"
+   "inputs": [],
+   "outputs": [
+    {
+     "localized_name": "NOISE",
+     "name": "NOISE",
+     "type": "NOISE",
+     "links": [
+      29
+     ]
+    }
+   ]
   },
   {
    "id": 25,
    "type": "SamplerSelfRefinePlus",
    "pos": [
-    1860,
-    720
+    470,
+    786
    ],
    "size": [
-    320,
-    290
+    380,
+    720
    ],
    "flags": {},
-   "order": 18,
+   "order": 11,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "SamplerSelfRefinePlus"
+   },
    "inputs": [
     {
+     "localized_name": "steps",
+     "name": "steps",
+     "type": "INT",
+     "widget": {
+      "name": "steps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "max_substeps",
+     "name": "max_substeps",
+     "type": "INT",
+     "widget": {
+      "name": "max_substeps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "substeps_curve",
+     "name": "substeps_curve",
+     "type": "STRING",
+     "widget": {
+      "name": "substeps_curve"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "perturb_strength_scale",
+     "name": "perturb_strength_scale",
+     "type": "FLOAT",
+     "widget": {
+      "name": "perturb_strength_scale"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "perturb_curve",
+     "name": "perturb_curve",
+     "type": "STRING",
+     "widget": {
+      "name": "perturb_curve"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "uncertainty_metric",
+     "name": "uncertainty_metric",
+     "type": "COMBO",
+     "widget": {
+      "name": "uncertainty_metric"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "uncertainty_threshold",
+     "name": "uncertainty_threshold",
+     "type": "FLOAT",
+     "widget": {
+      "name": "uncertainty_threshold"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "certain_percentage",
+     "name": "certain_percentage",
+     "type": "FLOAT",
+     "widget": {
+      "name": "certain_percentage"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "seed",
+     "name": "seed",
+     "type": "INT",
+     "widget": {
+      "name": "seed"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "verbose",
+     "name": "verbose",
+     "type": "BOOLEAN",
+     "widget": {
+      "name": "verbose"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "variance_preservation",
+     "name": "variance_preservation",
+     "type": "COMBO",
+     "widget": {
+      "name": "variance_preservation"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "sampler",
      "name": "sampler",
+     "shape": 7,
      "type": "SAMPLER",
      "link": 16
     },
     {
+     "localized_name": "latent",
      "name": "latent",
+     "shape": 7,
      "type": "LATENT",
-     "link": 17
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "SAMPLER",
      "name": "SAMPLER",
      "type": "SAMPLER",
      "links": [
-      18
+      17
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "SamplerSelfRefinePlus"
-   },
-   "title": "SelfRefine+ (Fixed Sigma 1.0, Identity-Locked)",
    "widgets_values": [
     3,
     2,
     "[[0.0, 0.0], [0.5, 1.0], [1.0, 0.5]]",
-    1.0,
+    1,
     "[[0.0, 1.0], [1.0, 1.0]]",
     "l1_mean",
     0.2,
     0.999,
     20260923,
-    "fixed",
-    false
+    "randomize",
+    false,
+    "off"
    ],
-   "color": "#233"
+   "widgets_values_named": {
+    "steps": 3,
+    "max_substeps": 2,
+    "substeps_curve": "[[0.0, 0.0], [0.5, 1.0], [1.0, 0.5]]",
+    "perturb_strength_scale": 1,
+    "perturb_curve": "[[0.0, 1.0], [1.0, 1.0]]",
+    "uncertainty_metric": "l1_mean",
+    "uncertainty_threshold": 0.2,
+    "certain_percentage": 0.999,
+    "seed": 20260923,
+    "control_after_generate": "randomize",
+    "verbose": false,
+    "variance_preservation": "off"
+   }
   },
   {
    "id": 26,
    "type": "H3Stage2Clock",
    "pos": [
-    2220,
-    520
+    2792.6697265625003,
+    306
    ],
    "size": [
-    340,
-    210
+    372.2779296875,
+    238
    ],
    "flags": {},
-   "order": 19,
+   "order": 17,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "H3Stage2Clock"
+   },
    "inputs": [
     {
+     "localized_name": "sampler",
      "name": "sampler",
      "type": "SAMPLER",
+     "link": 17
+    },
+    {
+     "localized_name": "hold_map",
+     "name": "hold_map",
+     "type": "STRING",
      "link": 18
     },
     {
-     "name": "hold_map",
-     "type": "STRING",
+     "localized_name": "keep_fine_bands",
+     "name": "keep_fine_bands",
+     "type": "INT",
+     "widget": {
+      "name": "keep_fine_bands"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "rys_window",
+     "name": "rys_window",
+     "type": "COMBO",
+     "widget": {
+      "name": "rys_window"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "rys_alpha",
+     "name": "rys_alpha",
+     "type": "FLOAT",
+     "widget": {
+      "name": "rys_alpha"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "sigmas",
+     "name": "sigmas",
+     "shape": 7,
+     "type": "SIGMAS",
      "link": 19
     },
     {
-     "name": "sigmas",
-     "type": "SIGMAS",
-     "link": 20
+     "localized_name": "handoff_sigma",
+     "name": "handoff_sigma",
+     "shape": 7,
+     "type": "FLOAT",
+     "widget": {
+      "name": "handoff_sigma"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "custom_loop_start",
+     "name": "custom_loop_start",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "custom_loop_start"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "custom_loop_end",
+     "name": "custom_loop_end",
+     "shape": 7,
+     "type": "INT",
+     "widget": {
+      "name": "custom_loop_end"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "pass1_sampler",
      "name": "pass1_sampler",
      "type": "SAMPLER",
+     "links": [
+      26
+     ]
+    },
+    {
+     "localized_name": "pass1_sigmas",
+     "name": "pass1_sigmas",
+     "type": "SIGMAS",
      "links": [
       27
      ]
     },
     {
-     "name": "pass1_sigmas",
-     "type": "SIGMAS",
-     "links": [
-      28
-     ]
-    },
-    {
+     "localized_name": "pass2_sigmas",
      "name": "pass2_sigmas",
      "type": "SIGMAS",
      "links": [
-      33
+      32
      ]
     },
     {
+     "localized_name": "report",
      "name": "report",
      "type": "STRING",
-     "links": []
+     "links": null
     }
    ],
-   "properties": {
-    "Node name for S&R": "H3Stage2Clock"
-   },
-   "title": "H3 Stage-2 Clock (K=3 + RYS Two-Pass)",
    "widgets_values": [
     3,
     "16-32 (balanced, best w/ SelfRefine+)",
@@ -865,131 +1700,217 @@
     16,
     32
    ],
-   "color": "#223"
+   "widgets_values_named": {
+    "keep_fine_bands": 3,
+    "rys_window": "16-32 (balanced, best w/ SelfRefine+)",
+    "rys_alpha": 0.2,
+    "handoff_sigma": 0.65,
+    "custom_loop_start": 16,
+    "custom_loop_end": 32
+   }
   },
   {
    "id": 27,
    "type": "BasicGuider",
    "pos": [
-    2100,
-    240
+    3292.6697265625003,
+    594
    ],
    "size": [
-    220,
-    60
+    159.568359375,
+    46
    ],
    "flags": {},
    "order": 20,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "BasicGuider"
+   },
    "inputs": [
     {
+     "localized_name": "model",
      "name": "model",
      "type": "MODEL",
-     "link": 21
+     "link": 20
     },
     {
+     "localized_name": "conditioning",
      "name": "conditioning",
      "type": "CONDITIONING",
-     "link": 22
+     "link": 21
     }
    ],
    "outputs": [
     {
+     "localized_name": "GUIDER",
      "name": "GUIDER",
      "type": "GUIDER",
      "links": [
-      26
+      25
      ]
     }
-   ],
-   "properties": {
-    "Node name for S&R": "BasicGuider"
-   },
-   "title": "Pass-1 Guider (optional K=3 LoRA)"
+   ]
   },
   {
    "id": 28,
    "type": "BasicGuider",
    "pos": [
-    2440,
-    240
+    3292.6697265625003,
+    770
    ],
    "size": [
-    220,
-    60
+    159.568359375,
+    46
    ],
    "flags": {},
    "order": 21,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "BasicGuider"
+   },
    "inputs": [
     {
+     "localized_name": "model",
      "name": "model",
      "type": "MODEL",
-     "link": 23
+     "link": 22
     },
     {
+     "localized_name": "conditioning",
      "name": "conditioning",
      "type": "CONDITIONING",
-     "link": 24
+     "link": 23
     }
    ],
    "outputs": [
     {
+     "localized_name": "GUIDER",
      "name": "GUIDER",
      "type": "GUIDER",
      "links": [
-      31
+      30
      ]
     }
-   ],
-   "properties": {
-    "Node name for S&R": "BasicGuider"
-   },
-   "title": "Pass-2 Guider (Pure Native Stock)"
+   ]
   },
   {
    "id": 30,
    "type": "SamplerCustomAdvanced",
    "pos": [
-    2620,
-    340
+    3705.7498046875003,
+    130
    ],
    "size": [
-    260,
-    130
+    212.3638671875,
+    106
    ],
    "flags": {},
    "order": 22,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "SamplerCustomAdvanced"
+   },
    "inputs": [
     {
+     "localized_name": "noise",
      "name": "noise",
      "type": "NOISE",
+     "link": 24
+    },
+    {
+     "localized_name": "guider",
+     "name": "guider",
+     "type": "GUIDER",
      "link": 25
     },
     {
-     "name": "guider",
-     "type": "GUIDER",
+     "localized_name": "sampler",
+     "name": "sampler",
+     "type": "SAMPLER",
      "link": 26
     },
     {
-     "name": "sampler",
-     "type": "SAMPLER",
+     "localized_name": "sigmas",
+     "name": "sigmas",
+     "type": "SIGMAS",
      "link": 27
     },
     {
-     "name": "sigmas",
-     "type": "SIGMAS",
-     "link": 28
-    },
-    {
+     "localized_name": "latent_image",
      "name": "latent_image",
      "type": "LATENT",
-     "link": 29
+     "link": 28
     }
    ],
    "outputs": [
     {
+     "localized_name": "output",
+     "name": "output",
+     "type": "LATENT",
+     "links": [
+      33
+     ]
+    },
+    {
+     "localized_name": "denoised_output",
+     "name": "denoised_output",
+     "type": "LATENT",
+     "links": null
+    }
+   ]
+  },
+  {
+   "id": 31,
+   "type": "SamplerCustomAdvanced",
+   "pos": [
+    4018.1136718750004,
+    130
+   ],
+   "size": [
+    212.3638671875,
+    106
+   ],
+   "flags": {},
+   "order": 23,
+   "mode": 0,
+   "properties": {
+    "Node name for S&R": "SamplerCustomAdvanced"
+   },
+   "inputs": [
+    {
+     "localized_name": "noise",
+     "name": "noise",
+     "type": "NOISE",
+     "link": 29
+    },
+    {
+     "localized_name": "guider",
+     "name": "guider",
+     "type": "GUIDER",
+     "link": 30
+    },
+    {
+     "localized_name": "sampler",
+     "name": "sampler",
+     "type": "SAMPLER",
+     "link": 31
+    },
+    {
+     "localized_name": "sigmas",
+     "name": "sigmas",
+     "type": "SIGMAS",
+     "link": 32
+    },
+    {
+     "localized_name": "latent_image",
+     "name": "latent_image",
+     "type": "LATENT",
+     "link": 33
+    }
+   ],
+   "outputs": [
+    {
+     "localized_name": "output",
      "name": "output",
      "type": "LATENT",
      "links": [
@@ -997,256 +1918,292 @@
      ]
     },
     {
+     "localized_name": "denoised_output",
      "name": "denoised_output",
      "type": "LATENT",
-     "links": []
+     "links": null
     }
-   ],
-   "properties": {
-    "Node name for S&R": "SamplerCustomAdvanced"
-   },
-   "title": "Pass 1: K=3 + RYS (sigma >= 0.80)"
-  },
-  {
-   "id": 31,
-   "type": "SamplerCustomAdvanced",
-   "pos": [
-    2940,
-    340
-   ],
-   "size": [
-    260,
-    130
-   ],
-   "flags": {},
-   "order": 23,
-   "mode": 0,
-   "inputs": [
-    {
-     "name": "noise",
-     "type": "NOISE",
-     "link": 30
-    },
-    {
-     "name": "guider",
-     "type": "GUIDER",
-     "link": 31
-    },
-    {
-     "name": "sampler",
-     "type": "SAMPLER",
-     "link": 32
-    },
-    {
-     "name": "sigmas",
-     "type": "SIGMAS",
-     "link": 33
-    },
-    {
-     "name": "latent_image",
-     "type": "LATENT",
-     "link": 34
-    }
-   ],
-   "outputs": [
-    {
-     "name": "output",
-     "type": "LATENT",
-     "links": [
-      35
-     ]
-    },
-    {
-     "name": "denoised_output",
-     "type": "LATENT",
-     "links": []
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "SamplerCustomAdvanced"
-   },
-   "title": "Pass 2: Pure Stock (sigma <= 0.571)"
+   ]
   },
   {
    "id": 32,
    "type": "VAEDecode",
    "pos": [
-    3250,
-    340
+    4330.4775390625,
+    130
    ],
    "size": [
-    200,
-    60
+    140,
+    46
    ],
    "flags": {},
    "order": 24,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "VAEDecode"
+   },
    "inputs": [
     {
+     "localized_name": "samples",
      "name": "samples",
      "type": "LATENT",
-     "link": 35
+     "link": 34
     },
     {
+     "localized_name": "vae",
      "name": "vae",
      "type": "VAE",
-     "link": 36
+     "link": 35
     }
    ],
    "outputs": [
     {
+     "localized_name": "IMAGE",
      "name": "IMAGE",
      "type": "IMAGE",
      "links": [
-      37
+      36
      ]
     }
-   ],
-   "properties": {
-    "Node name for S&R": "VAEDecode"
-   },
-   "title": "Decode Video"
+   ]
   },
   {
    "id": 33,
    "type": "H3ExactRecover",
    "pos": [
-    3500,
-    340
+    4570.4775390625,
+    130
    ],
    "size": [
-    240,
-    70
+    376.4478515625,
+    58
    ],
    "flags": {},
    "order": 25,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "H3ExactRecover"
+   },
    "inputs": [
     {
+     "localized_name": "images",
      "name": "images",
      "type": "IMAGE",
-     "link": 37
+     "link": 36
     },
     {
+     "localized_name": "hold_map",
      "name": "hold_map",
      "type": "STRING",
-     "link": 38
+     "widget": {
+      "name": "hold_map"
+     },
+     "link": 37
     }
    ],
    "outputs": [
     {
+     "localized_name": "IMAGE",
      "name": "IMAGE",
      "type": "IMAGE",
      "links": [
-      39
+      38
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "H3ExactRecover"
-   },
-   "title": "Exact 24fps Recovery"
+   "widgets_values": [
+    ""
+   ],
+   "widgets_values_named": {
+    "hold_map": ""
+   }
   },
   {
    "id": 34,
    "type": "CreateVideo",
    "pos": [
-    3780,
-    340
+    5046.925390625,
+    130
    ],
    "size": [
-    220,
-    90
+    284.158203125,
+    174
    ],
    "flags": {},
    "order": 26,
    "mode": 0,
+   "properties": {
+    "Node name for S&R": "CreateVideo"
+   },
    "inputs": [
     {
+     "localized_name": "images",
      "name": "images",
      "type": "IMAGE",
+     "link": 38
+    },
+    {
+     "localized_name": "fps",
+     "name": "fps",
+     "type": "FLOAT",
+     "widget": {
+      "name": "fps"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "audio",
+     "name": "audio",
+     "shape": 7,
+     "type": "AUDIO",
      "link": 39
     },
     {
-     "name": "audio",
-     "type": "AUDIO",
-     "link": 40
+     "localized_name": "bit_depth",
+     "name": "bit_depth",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "bit_depth"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "color_space",
+     "name": "color_space",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "color_space"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "chroma_subsampling",
+     "name": "chroma_subsampling",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "chroma_subsampling"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "codec",
+     "name": "codec",
+     "shape": 7,
+     "type": "COMBO",
+     "widget": {
+      "name": "codec"
+     },
+     "link": null
     }
    ],
    "outputs": [
     {
+     "localized_name": "VIDEO",
      "name": "VIDEO",
      "type": "VIDEO",
      "links": [
-      41
+      40
      ]
     }
    ],
-   "properties": {
-    "Node name for S&R": "CreateVideo"
-   },
-   "title": "Assemble Recovered Video",
    "widgets_values": [
     24,
-    8
-   ]
+    "auto",
+    "sRGB",
+    "auto",
+    "none"
+   ],
+   "widgets_values_named": {
+    "fps": 24,
+    "bit_depth": "auto",
+    "color_space": "sRGB",
+    "chroma_subsampling": "auto",
+    "codec": "none"
+   }
   },
   {
    "id": 35,
    "type": "SaveVideo",
    "pos": [
-    4040,
-    340
+    5431.08359375,
+    130
    ],
    "size": [
-    280,
-    120
+    270,
+    106
    ],
    "flags": {},
    "order": 27,
    "mode": 0,
+   "properties": {},
    "inputs": [
     {
+     "localized_name": "video",
      "name": "video",
      "type": "VIDEO",
-     "link": 41
+     "link": 40
+    },
+    {
+     "localized_name": "filename_prefix",
+     "name": "filename_prefix",
+     "type": "STRING",
+     "widget": {
+      "name": "filename_prefix"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "format",
+     "name": "format",
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "widget": {
+      "name": "format"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "codec",
+     "name": "format.codec",
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "widget": {
+      "name": "format.codec"
+     },
+     "link": null
+    },
+    {
+     "localized_name": "codec",
+     "name": "codec",
+     "shape": 7,
+     "type": "COMFY_DYNAMICCOMBO_V3",
+     "widget": {
+      "name": "codec"
+     },
+     "link": null
     }
    ],
-   "outputs": [],
-   "properties": {
-    "Node name for S&R": "SaveVideo"
-   },
-   "title": "Save Recovered Clip",
+   "outputs": [
+    {
+     "localized_name": "video",
+     "name": "video",
+     "type": "VIDEO",
+     "links": null
+    }
+   ],
    "widgets_values": [
-    "video/h3_stage2_k3_rys_srp",
+    "video/h3_stage2_k3_rys",
+    "auto",
     "auto",
     "auto"
-   ]
-  },
-  {
-   "id": 99,
-   "type": "Note",
-   "pos": [
-    400,
-    160
    ],
-   "size": [
-    500,
-    210
-   ],
-   "flags": {},
-   "order": 28,
-   "mode": 0,
-   "inputs": [],
-   "outputs": [],
-   "properties": {
-    "Node name for S&R": "Note"
-   },
-   "title": "Stage-2 Clock Quick Notes",
-   "widgets_values": [
-    "EXPERIMENTAL Stage-2 DeRoPE (K=3 + Damped RYS Two-Pass)\nSee docs/STAGE2_CLOCK_GUIDE.md & docs/STAGE2_CLOCK_JOURNEY.md\n\n- SplitSigmas step: 1 = sigma 0.973 (high redraw), 2 = 0.923 (identity lock), 3 = 0.80 (anime)\n- H3Stage2Clock handoff_sigma=0.65 automatically splits Pass 1 (clock+RYS) -> Pass 2 (pure stock <=0.571)\n- Works with NO clock LoRA out of the box (drop a K=3 LoRA before Pass-1 Guider if desired; keep Pass 2 stock!)\n- SelfRefine+ MUST stay at perturb_strength_scale = 1.0 (boost > 1.0 shifts anime colors)\n- Identity-Locked curve [[0,0],[0.5,1],[1,0.5]] skips sigma=0.973 to stop face/camera drift;\n  for live-action silhouettes try standard [[0,1],[0.5,0.5],[1,0.5]]\n- Keep RYS window on 16-32 with SelfRefine+ (20-36 is for plain euler without SelfRefine+)."
-   ],
-   "color": "#332"
+   "widgets_values_named": {
+    "filename_prefix": "video/h3_stage2_k3_rys",
+    "format": "auto",
+    "format.codec": "auto",
+    "codec": "auto"
+   }
   }
  ],
  "links": [
@@ -1268,7 +2225,7 @@
   ],
   [
    3,
-   11,
+   13,
    0,
    12,
    0,
@@ -1279,12 +2236,12 @@
    11,
    1,
    12,
-   1,
+   4,
    "AUDIO"
   ],
   [
    5,
-   12,
+   11,
    0,
    13,
    0,
@@ -1293,14 +2250,14 @@
   [
    6,
    12,
-   2,
+   1,
    14,
    0,
    "INT"
   ],
   [
    7,
-   13,
+   12,
    0,
    15,
    0,
@@ -1311,7 +2268,7 @@
    14,
    0,
    15,
-   1,
+   2,
    "STRING"
   ],
   [
@@ -1359,7 +2316,7 @@
    15,
    2,
    18,
-   2,
+   5,
    "INT"
   ],
   [
@@ -1375,19 +2332,11 @@
    22,
    0,
    25,
-   0,
+   11,
    "SAMPLER"
   ],
   [
    17,
-   17,
-   0,
-   25,
-   1,
-   "LATENT"
-  ],
-  [
-   18,
    25,
    0,
    26,
@@ -1395,7 +2344,7 @@
    "SAMPLER"
   ],
   [
-   19,
+   18,
    15,
    1,
    26,
@@ -1403,31 +2352,31 @@
    "STRING"
   ],
   [
-   20,
+   19,
    21,
    1,
    26,
-   2,
+   5,
    "SIGMAS"
   ],
   [
-   21,
+   20,
    5,
    0,
    27,
    0,
    "MODEL"
+  ],
+  [
+   21,
+   18,
+   0,
+   27,
+   1,
+   "CONDITIONING"
   ],
   [
    22,
-   18,
-   0,
-   27,
-   1,
-   "CONDITIONING"
-  ],
-  [
-   23,
    5,
    0,
    28,
@@ -1435,7 +2384,7 @@
    "MODEL"
   ],
   [
-   24,
+   23,
    18,
    0,
    28,
@@ -1443,7 +2392,7 @@
    "CONDITIONING"
   ],
   [
-   25,
+   24,
    23,
    0,
    30,
@@ -1451,7 +2400,7 @@
    "NOISE"
   ],
   [
-   26,
+   25,
    27,
    0,
    30,
@@ -1459,7 +2408,7 @@
    "GUIDER"
   ],
   [
-   27,
+   26,
    26,
    0,
    30,
@@ -1467,7 +2416,7 @@
    "SAMPLER"
   ],
   [
-   28,
+   27,
    26,
    1,
    30,
@@ -1475,7 +2424,7 @@
    "SIGMAS"
   ],
   [
-   29,
+   28,
    17,
    0,
    30,
@@ -1483,7 +2432,7 @@
    "LATENT"
   ],
   [
-   30,
+   29,
    24,
    0,
    31,
@@ -1491,7 +2440,7 @@
    "NOISE"
   ],
   [
-   31,
+   30,
    28,
    0,
    31,
@@ -1499,7 +2448,7 @@
    "GUIDER"
   ],
   [
-   32,
+   31,
    22,
    0,
    31,
@@ -1507,7 +2456,7 @@
    "SAMPLER"
   ],
   [
-   33,
+   32,
    26,
    2,
    31,
@@ -1515,7 +2464,7 @@
    "SIGMAS"
   ],
   [
-   34,
+   33,
    30,
    0,
    31,
@@ -1523,7 +2472,7 @@
    "LATENT"
   ],
   [
-   35,
+   34,
    31,
    0,
    32,
@@ -1531,7 +2480,7 @@
    "LATENT"
   ],
   [
-   36,
+   35,
    3,
    0,
    32,
@@ -1539,7 +2488,7 @@
    "VAE"
   ],
   [
-   37,
+   36,
    32,
    0,
    33,
@@ -1547,7 +2496,7 @@
    "IMAGE"
   ],
   [
-   38,
+   37,
    15,
    1,
    33,
@@ -1555,7 +2504,7 @@
    "STRING"
   ],
   [
-   39,
+   38,
    33,
    0,
    34,
@@ -1563,15 +2512,15 @@
    "IMAGE"
   ],
   [
-   40,
+   39,
    12,
-   1,
+   2,
    34,
-   1,
+   2,
    "AUDIO"
   ],
   [
-   41,
+   40,
    34,
    0,
    35,
@@ -1583,7 +2532,7 @@
  "config": {},
  "extra": {
   "ds": {
-   "scale": 0.55,
+   "scale": 1,
    "offset": [
     0,
     0
