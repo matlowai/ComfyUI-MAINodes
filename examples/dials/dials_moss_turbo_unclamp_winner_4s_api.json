@@ -2,7 +2,7 @@
   "1": {
     "class_type": "UNETLoader",
     "inputs": {
-      "unet_name": "moss_image_sft_deband.safetensors",
+      "unet_name": "moss_image/moss_image_sft_deband_int8_convrot.safetensors",
       "weight_dtype": "default"
     },
     "_meta": {
@@ -12,7 +12,7 @@
   "2": {
     "class_type": "CLIPLoader",
     "inputs": {
-      "clip_name": "qwen_3_4b_fp8_mixed.safetensors",
+      "clip_name": "moss_image/qwen3.5_9b_int8_convrot.safetensors",
       "type": "moss_image",
       "device": "default"
     },
@@ -23,7 +23,7 @@
   "3": {
     "class_type": "VAELoader",
     "inputs": {
-      "vae_name": "ae.safetensors"
+      "vae_name": "flux2-vae.safetensors"
     },
     "_meta": {
       "title": "Load VAE"
@@ -114,14 +114,14 @@
     }
   },
   "8": {
-    "class_type": "EmptySD3LatentImage",
+    "class_type": "EmptyFlux2LatentImage",
     "inputs": {
       "width": 1024,
       "height": 1024,
       "batch_size": 1
     },
     "_meta": {
-      "title": "Empty Latent (1024x1024)"
+      "title": "Empty Flux2/MOSS Latent (1024x1024)"
     }
   },
   "9": {

@@ -33,11 +33,11 @@
         "Node name for S&R": "UNETLoader"
       },
       "widgets_values": [
-        "moss_image_sft_deband.safetensors",
+        "moss_image/moss_image_sft_deband_int8_convrot.safetensors",
         "default"
       ],
       "widgets_values_named": {
-        "unet_name": "moss_image_sft_deband.safetensors",
+        "unet_name": "moss_image/moss_image_sft_deband_int8_convrot.safetensors",
         "weight_dtype": "default"
       }
     },
@@ -71,12 +71,12 @@
         "Node name for S&R": "CLIPLoader"
       },
       "widgets_values": [
-        "qwen_3_4b_fp8_mixed.safetensors",
+        "moss_image/qwen3.5_9b_int8_convrot.safetensors",
         "moss_image",
         "default"
       ],
       "widgets_values_named": {
-        "clip_name": "qwen_3_4b_fp8_mixed.safetensors",
+        "clip_name": "moss_image/qwen3.5_9b_int8_convrot.safetensors",
         "type": "moss_image",
         "device": "default"
       }
@@ -110,10 +110,10 @@
         "Node name for S&R": "VAELoader"
       },
       "widgets_values": [
-        "ae.safetensors"
+        "flux2-vae.safetensors"
       ],
       "widgets_values_named": {
-        "vae_name": "ae.safetensors"
+        "vae_name": "flux2-vae.safetensors"
       }
     },
     {
@@ -346,8 +346,8 @@
     },
     {
       "id": 8,
-      "type": "EmptySD3LatentImage",
-      "title": "Empty Latent (1024x1024)",
+      "type": "EmptyFlux2LatentImage",
+      "title": "Empty Flux2/MOSS Latent (1024x1024)",
       "pos": [
         400,
         900
@@ -370,7 +370,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "EmptySD3LatentImage"
+        "Node name for S&R": "EmptyFlux2LatentImage"
       },
       "widgets_values": [
         1024,
