@@ -411,8 +411,15 @@ class TurboUnclampForward:
             and self.s_other == 1.0
         )
 
-    def __call__(self, executor, x, timestep, context, transformer_options={}, **kwargs):
+    def __call__(self, executor, x, timestep, context, *args, **kwargs):
         dm = executor.class_obj
+        if self.family == "Krea 2" and len(args) >= 3:
+            transformer_options = args[2] if args[2] is not None else {}
+        elif args:
+            transformer_options = args[0] if args[0] is not None else {}
+        else:
+            transformer_options = kwargs.get("transformer_options") or {}
+
         step_idx = resolve_step_index(transformer_options, timestep)
         use_graft = self.graft is not None and (step_idx + 1) >= self.graft_start_step
         bundle = self.graft if use_graft else self.primary
@@ -420,12 +427,12 @@ class TurboUnclampForward:
         gated = (not use_graft) and (step_idx < self.gate_steps)
 
         if base_strength == 0.0 or (gated and self.step1_scale == 0.0):
-            return executor(x, timestep, context, transformer_options, **kwargs)
+            return executor(x, timestep, context, *args, **kwargs)
 
         if self.family == "MOSS-Image":
             return self._run_moss(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
         if self.family == "Krea 2":
-            return self._run_krea2(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
+            return self._run_krea2(executor, dm, x, timestep, context, args, bundle, base_strength, gated, **kwargs)
         return self._run_h3(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
 
     def _run_moss(self, executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs):
@@ -670,7 +677,7 @@ class TurboUnclampForward:
         self._dev_cache[key] = (aux, small)
         return aux, small
 
-    def _run_krea2(self, executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs):
+    def _run_krea2(self, executor, dm, x, timestep, context, extra_pos_args, bundle, base_strength, gated, **kwargs):
         device = x.device
         factors = self._factors_on(bundle, device)
         aux_factors, small_deltas = self._aux_on(bundle, device)
@@ -751,7 +758,7 @@ class TurboUnclampForward:
                             self._make_krea2_linear_hook(b, pair[0], pair[1], proj, txtlen, eff_gain, do_smd, live_shifts)
                         )
                     )
-            return executor(x, timestep, context, transformer_options=transformer_options, **kwargs)
+            return executor(x, timestep, context, *extra_pos_args, **kwargs)
         finally:
             if hasattr(dm, "diffusion_graphs"):
                 dm.diffusion_graphs = prev_graphs

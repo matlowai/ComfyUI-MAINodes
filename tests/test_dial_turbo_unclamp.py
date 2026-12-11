@@ -446,14 +446,14 @@ class SingleStreamDiT(torch.nn.Module):
         self.blocks = torch.nn.ModuleList([_Krea2Block() for _ in range(N_BLKS)])
         self.last = torch.nn.Linear(D, 16)
 
-    def forward(self, x, timesteps, context, transformer_options={}, **kwargs):
+    def forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
         return WrapperExecutor.new_class_executor(
             self._forward,
             self,
             get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
-        ).execute(x, timesteps, context, transformer_options=transformer_options, **kwargs)
+        ).execute(x, timesteps, context, attention_mask, ref_latents, transformer_options, **kwargs)
 
-    def _forward(self, x, timesteps, context, transformer_options={}, **kwargs):
+    def _forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
         bs, c, h, w = x.shape
         img = self.first(x.flatten(2).transpose(1, 2))  # [1, hw, D]
         txtlen = context.shape[1]
@@ -493,7 +493,7 @@ def test_krea2_and_node(tmp):
     sigmas = torch.tensor([1.0, 0.75, 0.4, 0.1, 0.0])
 
     def call_k2(dm, s, t_opts):
-        return dm(x, torch.tensor([s]), ctx, t_opts).detach().clone()
+        return dm(x, torch.tensor([s]), ctx, transformer_options=t_opts).detach().clone()
 
     m_id, rep = tu.apply_turbo_unclamp(p_k2, lora_k2, strength=1.0, mean_clamp=1.0, gate_steps=1)
     m_ng, _ = tu.apply_turbo_unclamp(p_k2, lora_k2, strength=1.0, mean_clamp=0.0, gate_steps=0)
