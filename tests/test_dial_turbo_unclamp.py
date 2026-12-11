@@ -512,12 +512,149 @@ def test_krea2_and_node(tmp):
         assert len(blk.mlp.up._forward_hooks) == 0, "Krea 2 mlp.up hook leaked"
 
 
+class _IG46Attn(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.qkv = torch.nn.Linear(D, 3 * D, bias=False)
+        self.o = torch.nn.Linear(D, D, bias=False)
+
+    def forward(self, x):
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        return self.o((q + k + v) / 3.0)
+
+
+class _IG46FFN(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w1 = torch.nn.Linear(D, FFN, bias=False)
+        self.w2 = torch.nn.Linear(FFN, D, bias=False)
+        self.w3 = torch.nn.Linear(D, FFN, bias=False)
+
+    def forward(self, x):
+        return self.w2(torch.nn.functional.silu(self.w1(x)) * self.w3(x))
+
+
+class _IG46Block(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attention = _IG46Attn()
+        self.feed_forward = _IG46FFN()
+        self.adaln_modulation = torch.nn.Linear(8, 4 * D, bias=True)
+
+    def forward(self, x, adaln_in):
+        sc_a, gt_a, sc_m, gt_m = self.adaln_modulation(adaln_in).chunk(4, dim=-1)
+        x = x + torch.tanh(gt_a) * self.attention(x * (1.0 + sc_a))
+        x = x + torch.tanh(gt_m) * self.feed_forward(x * (1.0 + sc_m))
+        return x
+
+
+class Ideogram4Transformer2DModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.input_proj = torch.nn.Linear(16, D, bias=True)
+        self.adaln_proj = torch.nn.Linear(1, 8, bias=True)
+        self.layers = torch.nn.ModuleList([_IG46Block() for _ in range(N_BLKS)])
+        self.final_lin = torch.nn.Linear(D, 16, bias=True)
+
+    def forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
+        return WrapperExecutor.new_class_executor(
+            self._forward,
+            self,
+            get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+        ).execute(x, timesteps, context, attention_mask, transformer_options, **kwargs)
+
+    def _forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
+        bs, c, h, w = x.shape
+        img = self.input_proj(x.flatten(2).transpose(1, 2))
+        hw = img.shape[1]
+        comb = torch.cat((context, img), dim=1) if context is not None else img
+        ad = self.adaln_proj(timesteps.view(1, 1, 1).to(img.dtype))
+        for lyr in self.layers:
+            comb = lyr(comb, ad)
+        return self.final_lin(comb[:, -hw:]).transpose(1, 2).reshape(bs, c, h, w)
+
+
+def make_ig46_lora_file(path, rank=4, seed=61, diffusers=False):
+    g = torch.Generator().manual_seed(seed)
+    sd = {}
+    for b in range(N_BLKS):
+        entries = [
+            ("adaln_modulation", 4 * D, 8),
+            ("feed_forward.w1", FFN, D),
+            ("feed_forward.w2", D, FFN),
+            ("feed_forward.w3", FFN, D),
+        ]
+        if diffusers:
+            entries += [
+                ("attention.to_q", D, D),
+                ("attention.to_k", D, D),
+                ("attention.to_v", D, D),
+                ("attention.to_out.0", D, D),
+            ]
+            root = "transformer"
+        else:
+            entries += [("attention.qkv", 3 * D, D), ("attention.o", D, D)]
+            root = "diffusion_model"
+        for nm, dout, din in entries:
+            pfx = f"{root}.layers.{b}.{nm}"
+            sd[f"{pfx}.lora_A.weight"] = torch.randn(rank, din, generator=g) * 0.1
+            sd[f"{pfx}.lora_B.weight"] = torch.randn(dout, rank, generator=g) * 0.1
+            sd[f"{pfx}.alpha"] = torch.tensor(float(rank))
+    save_file(sd, path)
+    return sd
+
+
+def test_ig46_and_native_graft(tmp):
+    torch.manual_seed(29)
+    dm_ig = Ideogram4Transformer2DModel().eval()
+    p_ig = comfy.model_patcher.ModelPatcher(_Wrap(dm_ig), torch.device("cpu"), torch.device("cpu"))
+    lora_comfy = os.path.join(tmp, "ig46_comfy.safetensors")
+    lora_diff = os.path.join(tmp, "ig46_diffusers.safetensors")
+    make_ig46_lora_file(lora_comfy, rank=4, seed=61, diffusers=False)
+    make_ig46_lora_file(lora_diff, rank=4, seed=67, diffusers=True)
+
+    x = torch.randn(1, 16, 3, 4)  # hw = 12
+    ctx = torch.randn(1, 5, D)
+    sigmas = torch.tensor([0.9999, 0.9575, 0.8315, 0.5197, 0.0])
+
+    def call_ig(dm, s, t_opts):
+        return dm(x, torch.tensor([s]), ctx, None, t_opts).detach().clone()
+
+    # Base reference (no LoRA)
+    o_base = run_sampler(p_ig, sigmas, call_ig)
+
+    # Full LoRA + QR-SVD R1 + Native Base Graft (Step 1 LoRA -> Steps 2..4 exact bit-identical base!)
+    m_full, rep = tu.apply_turbo_unclamp(p_ig, lora_comfy, strength=1.0, mean_clamp=1.0, gate_steps=1)
+    assert "Ideogram 4.6" in rep
+    m_graft, rep_g = tu.apply_turbo_unclamp(
+        p_ig, lora_comfy, strength=1.0, mean_clamp=1.0, max_rank=1,
+        graft_lora_path=tu.NATIVE_BASE_GRAFT, graft_start_step=2,
+    )
+    assert "native base" in rep_g
+    o_full = run_sampler(m_full, sigmas, call_ig)
+    o_graft = run_sampler(m_graft, sigmas, call_ig)
+    assert float((o_full[0][0] - o_base[0][0]).abs().max()) > 1e-4, "IG 4.6 LoRA had no effect on Step 1"
+    assert float((o_graft[0][0] - o_base[0][0]).abs().max()) > 1e-4, "IG 4.6 Native Graft Step 1 did not apply LoRA"
+    for step_idx in (1, 2, 3):
+        assert torch.equal(o_graft[step_idx][0], o_base[step_idx][0]), f"IG 4.6 Native Graft leaked LoRA into Step {step_idx + 1}"
+
+    # Diffusers split to_q/to_k/to_v/to_out.0 format loads cleanly too
+    m_diff, rep_d = tu.apply_turbo_unclamp(p_ig, lora_diff, strength=1.0, mean_clamp=0.25, max_rank=2)
+    assert "Ideogram 4.6" in rep_d
+    o_diff = run_sampler(m_diff, sigmas, call_ig)
+    assert float((o_diff[0][0] - o_base[0][0]).abs().max()) > 1e-4, "IG 4.6 Diffusers LoRA had no effect"
+    for lyr in dm_ig.layers:
+        assert len(lyr.attention.qkv._forward_hooks) == 0, "IG 4.6 qkv hook leaked"
+        assert len(lyr.adaln_modulation._forward_hooks) == 0, "IG 4.6 adaln hook leaked"
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_qr_svd_and_moss(tmp)
         test_h3_and_node(tmp)
         test_krea2_and_node(tmp)
-    print("dial turbo unclamp: QR-SVD, MOSS/H3/Krea2 bit-for-bit identity, S/M/D, fused-QKV, hook cleanup, graft and node passed")
+        test_ig46_and_native_graft(tmp)
+    print("dial turbo unclamp: QR-SVD, MOSS/H3/Krea2/IG4.6 identity, S/M/D, fused-QKV, hook cleanup, native graft and node passed")
 
 
 if __name__ == "__main__":

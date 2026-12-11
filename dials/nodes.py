@@ -470,8 +470,8 @@ class TurboUnclamp(io.ComfyNode):
                                tooltip="Expert D component scale: per-token spatial deviation."),
                 io.Float.Input("s_other", default=1.0, min=0.0, max=2.0, step=0.05, advanced=True,
                                tooltip="Expert scale on non-image/non-video tokens (text, refs, audio) during Step 1."),
-                io.Combo.Input("graft_lora_name", options=["none", *loras], default="none", optional=True, advanced=True,
-                               tooltip="Optional late-step refinement LoRA (e.g. 8-step R4 on Steps 3+ over a 4-step R1 early base)."),
+                io.Combo.Input("graft_lora_name", options=["none", turbo_unclamp.NATIVE_BASE_GRAFT, *loras], default="none", optional=True, advanced=True,
+                               tooltip="Optional late-step refinement LoRA (e.g. 8-step R4 on Steps 3+), or '(native_base)' to drop Turbo LoRA cleanly from graft_start_step onward (e.g. Ideogram 4.6 5-Step Native Graft)."),
                 io.Float.Input("graft_strength", default=1.0, min=-4.0, max=4.0, step=0.05, optional=True, advanced=True),
                 io.Int.Input("graft_start_step", default=3, min=2, max=16, step=1, optional=True, advanced=True,
                              tooltip="1-indexed step where the graft LoRA takes over (e.g. 3 = Steps 3+)."),
@@ -509,7 +509,9 @@ class TurboUnclamp(io.ComfyNode):
             return io.NodeOutput(model, ui=ui.PreviewText("Turbo Unclamp: no LoRA selected (pass-through)"))
         lora_path = turbo_unclamp.resolve_lora_path(lora_name)
         graft_path = None
-        if graft_lora_name and graft_lora_name != "none":
+        if graft_lora_name == turbo_unclamp.NATIVE_BASE_GRAFT:
+            graft_path = turbo_unclamp.NATIVE_BASE_GRAFT
+        elif graft_lora_name and graft_lora_name != "none":
             graft_path = turbo_unclamp.resolve_lora_path(graft_lora_name)
         m, report = turbo_unclamp.apply_turbo_unclamp(
             model=model,

@@ -292,6 +292,41 @@ def main():
         for blk in dm_k2.blocks:
             assert len(blk._forward_hooks) == 0, "Krea 2 basin hook leaked"
 
+        # 6c. Ideogram 4.6 Ideogram4Transformer2DModel trailing-image-token steering
+        class Ideogram4Transformer2DModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([torch.nn.Identity() for _ in range(N_BLKS)])
+
+            def forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
+                return WrapperExecutor.new_class_executor(
+                    self._forward,
+                    self,
+                    get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+                ).execute(x, timesteps, context, attention_mask, transformer_options, **kwargs)
+
+            def _forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
+                bs, c, h, w = x.shape
+                img = x.flatten(2).transpose(1, 2)  # [1, h*w, D]
+                hw = img.shape[1]
+                comb = torch.cat((context, img), dim=1)
+                for lyr in self.layers:
+                    comb = lyr(comb)
+                return comb[:, -hw:].transpose(1, 2).reshape(bs, D, h, w), comb[:, :-hw]
+
+        ig_path = os.path.join(tmp, "ig46.basin.safetensors")
+        basins.save_basin_file(ig_path, {3: per_block[3]}, model_family="Ideogram 4.6", method="counterfactual_rollout", collapsed_block=3)
+        dm_ig = Ideogram4Transformer2DModel().eval()
+        p_ig = comfy.model_patcher.ModelPatcher(_Wrap(dm_ig), torch.device("cpu"), torch.device("cpu"))
+        mig, _ = basins.apply_basin_rack(p_ig, ig_path, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="both")
+        x_ig = torch.zeros(1, D, 6, 8)  # non-square 6x8 grid
+        o_ig = run_sampler(mig, sigmas, lambda d, s, opts: d(x_ig, torch.tensor([s]), ctx, None, opts))
+        assert float(o_ig[0][0][0].abs().max()) > 1e-3, "IG 4.6 Step-1 basin steering did not apply"
+        assert torch.equal(o_ig[0][0][1], ctx), "IG 4.6 text tokens must stay untouched"
+        assert float(o_ig[1][0][0].abs().max()) == 0.0, "IG 4.6 Step 2 must stay untouched"
+        for lyr in dm_ig.layers:
+            assert len(lyr._forward_hooks) == 0, "IG 4.6 basin hook leaked"
+
         # 7. All-zero pass-through & V3 node registration
         m_zero, _ = basins.apply_basin_rack(patcher, v1_path, [0.0] * 6)
         assert m_zero is patcher
@@ -301,7 +336,7 @@ def main():
         out_live = nodes.BasinDialRack.execute(model=patcher, basin_file=v1_path, strength=0.5, dial_1=1.0).result[0]
         assert out_live is not patcher
 
-    print("dial basins: schema v1/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, H3, Krea2 and node passed")
+    print("dial basins: schema v1/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, H3, Krea2, IG4.6 and node passed")
 
 
 if __name__ == "__main__":

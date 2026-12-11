@@ -56,6 +56,22 @@ KREA2_FFN_PROJS = ("mlp.up", "mlp.gate", "mlp.down")
 KREA2_ATTN_PROJS = ("attn.wq", "attn.wk", "attn.wv", "attn.wo", "attn.gate")
 KREA2_ADALN_SLOT = {"attn.wq": 1, "attn.wk": 1, "attn.wv": 1, "attn.gate": 1, "mlp.up": 4, "mlp.gate": 4}
 
+IG46_PROJS = (
+    "adaln_modulation",
+    "attention.qkv",
+    "attention.to_q",
+    "attention.to_k",
+    "attention.to_v",
+    "attention.o",
+    "feed_forward.w1",
+    "feed_forward.w2",
+    "feed_forward.w3",
+)
+IG46_FFN_PROJS = ("feed_forward.w1", "feed_forward.w2", "feed_forward.w3")
+IG46_ATTN_PROJS = ("adaln_modulation", "attention.qkv", "attention.to_q", "attention.to_k", "attention.to_v", "attention.o")
+IG46_ADALN_PROJS = {"attention.qkv", "attention.to_q", "attention.to_k", "attention.to_v", "feed_forward.w1", "feed_forward.w3"}
+NATIVE_BASE_GRAFT = "(native_base)"
+
 _MOSS_KEY_RE = re.compile(
     r"^(?:(?:diffusion_model|transformer|model)\.)?layers\.(\d+)\.proj\."
     r"(q|k|v|qkv|o|ffn_up_gate|ffn_down)\.(lora_down|lora_up|lora_A|lora_B)\.weight$"
@@ -78,6 +94,11 @@ _KREA2_AUX_RE = re.compile(
 _KREA2_DIFF_RE = re.compile(
     r"^(?:(?:diffusion_model|transformer|model)\.)?([A-Za-z0-9_.]+)\.(diff|diff_b)$"
 )
+_IG46_KEY_RE = re.compile(
+    r"^(?:(?:diffusion_model|transformer|model)\.)?layers\.(\d+)\."
+    r"(adaln_modulation|attention\.(?:qkv|o|to_q|to_k|to_v|to_out\.0)|feed_forward\.w[123])\."
+    r"(lora_down|lora_up|lora_A|lora_B)\.weight$"
+)
 
 
 def detect_family(model) -> str:
@@ -89,8 +110,10 @@ def detect_family(model) -> str:
         return "MiniMax H3"
     if cls_name == "SingleStreamDiT":
         return "Krea 2"
+    if cls_name in ("Ideogram4Transformer2DModel", "Ideogram4Transformer"):
+        return "Ideogram 4.6"
     raise ValueError(
-        f"Turbo Unclamp supports MOSS-Image, MiniMax H3, and Krea 2 so far, got {cls_name}"
+        f"Turbo Unclamp supports MOSS-Image, MiniMax H3, Krea 2, and Ideogram 4.6 so far, got {cls_name}"
     )
 
 
@@ -129,6 +152,12 @@ def _allowed_projs(family: str, proj_mode: str) -> set[str]:
         if proj_mode == "attn_only":
             return set(KREA2_ATTN_PROJS)
         return set(KREA2_PROJS)
+    if family == "Ideogram 4.6":
+        if proj_mode == "ffn_only":
+            return set(IG46_FFN_PROJS)
+        if proj_mode == "attn_only":
+            return set(IG46_ATTN_PROJS)
+        return set(IG46_PROJS)
     if proj_mode == "ffn_only":
         return set(H3_FFN_PROJS)
     if proj_mode == "attn_only":
@@ -147,6 +176,14 @@ def _match_key(key: str, family: str):
         m = _KREA2_KEY_RE.match(key)
         if m:
             b, proj, kind = int(m.group(1)), m.group(2), m.group(3)
+            return b, proj, ("A" if kind in ("lora_down", "lora_A") else "B")
+        return None
+    if family == "Ideogram 4.6":
+        m = _IG46_KEY_RE.match(key)
+        if m:
+            b, proj, kind = int(m.group(1)), m.group(2), m.group(3)
+            if proj == "attention.to_out.0":
+                proj = "attention.o"
             return b, proj, ("A" if kind in ("lora_down", "lora_A") else "B")
         return None
     m = _H3_KEY_RE.match(key)
@@ -415,6 +452,8 @@ class TurboUnclampForward:
         dm = executor.class_obj
         if self.family == "Krea 2" and len(args) >= 3:
             transformer_options = args[2] if args[2] is not None else {}
+        elif self.family == "Ideogram 4.6" and len(args) >= 2:
+            transformer_options = args[1] if args[1] is not None else {}
         elif args:
             transformer_options = args[0] if args[0] is not None else {}
         else:
@@ -426,13 +465,15 @@ class TurboUnclampForward:
         base_strength = self.graft_strength if use_graft else self.strength
         gated = (not use_graft) and (step_idx < self.gate_steps)
 
-        if base_strength == 0.0 or (gated and self.step1_scale == 0.0):
+        if (use_graft and bundle.get("native_base")) or base_strength == 0.0 or (gated and self.step1_scale == 0.0):
             return executor(x, timestep, context, *args, **kwargs)
 
         if self.family == "MOSS-Image":
             return self._run_moss(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
         if self.family == "Krea 2":
             return self._run_krea2(executor, dm, x, timestep, context, args, bundle, base_strength, gated, **kwargs)
+        if self.family == "Ideogram 4.6":
+            return self._run_ig46(executor, dm, x, timestep, context, args, bundle, base_strength, gated, **kwargs)
         return self._run_h3(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
 
     def _run_moss(self, executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs):
@@ -796,6 +837,109 @@ class TurboUnclampForward:
 
         return hook
 
+    def _run_ig46(self, executor, dm, x, timestep, context, extra_pos_args, bundle, base_strength, gated, **kwargs):
+        device = x.device
+        hw = int(x.shape[-2] * x.shape[-1])
+        factors = self._factors_on(bundle, device)
+        eff_gain = base_strength * (self.step1_scale if gated else 1.0)
+        do_smd = gated and (not self._is_identity_smd())
+
+        handles = []
+        forced_restore: list[tuple[torch.nn.Module, bool, Any]] = []
+        try:
+            for b, blk in enumerate(dm.layers):
+                fused_qkv = factors.get((b, "attention.qkv"))
+                split_qkv = [
+                    (idx, factors[(b, nm)])
+                    for idx, nm in enumerate(("attention.to_q", "attention.to_k", "attention.to_v"))
+                    if (b, nm) in factors
+                ]
+                if (fused_qkv is not None or split_qkv) and hasattr(blk, "attention") and hasattr(blk.attention, "qkv"):
+                    qkv_mod = blk.attention.qkv
+                    had = hasattr(qkv_mod, "comfy_force_forward")
+                    prev = getattr(qkv_mod, "comfy_force_forward", None)
+                    qkv_mod.comfy_force_forward = True
+                    forced_restore.append((qkv_mod, had, prev))
+                    handles.append(
+                        qkv_mod.register_forward_hook(
+                            self._make_ig46_qkv_hook(fused_qkv, split_qkv, hw, eff_gain, do_smd)
+                        )
+                    )
+
+                for proj in ("adaln_modulation", "attention.o", "feed_forward.w1", "feed_forward.w2", "feed_forward.w3"):
+                    pair = factors.get((b, proj))
+                    if pair is None:
+                        continue
+                    try:
+                        mod_lin = blk.get_submodule(proj)
+                    except AttributeError:
+                        continue
+                    had = hasattr(mod_lin, "comfy_force_forward")
+                    prev = getattr(mod_lin, "comfy_force_forward", None)
+                    mod_lin.comfy_force_forward = True
+                    forced_restore.append((mod_lin, had, prev))
+                    handles.append(
+                        mod_lin.register_forward_hook(
+                            self._make_ig46_linear_hook(pair[0], pair[1], proj, hw, eff_gain, do_smd)
+                        )
+                    )
+            return executor(x, timestep, context, *extra_pos_args, **kwargs)
+        finally:
+            for h in handles:
+                h.remove()
+            for mod_lin, had, prev in forced_restore:
+                if had:
+                    mod_lin.comfy_force_forward = prev
+                elif hasattr(mod_lin, "comfy_force_forward"):
+                    delattr(mod_lin, "comfy_force_forward")
+
+    def _make_ig46_linear_hook(self, B, A, proj_name, hw, eff_gain, do_smd):
+        apply_smd = do_smd and (proj_name in IG46_ADALN_PROJS or self.clamp_mode == "all_projs")
+        s_shift, s_mean, s_dev, s_other = self.s_shift, self.mean_clamp, self.s_dev, self.s_other
+
+        def hook(_mod, inp, out):
+            x_in = inp[0].float()  # [B, L_cond + hw, D] (or [B, 1, adaln_dim] for adaln_modulation)
+            if not apply_smd or x_in.ndim < 3 or x_in.shape[1] < hw:
+                return out + _factor_delta(x_in, B, A, eff_gain).to(dtype=out.dtype)
+            # Ideogram 4.6 has zero AdaLN shift (shift=None); image tokens occupy the trailing `hw` slice
+            h_img = _apply_smd_decomposition(x_in[:, -hw:, :], None, s_shift, s_mean, s_dev, token_dim=1)
+            d_img = _factor_delta(h_img, B, A, eff_gain)
+            if x_in.shape[1] > hw:
+                d_pre = _factor_delta(x_in[:, :-hw, :], B, A, eff_gain * s_other)
+                delta = torch.cat((d_pre, d_img), dim=1)
+            else:
+                delta = d_img
+            return out + delta.to(dtype=out.dtype)
+
+        return hook
+
+    def _make_ig46_qkv_hook(self, fused_f, split_f, hw, eff_gain, do_smd):
+        s_shift, s_mean, s_dev, s_other = self.s_shift, self.mean_clamp, self.s_dev, self.s_other
+
+        def hook(_mod, inp, out):
+            x_in = inp[0].float()
+            if do_smd and x_in.ndim >= 3 and x_in.shape[1] >= hw:
+                h_img = _apply_smd_decomposition(x_in[:, -hw:, :], None, s_shift, s_mean, s_dev, token_dim=1)
+                x_eff = torch.cat((x_in[:, :-hw, :] * s_other, h_img), dim=1) if x_in.shape[1] > hw else h_img
+            elif do_smd:
+                x_eff = x_in * s_other
+            else:
+                x_eff = x_in
+
+            res = out
+            if fused_f is not None:
+                res = res + _factor_delta(x_eff, fused_f[0], fused_f[1], eff_gain).to(dtype=out.dtype)
+            if split_f:
+                if res is out:
+                    res = out.clone()
+                dim = res.shape[-1] // 3
+                for idx, (B_s, A_s) in split_f:
+                    d_s = _factor_delta(x_eff, B_s, A_s, eff_gain).to(dtype=res.dtype)
+                    res[..., idx * dim:(idx + 1) * dim] = res[..., idx * dim:(idx + 1) * dim] + d_s
+            return res
+
+        return hook
+
 
 def apply_turbo_unclamp(
     model,
@@ -824,7 +968,9 @@ def apply_turbo_unclamp(
         lora_path, family, min_block=min_block, max_block=max_block, max_rank=max_rank, proj_mode=proj_mode
     )
     graft = None
-    if graft_lora_path:
+    if graft_lora_path == NATIVE_BASE_GRAFT:
+        graft = {"name": NATIVE_BASE_GRAFT, "native_base": True}
+    elif graft_lora_path:
         graft = load_factored_lora(
             graft_lora_path, family, min_block=graft_min_block, max_block=-1, max_rank=graft_max_rank, proj_mode="all"
         )
@@ -858,11 +1004,14 @@ def apply_turbo_unclamp(
         f"(S={s_shift:g}, M={mean_clamp:g}, D={s_dev:g}, other={s_other:g}, step1_scale={step1_scale:g}, mode={clamp_mode})",
     ]
     if graft is not None:
-        lines.append(
-            f"  quality graft (Step {graft_start_step}+): {graft['name']} "
-            f"(strength={graft_strength:g}, rank {graft['max_rank_in']}->{graft['max_rank_out']}, "
-            f"{graft['active_pairs']} layers, {graft['fp32_mb']:.2f} MB fp32)"
-        )
+        if graft.get("native_base"):
+            lines.append(f"  quality graft (Step {graft_start_step}+): native base (0 LoRA — drop Turbo after Step {graft_start_step - 1})")
+        else:
+            lines.append(
+                f"  quality graft (Step {graft_start_step}+): {graft['name']} "
+                f"(strength={graft_strength:g}, rank {graft['max_rank_in']}->{graft['max_rank_out']}, "
+                f"{graft['active_pairs']} layers, {graft['fp32_mb']:.2f} MB fp32)"
+            )
     return m, "\n".join(lines)
 
 

@@ -371,6 +371,8 @@ class BasinForward:
     def __call__(self, executor, x, timestep, context, *args, **kwargs):
         if self.family == "Krea 2" and len(args) >= 3:
             transformer_options = args[2] if args[2] is not None else {}
+        elif self.family == "Ideogram 4.6" and len(args) >= 2:
+            transformer_options = args[1] if args[1] is not None else {}
         elif args:
             transformer_options = args[0] if args[0] is not None else {}
         else:
@@ -379,6 +381,46 @@ class BasinForward:
         step_idx = turbo_unclamp.resolve_step_index(transformer_options, timestep)
         if step_idx >= self.gate_steps or self.strength == 0.0 or not any(abs(c) > 1e-9 for c in self.coeffs):
             return executor(x, timestep, context, *args, **kwargs)
+
+        if self.family == "Ideogram 4.6":
+            dm = executor.class_obj
+            device = x.device
+            hp, wp = int(x.shape[-2]), int(x.shape[-1])
+            hw = int(hp * wp)
+            active = [b for b in self.blocks if b in self.basin["per_block"] and b < len(dm.layers)]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            handles = []
+            try:
+                for b in active:
+                    entry = self.basin["per_block"][b]
+                    d_hw = None
+                    d_ch = None
+                    if self.space in ("spatial", "both") and "basis_sp" in entry:
+                        d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, hp, wp, per_block_gain, device)
+                    if self.space in ("channel", "both") and "basis_ch" in entry:
+                        d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
+                    if d_hw is None and d_ch is None:
+                        continue
+
+                    def _mk_ig4_hook(dhw, dch):
+                        def _hk(_mod, _inp, out):
+                            if out.shape[1] < hw:
+                                return out
+                            res = out.clone()
+                            sl = res[:, -hw:, :]
+                            if dhw is not None:
+                                sl = sl + dhw.to(device=res.device, dtype=res.dtype)
+                            if dch is not None:
+                                sl = sl + dch.to(device=res.device, dtype=res.dtype).view(1, 1, -1)
+                            res[:, -hw:, :] = sl
+                            return res
+                        return _hk
+
+                    handles.append(dm.layers[b].register_forward_hook(_mk_ig4_hook(d_hw, d_ch)))
+                return executor(x, timestep, context, *args, **kwargs)
+            finally:
+                for h in handles:
+                    h.remove()
 
         if self.family == "Krea 2":
             dm = executor.class_obj
