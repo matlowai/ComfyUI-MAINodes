@@ -381,16 +381,16 @@ class BasinForward:
             _, _, h, w = x.shape
             hw = int(h * w)
             device = x.device
-            for b in self.blocks:
-                entry = self.basin["per_block"].get(b)
-                if entry is None:
-                    continue
+            active = [b for b in self.blocks if b in self.basin["per_block"]]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            for b in active:
+                entry = self.basin["per_block"][b]
                 d_hw = None
                 d_ch = None
                 if self.space in ("spatial", "both") and "basis_sp" in entry:
-                    d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, h, w, self.strength, device)
+                    d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, h, w, per_block_gain, device)
                 if self.space in ("channel", "both") and "basis_ch" in entry:
-                    d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, self.strength, device)
+                    d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
                 if d_hw is None and d_ch is None:
                     continue
                 dit[("single_block", b)] = _MossBasinBlockPatch(d_hw, d_ch, hw, dit.get(("single_block", b)))
@@ -401,16 +401,16 @@ class BasinForward:
             # Pad to patch size (1, 2, 2) just like MiniMaxH3Model._forward
             hp = (int(vid_x.shape[3]) + 1) // 2
             wp = (int(vid_x.shape[4]) + 1) // 2
-            for b in self.blocks:
-                entry = self.basin["per_block"].get(b)
-                if entry is None:
-                    continue
+            active = [b for b in self.blocks if b in self.basin["per_block"]]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            for b in active:
+                entry = self.basin["per_block"][b]
                 d_hw = None
                 d_ch = None
                 if self.space in ("spatial", "both") and "basis_sp" in entry:
-                    d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, hp, wp, self.strength, device)
+                    d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, hp, wp, per_block_gain, device)
                 if self.space in ("channel", "both") and "basis_ch" in entry:
-                    d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, self.strength, device)
+                    d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
                 if d_hw is None and d_ch is None:
                     continue
                 dit[("double_block", b)] = _H3BasinBlockPatch(d_hw, d_ch, latent_t, dit.get(("double_block", b)))

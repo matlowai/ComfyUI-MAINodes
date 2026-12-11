@@ -13,4 +13,4 @@ Spatial bases are stored on a coarse `4x4` grid and bilinearly interpolated to t
 3. **Auto-Spread (`auto_spread_radius > 0`)**: Draws a deterministic vector keyed by `auto_spread_seed` (wire your sampler seed) for automatic per-seed variety with zero extra NFEs.
 
 ## Combining with Turbo Unclamp
-Chain **Turbo Unclamp** → **Basin Dial Rack** → **KSampler** (and optionally **Dial Rack** for prompt-space dials). Both nodes dynamically read the sampler's actual sigma schedule and fire cleanly on Step 1 only.
+Chain **Turbo Unclamp (`mean_clamp = 0.25`)** → **Basin Dial Rack (`strength = 2.0–2.5`)** → **KSampler** (and optionally **Dial Rack** for prompt-space dials). Leaving `mean_clamp = 1.0` keeps the Turbo Step-1 attractor clamped and resists basin steering; unclamping `M` to `0.25` lets `strength = 2.0–2.5` hop cleanly between distinct sharp local minima. Multi-block basin files are automatically normalized by `1 / sqrt(num_blocks)` so one strength scale works consistently across single-block and multi-block files.
