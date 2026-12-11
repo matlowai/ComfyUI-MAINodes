@@ -253,6 +253,45 @@ def main():
         assert float((o_chain[0][0][0] - o_tu_only[0][0][0]).detach().abs().max()) > 1e-3, "BasinDialRack did not apply after TurboUnclamp"
         assert torch.equal(o_chain[1][0][0], o_tu_only[1][0][0]), "BasinDialRack leaked into Step 2 when chained with TurboUnclamp"
 
+        # 6b. Krea 2 SingleStreamDiT 6-arg WrapperExecutor spatial + channel steering
+        class SingleStreamDiT(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch = 2
+                self.diffusion_graphs = True
+                self.blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(N_BLKS)])
+
+            def forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
+                return WrapperExecutor.new_class_executor(
+                    self._forward,
+                    self,
+                    get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+                ).execute(x, timesteps, context, attention_mask, ref_latents, transformer_options, **kwargs)
+
+            def _forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
+                bs, c, h, w = x.shape
+                hp, wp = h // self.patch, w // self.patch
+                img = x[:, :, :hp, :wp].flatten(2).transpose(1, 2)  # [1, hp*wp, D]
+                txtlen = context.shape[1]
+                comb = torch.cat((context, img), dim=1)
+                for blk in self.blocks:
+                    comb = blk(comb)
+                return comb[:, txtlen:].transpose(1, 2).reshape(bs, D, hp, wp), comb[:, :txtlen]
+
+        k2_path = os.path.join(tmp, "k2.basin.safetensors")
+        basins.save_basin_file(k2_path, {3: per_block[3]}, model_family="Krea 2", method="counterfactual_rollout", collapsed_block=3)
+        dm_k2 = SingleStreamDiT().eval()
+        p_k2 = comfy.model_patcher.ModelPatcher(_Wrap(dm_k2), torch.device("cpu"), torch.device("cpu"))
+        mk2, _ = basins.apply_basin_rack(p_k2, k2_path, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="both")
+        x_k2 = torch.zeros(1, D, 12, 16)  # hp=6, wp=8
+        o_k2 = run_sampler(mk2, sigmas, lambda d, s, opts: d(x_k2, torch.tensor([s]), ctx, transformer_options=opts))
+        assert float(o_k2[0][0][0].abs().max()) > 1e-3, "Krea 2 Step-1 basin steering did not apply"
+        assert torch.equal(o_k2[0][0][1], ctx), "Krea 2 text tokens must stay untouched"
+        assert float(o_k2[1][0][0].abs().max()) == 0.0, "Krea 2 Step 2 must stay untouched"
+        assert dm_k2.diffusion_graphs is True, "Krea 2 diffusion_graphs flag was not restored"
+        for blk in dm_k2.blocks:
+            assert len(blk._forward_hooks) == 0, "Krea 2 basin hook leaked"
+
         # 7. All-zero pass-through & V3 node registration
         m_zero, _ = basins.apply_basin_rack(patcher, v1_path, [0.0] * 6)
         assert m_zero is patcher
@@ -262,7 +301,7 @@ def main():
         out_live = nodes.BasinDialRack.execute(model=patcher, basin_file=v1_path, strength=0.5, dial_1=1.0).result[0]
         assert out_live is not patcher
 
-    print("dial basins: schema v1/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, H3 and node passed")
+    print("dial basins: schema v1/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, H3, Krea2 and node passed")
 
 
 if __name__ == "__main__":

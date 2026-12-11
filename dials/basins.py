@@ -368,10 +368,65 @@ class BasinForward:
     def to(self, device_or_dtype):
         return self
 
-    def __call__(self, executor, x, timestep, context, transformer_options={}, **kwargs):
+    def __call__(self, executor, x, timestep, context, *args, **kwargs):
+        if self.family == "Krea 2" and len(args) >= 3:
+            transformer_options = args[2] if args[2] is not None else {}
+        elif args:
+            transformer_options = args[0] if args[0] is not None else {}
+        else:
+            transformer_options = kwargs.get("transformer_options") or {}
+
         step_idx = turbo_unclamp.resolve_step_index(transformer_options, timestep)
         if step_idx >= self.gate_steps or self.strength == 0.0 or not any(abs(c) > 1e-9 for c in self.coeffs):
-            return executor(x, timestep, context, transformer_options, **kwargs)
+            return executor(x, timestep, context, *args, **kwargs)
+
+        if self.family == "Krea 2":
+            dm = executor.class_obj
+            device = x.device
+            patch = int(getattr(dm, "patch", 2))
+            hp = (int(x.shape[-2]) + patch - 1) // patch
+            wp = (int(x.shape[-1]) + patch - 1) // patch
+            hw = int(hp * wp)
+            txtlen = int(context.shape[1])
+            active = [b for b in self.blocks if b in self.basin["per_block"] and b < len(dm.blocks)]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            handles = []
+            prev_graphs = getattr(dm, "diffusion_graphs", False)
+            if hasattr(dm, "diffusion_graphs"):
+                dm.diffusion_graphs = False
+            try:
+                for b in active:
+                    entry = self.basin["per_block"][b]
+                    d_hw = None
+                    d_ch = None
+                    if self.space in ("spatial", "both") and "basis_sp" in entry:
+                        d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, hp, wp, per_block_gain, device)
+                    if self.space in ("channel", "both") and "basis_ch" in entry:
+                        d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
+                    if d_hw is None and d_ch is None:
+                        continue
+
+                    def _mk_k2_hook(dhw, dch):
+                        def _hk(_mod, _inp, out):
+                            if out.shape[1] < txtlen + hw:
+                                return out
+                            res = out.clone()
+                            sl = res[:, txtlen:txtlen + hw, :]
+                            if dhw is not None:
+                                sl = sl + dhw.to(device=res.device, dtype=res.dtype)
+                            if dch is not None:
+                                sl = sl + dch.to(device=res.device, dtype=res.dtype).view(1, 1, -1)
+                            res[:, txtlen:txtlen + hw, :] = sl
+                            return res
+                        return _hk
+
+                    handles.append(dm.blocks[b].register_forward_hook(_mk_k2_hook(d_hw, d_ch)))
+                return executor(x, timestep, context, *args, **kwargs)
+            finally:
+                if hasattr(dm, "diffusion_graphs"):
+                    dm.diffusion_graphs = prev_graphs
+                for h in handles:
+                    h.remove()
 
         options = transformer_options.copy()
         replace = options["patches_replace"] = dict(options.get("patches_replace", {}))
