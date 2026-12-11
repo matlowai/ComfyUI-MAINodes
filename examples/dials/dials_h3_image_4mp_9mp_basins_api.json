@@ -1,0 +1,181 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_image_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3-Image (Native 4MP-9.4MP PDD)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load H3 Qwen3-VL-32B"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_image_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Image VAE (FP16)"
+    }
+  },
+  "4": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "basin_file": "dials/basins/h3img_4mp_native_b36_40_44.basin.safetensors",
+      "strength": 1.6,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 5001,
+      "space": "spatial",
+      "gate_steps": 2,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack H3-Image (Spatial-Only s=1.6, Spotless 4MP to 9.44MP!)"
+    }
+  },
+  "5": {
+    "class_type": "MiniMaxH3ImageConditioning",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "prompt": "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks glow amber in the low sun, 50mm lens, natural film grain.",
+      "width": 2048,
+      "height": 2048
+    },
+    "_meta": {
+      "title": "H3-Image Prompt & 4MP Latent (2048x2048; set 3072x3072 for 9.44 MP!)"
+    }
+  },
+  "6": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 5001
+    },
+    "_meta": {
+      "title": "Random Noise"
+    }
+  },
+  "7": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "conditioning": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Basic Guider (CFG 1.0)"
+    }
+  },
+  "8": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Sampler: euler"
+    }
+  },
+  "9": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 6,
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "Scheduler: simple (6 steps PDD)"
+    }
+  },
+  "10": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "6",
+        0
+      ],
+      "guider": [
+        "7",
+        0
+      ],
+      "sampler": [
+        "8",
+        0
+      ],
+      "sigmas": [
+        "9",
+        0
+      ],
+      "latent_image": [
+        "5",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "SamplerCustomAdvanced (6 Steps, 4MP in ~3.5s / 9.44MP in ~8.3s)"
+    }
+  },
+  "11": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "10",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode H3 Image"
+    }
+  },
+  "12": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "11",
+        0
+      ],
+      "filename_prefix": "dials/h3_image_4mp_9mp_basins"
+    },
+    "_meta": {
+      "title": "Save 4MP/9.44MP Image"
+    }
+  }
+}

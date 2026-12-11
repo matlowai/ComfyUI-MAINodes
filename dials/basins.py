@@ -154,6 +154,13 @@ def load_basin_file(path: str) -> dict[str, Any]:
         except Exception:
             axis_labels = []
 
+    dropped_blocks: list[int] = []
+    if "dropped_blocks" in meta:
+        try:
+            dropped_blocks = [int(x) for x in json.loads(meta["dropped_blocks"])]
+        except Exception:
+            dropped_blocks = []
+
     basin = {
         "name": os.path.basename(path),
         "family": family,
@@ -165,6 +172,7 @@ def load_basin_file(path: str) -> dict[str, Any]:
         "max_k_sp": max_k_sp,
         "max_k_ch": max_k_ch,
         "axis_labels": axis_labels,
+        "dropped_blocks": dropped_blocks,
         "meta": meta,
     }
     _BASIN_CACHE[ck] = basin
@@ -515,6 +523,41 @@ class BasinForward:
         return executor(x, timestep, context, options, **kwargs)
 
 
+HYPERFLOW_DROPPED_BLOCKS = (6, 21, 22)
+
+
+def _maybe_remap_pruned_basin(model, family: str, basin: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Automatically remap 50-block MiniMax H3 basins to physical blocks on 47-block pruned HyperFlowModel."""
+    if family != "MiniMax H3" or basin.get("dropped_blocks"):
+        return basin, ""
+    dm = getattr(getattr(model, "model", None), "diffusion_model", None)
+    if dm is None or type(dm).__name__ != "HyperFlowModel":
+        return basin, ""
+    n_blks = len(getattr(dm, "blocks", ()))
+    if n_blks != 50 - len(HYPERFLOW_DROPPED_BLOCKS):
+        return basin, ""
+
+    dropped = set(HYPERFLOW_DROPPED_BLOCKS)
+    remapped_per_block: dict[int, dict[str, torch.Tensor]] = {}
+    orig_blocks = basin["blocks"]
+    for b in orig_blocks:
+        if b in dropped:
+            continue
+        nb = b - sum(1 for d in HYPERFLOW_DROPPED_BLOCKS if d < b)
+        if 0 <= nb < n_blks:
+            remapped_per_block[nb] = basin["per_block"][b]
+    if not remapped_per_block:
+        return basin, ""
+
+    new_blocks = sorted(remapped_per_block.keys())
+    new_basin = dict(basin)
+    new_basin["per_block"] = remapped_per_block
+    new_basin["blocks"] = new_blocks
+    new_basin["dropped_blocks"] = list(HYPERFLOW_DROPPED_BLOCKS)
+    note = f"  auto-remapped 50->47 blocks for HyperFlow (dropped {list(HYPERFLOW_DROPPED_BLOCKS)}): {orig_blocks} -> {new_blocks}"
+    return new_basin, note
+
+
 def apply_basin_rack(
     model,
     basin_path: str,
@@ -534,6 +577,8 @@ def apply_basin_rack(
     basin = load_basin_file(basin_path)
     if basin["family"] != family:
         raise ValueError(f"basin file {basin['name']} was built for {basin['family']}; this model is {family}")
+
+    basin, remap_note = _maybe_remap_pruned_basin(model, family, basin)
 
     n_axes = basin["max_k_sp"] if space in ("spatial", "both") and basin["max_k_sp"] > 0 else basin["max_k_ch"]
     coeffs = compute_effective_coeffs(
@@ -585,9 +630,11 @@ def apply_basin_rack(
         mode_bits.append(f"auto_spread(r={auto_spread_radius:g}, seed={auto_spread_seed}, dims={auto_spread_dims})")
     mode_tag = " | " + ", ".join(mode_bits) if mode_bits else ""
 
-    report = "\n".join([
+    report_lines = [
         f"Basin Rack ({family}): {basin['name']} [{basin['method']}]",
         f"  blocks: {active_blocks} | space={space} | Step 1..{gate_steps} | strength={strength:g}{mode_tag}",
         f"  effective coeffs: {c_str}",
-    ])
-    return m, report
+    ]
+    if remap_note:
+        report_lines.append(remap_note)
+    return m, "\n".join(report_lines)

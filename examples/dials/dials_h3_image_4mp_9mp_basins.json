@@ -1,0 +1,254 @@
+{
+  "id": "b43a8f10-4094-5c31-9e12-4mp9mp00h306",
+  "revision": 0,
+  "last_node_id": 12,
+  "last_link_id": 12,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "title": "Load MiniMax-H3-Image (Native 4MP-9.4MP PDD)",
+      "pos": [0, 0],
+      "size": [360, 110],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [1]}],
+      "properties": {"Node name for S&R": "UNETLoader"},
+      "widgets_values": ["minimax_h3/minimax_h3_image_pruned_int8_convrot.safetensors", "default"],
+      "widgets_values_named": {
+        "unet_name": "minimax_h3/minimax_h3_image_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "title": "Load H3 Qwen3-VL-32B",
+      "pos": [0, 160],
+      "size": [360, 136],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "CLIP", "type": "CLIP", "links": [2]}],
+      "properties": {"Node name for S&R": "CLIPLoader"},
+      "widgets_values": ["minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "minimax", "default"],
+      "widgets_values_named": {
+        "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "title": "Load H3 Image VAE (FP16)",
+      "pos": [0, 350],
+      "size": [360, 100],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "VAE", "type": "VAE", "links": [11]}],
+      "properties": {"Node name for S&R": "VAELoader"},
+      "widgets_values": ["minimax_h3/minimax_h3_image_vae_fp16.safetensors"],
+      "widgets_values_named": {"vae_name": "minimax_h3/minimax_h3_image_vae_fp16.safetensors"}
+    },
+    {
+      "id": 4,
+      "type": "MAIDialBasinRack",
+      "title": "Basin Dial Rack H3-Image (Spatial-Only s=1.6, Spotless 4MP to 9.44MP!)",
+      "pos": [420, 0],
+      "size": [380, 440],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [{"name": "model", "type": "MODEL", "link": 1}],
+      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [4, 7]}],
+      "properties": {"Node name for S&R": "MAIDialBasinRack"},
+      "widgets_values": [
+        "dials/basins/h3img_4mp_native_b36_40_44.basin.safetensors",
+        1.6,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        -1, 1.0,
+        1.0, 5001,
+        "spatial",
+        2, 6, ""
+      ],
+      "widgets_values_named": {
+        "basin_file": "dials/basins/h3img_4mp_native_b36_40_44.basin.safetensors",
+        "strength": 1.6,
+        "dial_1": 0.0, "dial_2": 0.0, "dial_3": 0.0, "dial_4": 0.0, "dial_5": 0.0, "dial_6": 0.0,
+        "permute_corner": -1,
+        "permute_scale": 1.0,
+        "auto_spread_radius": 1.0,
+        "auto_spread_seed": 5001,
+        "space": "spatial",
+        "gate_steps": 2,
+        "auto_spread_dims": 6,
+        "blocks_csv": ""
+      }
+    },
+    {
+      "id": 5,
+      "type": "MiniMaxH3ImageConditioning",
+      "title": "H3-Image Prompt & 4MP Latent (2048x2048; set 3072x3072 for 9.44 MP!)",
+      "pos": [420, 480],
+      "size": [380, 220],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [{"name": "clip", "type": "CLIP", "link": 2}],
+      "outputs": [
+        {"name": "positive", "type": "CONDITIONING", "links": [5]},
+        {"name": "LATENT", "type": "LATENT", "links": [10]}
+      ],
+      "properties": {"Node name for S&R": "MiniMaxH3ImageConditioning"},
+      "widgets_values": [
+        "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks glow amber in the low sun, 50mm lens, natural film grain.",
+        2048,
+        2048
+      ],
+      "widgets_values_named": {
+        "prompt": "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks glow amber in the low sun, 50mm lens, natural film grain.",
+        "width": 2048,
+        "height": 2048
+      }
+    },
+    {
+      "id": 6,
+      "type": "RandomNoise",
+      "title": "Random Noise",
+      "pos": [860, 0],
+      "size": [260, 82],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "NOISE", "type": "NOISE", "links": [3]}],
+      "properties": {"Node name for S&R": "RandomNoise"},
+      "widgets_values": [5001, "fixed"],
+      "widgets_values_named": {"noise_seed": 5001}
+    },
+    {
+      "id": 7,
+      "type": "BasicGuider",
+      "title": "Basic Guider (CFG 1.0)",
+      "pos": [860, 120],
+      "size": [260, 80],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 4},
+        {"name": "conditioning", "type": "CONDITIONING", "link": 5}
+      ],
+      "outputs": [{"name": "GUIDER", "type": "GUIDER", "links": [6]}],
+      "properties": {"Node name for S&R": "BasicGuider"}
+    },
+    {
+      "id": 8,
+      "type": "KSamplerSelect",
+      "title": "Sampler: euler",
+      "pos": [860, 240],
+      "size": [260, 70],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "SAMPLER", "type": "SAMPLER", "links": [8]}],
+      "properties": {"Node name for S&R": "KSamplerSelect"},
+      "widgets_values": ["euler"],
+      "widgets_values_named": {"sampler_name": "euler"}
+    },
+    {
+      "id": 9,
+      "type": "BasicScheduler",
+      "title": "Scheduler: simple (6 steps PDD)",
+      "pos": [860, 350],
+      "size": [260, 120],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [{"name": "model", "type": "MODEL", "link": 7}],
+      "outputs": [{"name": "SIGMAS", "type": "SIGMAS", "links": [9]}],
+      "properties": {"Node name for S&R": "BasicScheduler"},
+      "widgets_values": ["simple", 6, 1.0],
+      "widgets_values_named": {"scheduler": "simple", "steps": 6, "denoise": 1.0}
+    },
+    {
+      "id": 10,
+      "type": "SamplerCustomAdvanced",
+      "title": "SamplerCustomAdvanced (6 Steps, 4MP ~3.5s / 9.44MP ~8.3s)",
+      "pos": [1180, 120],
+      "size": [320, 180],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {"name": "noise", "type": "NOISE", "link": 3},
+        {"name": "guider", "type": "GUIDER", "link": 6},
+        {"name": "sampler", "type": "SAMPLER", "link": 8},
+        {"name": "sigmas", "type": "SIGMAS", "link": 9},
+        {"name": "latent_image", "type": "LATENT", "link": 10}
+      ],
+      "outputs": [
+        {"name": "output", "type": "LATENT", "links": [12]},
+        {"name": "denoised_output", "type": "LATENT", "links": null}
+      ],
+      "properties": {"Node name for S&R": "SamplerCustomAdvanced"}
+    },
+    {
+      "id": 11,
+      "type": "VAEDecode",
+      "title": "Decode H3 Image",
+      "pos": [1540, 120],
+      "size": [220, 80],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 12},
+        {"name": "vae", "type": "VAE", "link": 11}
+      ],
+      "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [13]}],
+      "properties": {"Node name for S&R": "VAEDecode"}
+    },
+    {
+      "id": 12,
+      "type": "SaveImage",
+      "title": "Save 4MP/9.44MP Image",
+      "pos": [1800, 120],
+      "size": [320, 320],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 13}],
+      "outputs": [],
+      "properties": {"Node name for S&R": "SaveImage"},
+      "widgets_values": ["dials/h3_image_4mp_9mp_basins"],
+      "widgets_values_named": {"filename_prefix": "dials/h3_image_4mp_9mp_basins"}
+    }
+  ],
+  "links": [
+    [1, 1, 0, 4, 0, "MODEL"],
+    [2, 2, 0, 5, 0, "CLIP"],
+    [3, 6, 0, 10, 0, "NOISE"],
+    [4, 4, 0, 7, 0, "MODEL"],
+    [5, 5, 0, 7, 1, "CONDITIONING"],
+    [6, 7, 0, 10, 1, "GUIDER"],
+    [7, 4, 0, 9, 0, "MODEL"],
+    [8, 8, 0, 10, 2, "SAMPLER"],
+    [9, 9, 0, 10, 3, "SIGMAS"],
+    [10, 5, 1, 10, 4, "LATENT"],
+    [11, 3, 0, 11, 1, "VAE"],
+    [12, 10, 0, 11, 0, "LATENT"],
+    [13, 11, 0, 12, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

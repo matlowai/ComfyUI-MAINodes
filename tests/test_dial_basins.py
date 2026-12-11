@@ -327,6 +327,70 @@ def main():
         for lyr in dm_ig.layers:
             assert len(lyr._forward_hooks) == 0, "IG 4.6 basin hook leaked"
 
+        # 6d. Structurally pruned 47-block HyperFlowModel auto-remaps 50-block H3 basins (dropped [6,21,22])
+        class HyperFlowModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(47)])
+                self.hit_blocks: list[int] = []
+
+            def forward(self, x, timestep, context, transformer_options={}, **kwargs):
+                return WrapperExecutor.new_class_executor(
+                    self._forward,
+                    self,
+                    get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+                ).execute(x, timestep, context, transformer_options, **kwargs)
+
+            def _forward(self, x, timestep, context, transformer_options={}, **kwargs):
+                vid_x = x[0]
+                t, hp, wp = vid_x.shape[2], vid_x.shape[3] // 2, vid_x.shape[4] // 2
+                txt_len = context.shape[1]
+                n_vid = t * hp * wp
+                h = torch.cat([context[0], torch.zeros(n_vid, D, dtype=vid_x.dtype)], dim=0)
+                layout = types.SimpleNamespace(segments=[(0, txt_len, "text"), (txt_len, txt_len + n_vid, "video")])
+                dit = transformer_options.get("patches_replace", {}).get("dit", {})
+                self.hit_blocks = []
+                for bi in range(len(self.blocks)):
+                    key = ("double_block", bi)
+                    if key in dit:
+                        self.hit_blocks.append(bi)
+                        h = dit[key]({"img": h, "layout": layout}, {"original_block": lambda a: {"img": a["img"]}})["img"]
+                return h[txt_len:].view(t, hp, wp, D), h[:txt_len]
+
+        h3_50_path = os.path.join(tmp, "h3_50blk.basin.safetensors")
+        basins.save_basin_file(
+            h3_50_path,
+            {
+                b: {k: v.clone() for k, v in per_block[3].items()}
+                for b in (36, 40, 44)
+            },
+            model_family="MiniMax H3",
+            method="cross_turbo_pca",
+            collapsed_block=44,
+        )
+        dm_hf = HyperFlowModel().eval()
+        p_hf = comfy.model_patcher.ModelPatcher(_Wrap(dm_hf), torch.device("cpu"), torch.device("cpu"))
+        m_hf, rep_hf = basins.apply_basin_rack(p_hf, h3_50_path, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        assert "[36, 40, 44] -> [33, 37, 41]" in rep_hf, f"expected HyperFlow auto-remap in report, got:\n{rep_hf}"
+        o_hf = run_sampler(m_hf, sigmas, lambda d, s, opts: d([vid, aud], torch.tensor([s * 1000.0]), ctx, opts))
+        assert dm_hf.hit_blocks == [], "Step 4 must not hit any block hooks"
+        # Check Step 1 explicitly
+        _ = run_sampler(m_hf, sigmas[:2], lambda d, s, opts: d([vid, aud], torch.tensor([s * 1000.0]), ctx, opts))
+        assert dm_hf.hit_blocks == [33, 37, 41], f"expected remapped blocks [33, 37, 41], got {dm_hf.hit_blocks}"
+        assert float(o_hf[0][0][0].abs().max()) > 1e-3, "HyperFlow remapped spatial steering did not apply"
+
+        # Already-remapped file with dropped_blocks metadata must NOT double-remap!
+        h3_pre_path = os.path.join(tmp, "h3_preremapped.basin.safetensors")
+        save_file(
+            {"basis_sp4_b33": per_block[3]["basis_sp"], "stds_sp4_b33": per_block[3]["stds_sp"]},
+            h3_pre_path,
+            metadata={"model_family": "MiniMax H3", "method": "cross_turbo_pca", "dropped_blocks": "[6, 21, 22]"},
+        )
+        m_pre, rep_pre = basins.apply_basin_rack(p_hf, h3_pre_path, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        assert "auto-remapped" not in rep_pre, f"must not double-remap pre-remapped file: {rep_pre}"
+        _ = run_sampler(m_pre, sigmas[:2], lambda d, s, opts: d([vid, aud], torch.tensor([s * 1000.0]), ctx, opts))
+        assert dm_hf.hit_blocks == [33], f"expected [33], got {dm_hf.hit_blocks}"
+
         # 7. All-zero pass-through & V3 node registration
         m_zero, _ = basins.apply_basin_rack(patcher, v1_path, [0.0] * 6)
         assert m_zero is patcher
@@ -336,7 +400,7 @@ def main():
         out_live = nodes.BasinDialRack.execute(model=patcher, basin_file=v1_path, strength=0.5, dial_1=1.0).result[0]
         assert out_live is not patcher
 
-    print("dial basins: schema v1/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, H3, Krea2, IG4.6 and node passed")
+    print("dial basins: schema v1/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, H3, HyperFlow auto-remap, Krea2, IG4.6 and node passed")
 
 
 if __name__ == "__main__":

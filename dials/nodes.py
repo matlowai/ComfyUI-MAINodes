@@ -570,7 +570,7 @@ class BasinDialRack(io.ComfyNode):
                 io.Int.Input("auto_spread_seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF, step=1,
                              tooltip="Seed driving Auto-Spread (wire to the sampler seed for automatic per-seed variety)."),
                 io.Combo.Input("space", options=["spatial", "channel", "both"], default="spatial", advanced=True,
-                               tooltip="spatial = resolution-agnostic 4x4 bilinear layout/framing basis; channel = global style."),
+                               tooltip="spatial = resolution-agnostic 4x4 bilinear layout/framing basis (recommended — avoids channel stippling at 4-9.44 MP); channel = global style."),
                 io.Int.Input("gate_steps", default=1, min=1, max=4, step=1, advanced=True,
                              tooltip="Number of initial denoising steps where basin injection fires (default 1 = Step 1 only)."),
                 io.Int.Input("auto_spread_dims", default=6, min=1, max=16, step=1, advanced=True),
