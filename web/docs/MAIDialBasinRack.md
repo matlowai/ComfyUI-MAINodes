@@ -1,0 +1,16 @@
+# Basin Dial Rack
+
+Steers Step-1 residual-stream **basins** (orthogonal composition, framing, and lighting local minima) on **MOSS-Image** and **MiniMax H3** using a compact `.basin.safetensors` file (~50–500 KB), with zero teacher runs at inference.
+
+## Basin files
+Place compiled `.basin.safetensors` files in `models/loras/dials/basins/` (or anywhere in `models/loras/dials/` ending in `.basin.safetensors`). Basin files can be compiled either from counterfactual Base-vs-Turbo rollouts or from zero-base-rollout Cross-Turbo PCA across community Turbo LoRAs.
+
+Spatial bases are stored on a coarse `4x4` grid and bilinearly interpolated to the live latent resolution at runtime, so one file transfers across aspect ratios (`1024x1024`, `832x1216`, etc.) without recalibration.
+
+## Three ways to steer
+1. **Manual sliders (`dial_1` .. `dial_6`)**: Push a fixed seed cleanly across distinct sharp local minima.
+2. **Permute corner (`permute_corner = 0..7`)**: Deterministically visits all `2^3 = 8` sign corners (`±permute_scale` across axes 1–3) on a locked seed—ideal for quick batch contact-sheet exploration. Set `-1` to disable.
+3. **Auto-Spread (`auto_spread_radius > 0`)**: Draws a deterministic vector keyed by `auto_spread_seed` (wire your sampler seed) for automatic per-seed variety with zero extra NFEs.
+
+## Combining with Turbo Unclamp
+Chain **Turbo Unclamp** → **Basin Dial Rack** → **KSampler** (and optionally **Dial Rack** for prompt-space dials). Both nodes dynamically read the sampler's actual sigma schedule and fire cleanly on Step 1 only.

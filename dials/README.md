@@ -23,6 +23,8 @@ the Jacobian lens. Clips: [Dials Lab](https://matlowai.github.io/ComfyUI-Dials/l
 | **Render Preset** | The Simple front door's render recipe in one node, switched together by named presets: model, LoRA and strength, flow shifts (video / audio), FL2V or Ref2V, sampler, the stage-1 schedule (a manual sigma list or a scheduler) and steps, de-rope steps, cfg. Built in: *Pika H3 Flex*, *Pika + reference pictures*, *DMAD speed LoRA*; **Save as** stores yours in `models/loras/dials/presets/render/`. |
 | **H3 De-rope Sigmas** | The de-rope pass's schedule from the active preset's: starts where a fraction `inject` of the denoise is left (continuous, on the model's shift), then the stage-1 sigmas below it; `steps` > 0 resamples that tail. |
 | **Make Dial from Videos** | Matched clips (up to 12 per side) and one shared prompt to a post-refiner dial; clips are sampled at 2 fps and cut to equal length. Experimental. |
+| **Turbo Unclamp** | Loads a MOSS-Image or MiniMax H3 Turbo LoRA dynamically in FP32 (safe on `int8_convrot`) with a single Step-1 AdaLN `mean_clamp` slider that shatters few-step mode collapse at 0 extra steps, optional on-the-fly Rank-1/block pruning, and optional late-step quality grafting. |
+| **Basin Dial Rack** | Steers Step-1 residual-stream basins from a compact `.basin.safetensors` file (Counterfactual or Cross-Turbo PCA) with 6 orthogonal sliders, deterministic `2^3` corner permutation (`0..7`), and seed-keyed Auto-Spread with zero teacher passes. |
 
 **Strength:** +0.5 to +1 is the everyday range. Past about 1.5 side effects appear (the scene restages, characters
 morph), and on Pika H3 Flex's 6-step schedule even sooner. The motion dial at −2 and +2 shows the extremes.

@@ -11,7 +11,7 @@ import folder_paths
 import node_helpers
 from comfy_api.latest import io, ui
 
-from . import blocks, core, envelopes, routes, timecurve
+from . import basins, blocks, core, envelopes, routes, timecurve, turbo_unclamp
 
 routes.install()
 
@@ -429,9 +429,218 @@ class CombineDials(io.ComfyNode):
         return io.NodeOutput(dial, ui=ui.PreviewText(report))
 
 
+class TurboUnclamp(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        loras = folder_paths.get_filename_list("loras") or []
+        return io.Schema(
+            node_id="MAIDialTurboUnclamp",
+            display_name="Turbo Unclamp (alpha)",
+            category="MAINodes/Dials",
+            description="Load a MOSS-Image or MiniMax H3 Turbo LoRA dynamically in FP32 with a single-scalar Step-1 "
+                        "AdaLN mean clamp (shatters Turbo mode collapse at 0 extra steps), optional on-the-fly "
+                        "Rank-1/block pruning, and optional late-step quality grafting.",
+            inputs=[
+                io.Model.Input("model"),
+                io.Combo.Input("lora_name", options=loras if loras else ["none"],
+                               tooltip="Turbo LoRA file (.safetensors). Applied dynamically in FP32 (int8_convrot safe)."),
+                io.Float.Input("strength", default=1.0, min=-4.0, max=4.0, step=0.05),
+                io.Float.Input("mean_clamp", default=0.25, min=0.0, max=1.5, step=0.05,
+                               tooltip="Step-1 image/video token mean scale M in h = S[shift] + M[mean] + D[dev]. "
+                                       "1.0 = exact unmodified Turbo; 0.25 = recommended diversity/quality balance; "
+                                       "0.0 = maximum diversity at 0 extra NFEs."),
+                io.Int.Input("max_rank", default=0, min=0, max=256, step=1,
+                             tooltip="On-the-fly exact QR-SVD rank cap (0 = keep original rank; 1 = Rank-1 fast path; 4 = Rank-4)."),
+                io.Int.Input("min_block", default=0, min=0, max=64, step=1,
+                             tooltip="Skip blocks below this index (0 = all blocks; 21 or 25 on MOSS for ~1.5x speedup; 28 on H3)."),
+                io.Int.Input("max_block", default=-1, min=-1, max=64, step=1, advanced=True,
+                             tooltip="Skip blocks above this index (-1 = through last block)."),
+                io.Combo.Input("proj_mode", options=["all", "ffn_only", "attn_only"], default="all", advanced=True,
+                               tooltip="Which projections to apply. ffn_only keeps only the late-block FFN denoising core."),
+                io.Combo.Input("clamp_mode", options=["adaln_projs", "all_projs"], default="adaln_projs", advanced=True,
+                               tooltip="adaln_projs clamps AdaLN-modulated inputs (q/k/v/qkv + ffn_up_gate/fc1); "
+                                       "all_projs also clamps output projections for maximum spread."),
+                io.Float.Input("step1_scale", default=1.0, min=0.0, max=2.0, step=0.05, advanced=True,
+                               tooltip="Overall Turbo LoRA multiplier on gated early step(s)."),
+                io.Int.Input("gate_steps", default=1, min=0, max=8, step=1, advanced=True,
+                             tooltip="Number of initial denoising steps where mean_clamp / step1_scale apply (default 1 = Step 1 only)."),
+                io.Float.Input("s_shift", default=1.0, min=0.0, max=2.0, step=0.05, advanced=True,
+                               tooltip="Expert S component scale: AdaLN shift(sigma) carrier (keep at 1.0 to preserve sharp denoising)."),
+                io.Float.Input("s_dev", default=1.0, min=0.0, max=2.0, step=0.05, advanced=True,
+                               tooltip="Expert D component scale: per-token spatial deviation."),
+                io.Float.Input("s_other", default=1.0, min=0.0, max=2.0, step=0.05, advanced=True,
+                               tooltip="Expert scale on non-image/non-video tokens (text, refs, audio) during Step 1."),
+                io.Combo.Input("graft_lora_name", options=["none", *loras], default="none", optional=True, advanced=True,
+                               tooltip="Optional late-step refinement LoRA (e.g. 8-step R4 on Steps 3+ over a 4-step R1 early base)."),
+                io.Float.Input("graft_strength", default=1.0, min=-4.0, max=4.0, step=0.05, optional=True, advanced=True),
+                io.Int.Input("graft_start_step", default=3, min=2, max=16, step=1, optional=True, advanced=True,
+                             tooltip="1-indexed step where the graft LoRA takes over (e.g. 3 = Steps 3+)."),
+                io.Int.Input("graft_max_rank", default=4, min=0, max=256, step=1, optional=True, advanced=True,
+                             tooltip="On-the-fly QR-SVD rank cap for the graft LoRA (0 = original)."),
+                io.Int.Input("graft_min_block", default=0, min=0, max=64, step=1, optional=True, advanced=True),
+            ],
+            outputs=[io.Model.Output()],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        model,
+        lora_name,
+        strength=1.0,
+        mean_clamp=0.25,
+        max_rank=0,
+        min_block=0,
+        max_block=-1,
+        proj_mode="all",
+        clamp_mode="adaln_projs",
+        step1_scale=1.0,
+        gate_steps=1,
+        s_shift=1.0,
+        s_dev=1.0,
+        s_other=1.0,
+        graft_lora_name="none",
+        graft_strength=1.0,
+        graft_start_step=3,
+        graft_max_rank=4,
+        graft_min_block=0,
+    ) -> io.NodeOutput:
+        if not lora_name or lora_name == "none":
+            return io.NodeOutput(model, ui=ui.PreviewText("Turbo Unclamp: no LoRA selected (pass-through)"))
+        lora_path = turbo_unclamp.resolve_lora_path(lora_name)
+        graft_path = None
+        if graft_lora_name and graft_lora_name != "none":
+            graft_path = turbo_unclamp.resolve_lora_path(graft_lora_name)
+        m, report = turbo_unclamp.apply_turbo_unclamp(
+            model=model,
+            lora_path=lora_path,
+            strength=strength,
+            mean_clamp=mean_clamp,
+            min_block=min_block,
+            max_block=max_block,
+            max_rank=max_rank,
+            proj_mode=proj_mode,
+            step1_scale=step1_scale,
+            gate_steps=gate_steps,
+            clamp_mode=clamp_mode,
+            s_shift=s_shift,
+            s_dev=s_dev,
+            s_other=s_other,
+            graft_lora_path=graft_path,
+            graft_strength=graft_strength,
+            graft_start_step=graft_start_step,
+            graft_max_rank=graft_max_rank,
+            graft_min_block=graft_min_block,
+        )
+        return io.NodeOutput(m, ui=ui.PreviewText(report))
+
+
+class BasinDialRack(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        files = basins.list_basin_files()
+        return io.Schema(
+            node_id="MAIDialBasinRack",
+            display_name="Basin Dial Rack (alpha)",
+            category="MAINodes/Dials",
+            description="Steer Step-1 residual-stream basins using a compact .basin.safetensors file (Counterfactual or "
+                        "Cross-Turbo PCA). Supports 6 orthogonal sliders, deterministic 2^3 corner permutation on a "
+                        "fixed seed, and seed-keyed Auto-Spread with zero teacher passes.",
+            inputs=[
+                io.Model.Input("model"),
+                io.Combo.Input("basin_file", options=["none", *files], default="none",
+                               tooltip="Basin file under models/loras/dials/ (*.basin.safetensors or dials/basins/*.safetensors)."),
+                io.Float.Input("strength", default=0.5, min=0.0, max=3.0, step=0.05,
+                               tooltip="Master strength multiplier (0.35-0.65 typical for multi-block spatial steering)."),
+                io.Float.Input("dial_1", default=0.0, min=-3.0, max=3.0, step=0.05),
+                io.Float.Input("dial_2", default=0.0, min=-3.0, max=3.0, step=0.05),
+                io.Float.Input("dial_3", default=0.0, min=-3.0, max=3.0, step=0.05),
+                io.Float.Input("dial_4", default=0.0, min=-3.0, max=3.0, step=0.05),
+                io.Float.Input("dial_5", default=0.0, min=-3.0, max=3.0, step=0.05),
+                io.Float.Input("dial_6", default=0.0, min=-3.0, max=3.0, step=0.05),
+                io.Int.Input("permute_corner", default=-1, min=-1, max=7, step=1,
+                             tooltip="-1 = off; 0..7 = deterministic 2^3 sign corner across axes 1-3 on a fixed seed."),
+                io.Float.Input("permute_scale", default=1.0, min=0.0, max=3.0, step=0.05,
+                               tooltip="Magnitude of each +/- axis kick when permute_corner >= 0."),
+                io.Float.Input("auto_spread_radius", default=0.0, min=0.0, max=3.0, step=0.05,
+                               tooltip="When > 0, adds a deterministic seed-keyed Gaussian draw across active basin axes."),
+                io.Int.Input("auto_spread_seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF, step=1,
+                             tooltip="Seed driving Auto-Spread (wire to the sampler seed for automatic per-seed variety)."),
+                io.Combo.Input("space", options=["spatial", "channel", "both"], default="spatial", advanced=True,
+                               tooltip="spatial = resolution-agnostic 4x4 bilinear layout/framing basis; channel = global style."),
+                io.Int.Input("gate_steps", default=1, min=1, max=4, step=1, advanced=True,
+                             tooltip="Number of initial denoising steps where basin injection fires (default 1 = Step 1 only)."),
+                io.Int.Input("auto_spread_dims", default=6, min=1, max=16, step=1, advanced=True),
+                io.String.Input("blocks_csv", default="", optional=True, advanced=True,
+                                tooltip="Optional comma-separated subset of block indices stored in the basin file (empty = all)."),
+            ],
+            outputs=[io.Model.Output()],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, basin_file="none", **kwargs):
+        if not basin_file or basin_file == "none":
+            return ("none",)
+        try:
+            path = basins.resolve_basin_path(basin_file)
+            st = os.stat(path)
+            return (basin_file, st.st_mtime_ns, st.st_size)
+        except Exception:
+            return (basin_file,)
+
+    @classmethod
+    def execute(
+        cls,
+        model,
+        basin_file="none",
+        strength=0.5,
+        dial_1=0.0,
+        dial_2=0.0,
+        dial_3=0.0,
+        dial_4=0.0,
+        dial_5=0.0,
+        dial_6=0.0,
+        permute_corner=-1,
+        permute_scale=1.0,
+        auto_spread_radius=0.0,
+        auto_spread_seed=0,
+        space="spatial",
+        gate_steps=1,
+        auto_spread_dims=6,
+        blocks_csv="",
+    ) -> io.NodeOutput:
+        if not basin_file or basin_file == "none":
+            return io.NodeOutput(model, ui=ui.PreviewText("Basin Dial Rack: no basin file selected (pass-through)"))
+        path = basins.resolve_basin_path(basin_file)
+        m, report = basins.apply_basin_rack(
+            model=model,
+            basin_path=path,
+            manual_coeffs=[dial_1, dial_2, dial_3, dial_4, dial_5, dial_6],
+            strength=strength,
+            space=space,
+            gate_steps=gate_steps,
+            permute_corner=permute_corner,
+            permute_scale=permute_scale,
+            auto_spread_radius=auto_spread_radius,
+            auto_spread_seed=auto_spread_seed,
+            auto_spread_dims=auto_spread_dims,
+            blocks_csv=blocks_csv or "",
+        )
+        return io.NodeOutput(m, ui=ui.PreviewText(report))
+
+
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
-for _cls in (DialRack, DialHoldMap, MakeDial, MakeDialFromPictures, MakeDialFromVideos, CombineDials):
+for _cls in (
+    DialRack,
+    DialHoldMap,
+    MakeDial,
+    MakeDialFromPictures,
+    MakeDialFromVideos,
+    CombineDials,
+    TurboUnclamp,
+    BasinDialRack,
+):
     _schema = _cls.GET_SCHEMA()
     NODE_CLASS_MAPPINGS[_schema.node_id] = _cls
     NODE_DISPLAY_NAME_MAPPINGS[_schema.node_id] = _schema.display_name
