@@ -400,11 +400,124 @@ def test_h3_and_node(tmp):
     assert out_run is not p_h3
 
 
+class _Krea2Mod(torch.nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.lin = torch.nn.Parameter(torch.randn(6 * d) * 0.1)
+
+    def forward(self, vec):
+        return (vec + self.lin.view(1, 1, -1)).chunk(6, dim=-1)
+
+
+class _Krea2Block(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mod = _Krea2Mod(D)
+        self.attn = torch.nn.Module()
+        self.attn.wq = torch.nn.Linear(D, D, bias=False)
+        self.attn.wk = torch.nn.Linear(D, D, bias=False)
+        self.attn.wv = torch.nn.Linear(D, D, bias=False)
+        self.attn.wo = torch.nn.Linear(D, D, bias=False)
+        self.attn.gate = torch.nn.Linear(D, D, bias=False)
+        self.mlp = torch.nn.Module()
+        self.mlp.up = torch.nn.Linear(D, FFN, bias=False)
+        self.mlp.gate = torch.nn.Linear(D, FFN, bias=False)
+        self.mlp.down = torch.nn.Linear(FFN, D, bias=False)
+
+    def forward(self, x, vec):
+        prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
+        pre = x * (1.0 + prescale) + preshift
+        q = self.attn.wq(pre)
+        k = self.attn.wk(pre)
+        v = self.attn.wv(pre)
+        g = torch.sigmoid(self.attn.gate(pre))
+        x = x + self.attn.wo((q + k + v) * g) * pregate
+        post = x * (1.0 + postscale) + postshift
+        h = torch.nn.functional.silu(self.mlp.gate(post)) * self.mlp.up(post)
+        return x + self.mlp.down(h) * postgate
+
+
+class SingleStreamDiT(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.diffusion_graphs = True
+        self.first = torch.nn.Linear(16, D)
+        self.tproj = torch.nn.Sequential(torch.nn.GELU(), torch.nn.Linear(1, 6 * D))
+        self.blocks = torch.nn.ModuleList([_Krea2Block() for _ in range(N_BLKS)])
+        self.last = torch.nn.Linear(D, 16)
+
+    def forward(self, x, timesteps, context, transformer_options={}, **kwargs):
+        return WrapperExecutor.new_class_executor(
+            self._forward,
+            self,
+            get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+        ).execute(x, timesteps, context, transformer_options=transformer_options, **kwargs)
+
+    def _forward(self, x, timesteps, context, transformer_options={}, **kwargs):
+        bs, c, h, w = x.shape
+        img = self.first(x.flatten(2).transpose(1, 2))  # [1, hw, D]
+        txtlen = context.shape[1]
+        combined = torch.cat((context, img), dim=1)
+        vec = self.tproj(timesteps.view(1, 1, 1).to(img.dtype))
+        for blk in self.blocks:
+            combined = blk(combined, vec)
+        return self.last(combined[:, txtlen:]).transpose(1, 2).reshape(bs, c, h, w)
+
+
+def make_krea2_lora_file(path, rank=4, seed=41):
+    g = torch.Generator().manual_seed(seed)
+    sd = {}
+    for b in range(N_BLKS):
+        for nm, dout, din in [("attn.wq", D, D), ("attn.wk", D, D), ("attn.wv", D, D),
+                              ("attn.wo", D, D), ("attn.gate", D, D),
+                              ("mlp.up", FFN, D), ("mlp.gate", FFN, D), ("mlp.down", D, FFN)]:
+            pfx = f"diffusion_model.blocks.{b}.{nm}"
+            sd[f"{pfx}.lora_A.weight"] = torch.randn(rank, din, generator=g) * 0.1
+            sd[f"{pfx}.lora_B.weight"] = torch.randn(dout, rank, generator=g) * 0.1
+            sd[f"{pfx}.alpha"] = torch.tensor(float(rank))
+        sd[f"diffusion_model.blocks.{b}.mod.lin.diff"] = torch.randn(6 * D, generator=g) * 0.02
+    save_file(sd, path)
+    return sd
+
+
+def test_krea2_and_node(tmp):
+    torch.manual_seed(13)
+    dm_k2 = SingleStreamDiT().eval()
+    p_k2 = comfy.model_patcher.ModelPatcher(_Wrap(dm_k2), torch.device("cpu"), torch.device("cpu"))
+    lora_k2 = os.path.join(tmp, "krea2_turbo.safetensors")
+    make_krea2_lora_file(lora_k2, rank=4, seed=41)
+    orig_mod0 = dm_k2.blocks[0].mod.lin.data.clone()
+
+    x = torch.randn(1, 16, 2, 2)
+    ctx = torch.randn(1, 5, D)
+    sigmas = torch.tensor([1.0, 0.75, 0.4, 0.1, 0.0])
+
+    def call_k2(dm, s, t_opts):
+        return dm(x, torch.tensor([s]), ctx, t_opts).detach().clone()
+
+    m_id, rep = tu.apply_turbo_unclamp(p_k2, lora_k2, strength=1.0, mean_clamp=1.0, gate_steps=1)
+    m_ng, _ = tu.apply_turbo_unclamp(p_k2, lora_k2, strength=1.0, mean_clamp=0.0, gate_steps=0)
+    m_m0, _ = tu.apply_turbo_unclamp(p_k2, lora_k2, strength=1.0, mean_clamp=0.0, gate_steps=1, max_rank=1)
+    assert "Krea 2" in rep
+    o_id = run_sampler(m_id, sigmas, call_k2)
+    o_ng = run_sampler(m_ng, sigmas, call_k2)
+    o_m0 = run_sampler(m_m0, sigmas, call_k2)
+
+    assert torch.equal(o_id[0][0], o_ng[0][0]), "Krea 2 mean_clamp=1.0 must be exact identity"
+    assert float((o_m0[0][0] - o_id[0][0]).abs().max()) > 1e-4, "Krea 2 mean_clamp=0.0 had no effect on Step 1"
+    assert dm_k2.diffusion_graphs is True, "Krea 2 diffusion_graphs flag was not restored"
+    assert torch.equal(dm_k2.blocks[0].mod.lin.data, orig_mod0), "Krea 2 small_deltas leaked onto model weights"
+    for blk in dm_k2.blocks:
+        assert len(blk.mod._forward_hooks) == 0, "Krea 2 mod hook leaked"
+        assert len(blk.mlp.up._forward_hooks) == 0, "Krea 2 mlp.up hook leaked"
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_qr_svd_and_moss(tmp)
         test_h3_and_node(tmp)
-    print("dial turbo unclamp: QR-SVD, MOSS/H3 bit-for-bit identity, S/M/D, fused-QKV, hook cleanup, graft and node passed")
+        test_krea2_and_node(tmp)
+    print("dial turbo unclamp: QR-SVD, MOSS/H3/Krea2 bit-for-bit identity, S/M/D, fused-QKV, hook cleanup, graft and node passed")
 
 
 if __name__ == "__main__":

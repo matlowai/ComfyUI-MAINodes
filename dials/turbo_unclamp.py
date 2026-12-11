@@ -51,6 +51,11 @@ H3_FFN_PROJS = ("mlp.fc1", "mlp.fc2")
 H3_ATTN_PROJS = ("attn.qkv_proj", "attn.out_proj")
 H3_ADALN_SLOT = {"attn.qkv_proj": 0, "mlp.fc1": 3}
 
+KREA2_PROJS = ("attn.wq", "attn.wk", "attn.wv", "attn.wo", "attn.gate", "mlp.up", "mlp.gate", "mlp.down")
+KREA2_FFN_PROJS = ("mlp.up", "mlp.gate", "mlp.down")
+KREA2_ATTN_PROJS = ("attn.wq", "attn.wk", "attn.wv", "attn.wo", "attn.gate")
+KREA2_ADALN_SLOT = {"attn.wq": 1, "attn.wk": 1, "attn.wv": 1, "attn.gate": 1, "mlp.up": 4, "mlp.gate": 4}
+
 _MOSS_KEY_RE = re.compile(
     r"^(?:(?:diffusion_model|transformer|model)\.)?layers\.(\d+)\.proj\."
     r"(q|k|v|qkv|o|ffn_up_gate|ffn_down)\.(lora_down|lora_up|lora_A|lora_B)\.weight$"
@@ -62,6 +67,17 @@ _H3_KEY_RE = re.compile(
     r"^(?:(?:diffusion_model|transformer|model)\.)?blocks\.(\d+)\."
     r"(attn\.(?:qkv_proj|out_proj)|mlp\.(?:fc1|fc2))\.(lora_down|lora_up|lora_A|lora_B)\.weight$"
 )
+_KREA2_KEY_RE = re.compile(
+    r"^(?:(?:diffusion_model|transformer|model)\.)?blocks\.(\d+)\."
+    r"(attn\.(?:wq|wk|wv|wo|gate)|mlp\.(?:up|gate|down))\.(lora_down|lora_up|lora_A|lora_B)\.weight$"
+)
+_KREA2_AUX_RE = re.compile(
+    r"^(?:(?:diffusion_model|transformer|model)\.)?"
+    r"((?:txtfusion|txtmlp|tmlp|tproj)\.[A-Za-z0-9_.]+)\.(lora_down|lora_up|lora_A|lora_B)\.weight$"
+)
+_KREA2_DIFF_RE = re.compile(
+    r"^(?:(?:diffusion_model|transformer|model)\.)?([A-Za-z0-9_.]+)\.(diff|diff_b)$"
+)
 
 
 def detect_family(model) -> str:
@@ -71,8 +87,10 @@ def detect_family(model) -> str:
         return "MOSS-Image"
     if cls_name in ("MiniMaxH3Model", "MiniMaxH3ImageModel", "HyperFlowModel"):
         return "MiniMax H3"
+    if cls_name == "SingleStreamDiT":
+        return "Krea 2"
     raise ValueError(
-        f"Turbo Unclamp supports MOSS-Image and MiniMax H3 so far, got {cls_name}"
+        f"Turbo Unclamp supports MOSS-Image, MiniMax H3, and Krea 2 so far, got {cls_name}"
     )
 
 
@@ -105,6 +123,12 @@ def _allowed_projs(family: str, proj_mode: str) -> set[str]:
         if proj_mode == "attn_only":
             return set(MOSS_ATTN_PROJS)
         return set(MOSS_PROJS)
+    if family == "Krea 2":
+        if proj_mode == "ffn_only":
+            return set(KREA2_FFN_PROJS)
+        if proj_mode == "attn_only":
+            return set(KREA2_ATTN_PROJS)
+        return set(KREA2_PROJS)
     if proj_mode == "ffn_only":
         return set(H3_FFN_PROJS)
     if proj_mode == "attn_only":
@@ -115,6 +139,12 @@ def _allowed_projs(family: str, proj_mode: str) -> set[str]:
 def _match_key(key: str, family: str):
     if family == "MOSS-Image":
         m = _MOSS_KEY_RE.match(key) or _MOSS_KOHYA_RE.match(key)
+        if m:
+            b, proj, kind = int(m.group(1)), m.group(2), m.group(3)
+            return b, proj, ("A" if kind in ("lora_down", "lora_A") else "B")
+        return None
+    if family == "Krea 2":
+        m = _KREA2_KEY_RE.match(key)
         if m:
             b, proj, kind = int(m.group(1)), m.group(2), m.group(3)
             return b, proj, ("A" if kind in ("lora_down", "lora_A") else "B")
@@ -145,6 +175,8 @@ def load_factored_lora(
 
     allowed = _allowed_projs(family, proj_mode)
     grouped: dict[tuple[int, str], dict[str, str]] = {}
+    aux_grouped: dict[str, dict[str, str]] = {}
+    small_deltas: dict[str, torch.Tensor] = {}
     total_lora_keys = 0
     with safe_open(real, framework="pt", device="cpu") as f:
         keys = list(f.keys())
@@ -153,16 +185,33 @@ def load_factored_lora(
             if any(tok in k for tok in (".lora_down.", ".lora_up.", ".lora_A.", ".lora_B.")):
                 total_lora_keys += 1
             parsed = _match_key(k, family)
-            if parsed is None:
+            if parsed is not None:
+                b, proj, slot = parsed
+                entry = grouped.setdefault((b, proj), {})
+                entry[slot] = k
+                prefix = k.rsplit(".", 2)[0]
+                if f"{prefix}.alpha" in key_set:
+                    entry["alpha"] = f"{prefix}.alpha"
                 continue
-            b, proj, slot = parsed
-            entry = grouped.setdefault((b, proj), {})
-            entry[slot] = k
-            prefix = k.rsplit(".", 2)[0]
-            if f"{prefix}.alpha" in key_set:
-                entry["alpha"] = f"{prefix}.alpha"
+            if family == "Krea 2":
+                am = _KREA2_AUX_RE.match(k)
+                if am is not None:
+                    mpath, kind = am.group(1), am.group(2)
+                    slot = "A" if kind in ("lora_down", "lora_A") else "B"
+                    entry = aux_grouped.setdefault(mpath, {})
+                    entry[slot] = k
+                    prefix = k.rsplit(".", 2)[0]
+                    if f"{prefix}.alpha" in key_set:
+                        entry["alpha"] = f"{prefix}.alpha"
+                    continue
+                dm_m = _KREA2_DIFF_RE.match(k)
+                if dm_m is not None:
+                    pname, dkind = dm_m.group(1), dm_m.group(2)
+                    attr_path = f"{pname}.bias" if dkind == "diff_b" else pname
+                    small_deltas[attr_path] = f.get_tensor(k).float().contiguous()
 
         factors: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        aux_factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         ranks_before: list[int] = []
         ranks_after: list[int] = []
         matched_pairs = 0
@@ -185,6 +234,16 @@ def load_factored_lora(
             ranks_after.append(int(A_eff.shape[0]))
             factors[(b, proj)] = (B_eff, A_eff)
 
+        for mpath, spec in sorted(aux_grouped.items()):
+            if "A" not in spec or "B" not in spec:
+                continue
+            A = f.get_tensor(spec["A"]).float()
+            B = f.get_tensor(spec["B"]).float()
+            rank = int(A.shape[0])
+            scale = float(f.get_tensor(spec["alpha"]).item()) / rank if "alpha" in spec else 1.0
+            B_eff, A_eff = qr_truncate_factors(B, A, scale, max_rank)
+            aux_factors[mpath] = (B_eff, A_eff)
+
     if matched_pairs == 0:
         raise ValueError(
             f"{os.path.basename(path)} has no {family} DiT LoRA layers (found {total_lora_keys} LoRA weight keys)"
@@ -195,11 +254,17 @@ def load_factored_lora(
             f"(min_block={min_block}, max_block={max_block}, proj_mode={proj_mode})"
         )
 
-    param_count = sum(B.numel() + A.numel() for B, A in factors.values())
+    param_count = (
+        sum(B.numel() + A.numel() for B, A in factors.values())
+        + sum(B.numel() + A.numel() for B, A in aux_factors.values())
+        + sum(t.numel() for t in small_deltas.values())
+    )
     bundle = {
         "name": os.path.basename(path),
         "family": family,
         "factors": factors,
+        "aux_factors": aux_factors,
+        "small_deltas": small_deltas,
         "matched_pairs": matched_pairs,
         "active_pairs": len(factors),
         "min_rank_in": min(ranks_before),
@@ -359,6 +424,8 @@ class TurboUnclampForward:
 
         if self.family == "MOSS-Image":
             return self._run_moss(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
+        if self.family == "Krea 2":
+            return self._run_krea2(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
         return self._run_h3(executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs)
 
     def _run_moss(self, executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs):
@@ -588,6 +655,136 @@ class TurboUnclampForward:
                 if vb < x_in.shape[0]:
                     parts.append(_factor_delta(x_in[vb:], B, A, eff_gain * s_other))
                 delta = torch.cat(parts, dim=0)
+            return out + delta.to(dtype=out.dtype)
+
+        return hook
+
+    def _aux_on(self, bundle: dict[str, Any], device: torch.device):
+        key = ("aux", id(bundle), str(device))
+        cached = self._dev_cache.get(key)
+        if cached is not None:
+            return cached
+        aux = {k: (B.to(device=device, dtype=torch.float32), A.to(device=device, dtype=torch.float32))
+               for k, (B, A) in bundle.get("aux_factors", {}).items()}
+        small = {k: t.to(device=device, dtype=torch.float32) for k, t in bundle.get("small_deltas", {}).items()}
+        self._dev_cache[key] = (aux, small)
+        return aux, small
+
+    def _run_krea2(self, executor, dm, x, timestep, context, transformer_options, bundle, base_strength, gated, **kwargs):
+        device = x.device
+        factors = self._factors_on(bundle, device)
+        aux_factors, small_deltas = self._aux_on(bundle, device)
+        eff_gain = base_strength * (self.step1_scale if gated else 1.0)
+        do_smd = gated and (not self._is_identity_smd())
+        txtlen = int(context.shape[1])
+
+        live_shifts: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        handles = []
+        forced_restore: list[tuple[torch.nn.Module, bool, Any]] = []
+        param_restore: list[tuple[torch.Tensor, torch.Tensor]] = []
+        prev_graphs = getattr(dm, "diffusion_graphs", False)
+        if hasattr(dm, "diffusion_graphs"):
+            dm.diffusion_graphs = False
+        try:
+            for pname, delta in small_deltas.items():
+                parts = pname.split(".")
+                mod: Any = dm
+                ok = True
+                for seg in parts[:-1]:
+                    if hasattr(mod, seg):
+                        mod = getattr(mod, seg)
+                    elif seg.isdigit():
+                        mod = mod[int(seg)]
+                    else:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                param = getattr(mod, parts[-1], None)
+                if isinstance(param, torch.Tensor) and param.shape == delta.shape:
+                    orig = param.data
+                    param.data = (orig.float() + delta.to(device=orig.device, dtype=torch.float32) * float(eff_gain)).to(dtype=orig.dtype)
+                    param_restore.append((param, orig))
+
+            for mpath, (B, A) in aux_factors.items():
+                try:
+                    mod_lin = dm.get_submodule(mpath)
+                except AttributeError:
+                    continue
+                had = hasattr(mod_lin, "comfy_force_forward")
+                prev = getattr(mod_lin, "comfy_force_forward", None)
+                mod_lin.comfy_force_forward = True
+                forced_restore.append((mod_lin, had, prev))
+
+                def _mk_aux(Bt, At):
+                    def _hk(_m, inp, out):
+                        return out + _factor_delta(inp[0].float(), Bt, At, eff_gain).to(dtype=out.dtype)
+                    return _hk
+                handles.append(mod_lin.register_forward_hook(_mk_aux(B, A)))
+
+            for b, blk in enumerate(dm.blocks):
+                block_has_any = any((b, p) in factors for p in KREA2_PROJS)
+                if not block_has_any:
+                    continue
+                if do_smd and hasattr(blk, "mod"):
+                    def _make_mod_hook(bi: int):
+                        def _cap(_m, _inp, out):
+                            # Krea 2 mod(vec) -> (prescale, preshift, pregate, postscale, postshift, postgate)
+                            live_shifts[bi] = (out[1].detach().float(), out[4].detach().float())
+                        return _cap
+                    handles.append(blk.mod.register_forward_hook(_make_mod_hook(b)))
+
+                for proj in KREA2_PROJS:
+                    pair = factors.get((b, proj))
+                    if pair is None:
+                        continue
+                    try:
+                        mod_lin = blk.get_submodule(proj)
+                    except AttributeError:
+                        continue
+                    had = hasattr(mod_lin, "comfy_force_forward")
+                    prev = getattr(mod_lin, "comfy_force_forward", None)
+                    mod_lin.comfy_force_forward = True
+                    forced_restore.append((mod_lin, had, prev))
+                    handles.append(
+                        mod_lin.register_forward_hook(
+                            self._make_krea2_linear_hook(b, pair[0], pair[1], proj, txtlen, eff_gain, do_smd, live_shifts)
+                        )
+                    )
+            return executor(x, timestep, context, transformer_options=transformer_options, **kwargs)
+        finally:
+            if hasattr(dm, "diffusion_graphs"):
+                dm.diffusion_graphs = prev_graphs
+            for h in handles:
+                h.remove()
+            for mod_lin, had, prev in forced_restore:
+                if had:
+                    mod_lin.comfy_force_forward = prev
+                elif hasattr(mod_lin, "comfy_force_forward"):
+                    delattr(mod_lin, "comfy_force_forward")
+            for param, orig in param_restore:
+                param.data = orig
+
+    def _make_krea2_linear_hook(self, b, B, A, proj_name, txtlen, eff_gain, do_smd, live_shifts):
+        slot = KREA2_ADALN_SLOT.get(proj_name)
+        apply_smd = do_smd and (slot is not None or self.clamp_mode == "all_projs")
+        s_shift, s_mean, s_dev, s_other = self.s_shift, self.mean_clamp, self.s_dev, self.s_other
+
+        def hook(_mod, inp, out):
+            x_in = inp[0].float()  # [B, txtlen + img_tokens, D]
+            if not apply_smd or x_in.shape[1] <= txtlen:
+                return out + _factor_delta(x_in, B, A, eff_gain).to(dtype=out.dtype)
+            sh_pair = live_shifts.get(b)
+            shift = None
+            if sh_pair is not None and slot is not None:
+                shift = sh_pair[0] if slot == 1 else sh_pair[1]
+            h_img = _apply_smd_decomposition(x_in[:, txtlen:, :], shift, s_shift, s_mean, s_dev, token_dim=1)
+            d_img = _factor_delta(h_img, B, A, eff_gain)
+            if txtlen > 0:
+                d_txt = _factor_delta(x_in[:, :txtlen, :], B, A, eff_gain * s_other)
+                delta = torch.cat((d_txt, d_img), dim=1)
+            else:
+                delta = d_img
             return out + delta.to(dtype=out.dtype)
 
         return hook
