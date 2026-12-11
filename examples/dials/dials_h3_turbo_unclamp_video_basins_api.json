@@ -1,0 +1,274 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 FL2VA"
+    }
+  },
+  "2": {
+    "class_type": "MiniMaxH3SigmaShift",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "shift_video": 12.0,
+      "shift_audio": 3.0
+    },
+    "_meta": {
+      "title": "H3 Sigma Shift (12.0 / 3.0)"
+    }
+  },
+  "3": {
+    "class_type": "MAIDialTurboUnclamp",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "lora_name": "minimax_h3-lightx2v/minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy.safetensors",
+      "strength": 1.0,
+      "mean_clamp": 0.0,
+      "max_rank": 1,
+      "min_block": 28,
+      "max_block": -1,
+      "proj_mode": "all",
+      "clamp_mode": "adaln_projs",
+      "step1_scale": 1.0,
+      "gate_steps": 2,
+      "s_shift": 1.0,
+      "s_dev": 1.0,
+      "s_other": 1.0,
+      "graft_lora_name": "none",
+      "graft_strength": 1.0,
+      "graft_start_step": 3,
+      "graft_max_rank": 4,
+      "graft_min_block": 0
+    },
+    "_meta": {
+      "title": "Turbo Unclamp H3: 3.91 MB R1 B28-49 (M=0, g=2, 1.66x faster)"
+    }
+  },
+  "4": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "basin_file": "dials/basins/h3_b36_40_44_cross_turbo_pca.basin.safetensors",
+      "strength": 2.5,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 6001,
+      "space": "both",
+      "gate_steps": 2,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack H3 Video (B36+40+44 Cross-Turbo PCA)"
+    }
+  },
+  "5": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load H3 Qwen3-VL-32B"
+    }
+  },
+  "6": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE"
+    }
+  },
+  "7": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE"
+    }
+  },
+  "8": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "clip": [
+        "5",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ],
+      "prompt": "An elderly female clockmaker with silver spectacles leaning over a cluttered mahogany workbench in a sunlit Swiss workshop, carefully lifting a tiny brass escapement wheel with steel tweezers, warm dust motes drifting in afternoon sunbeams, cinematic 35mm film.",
+      "width": 832,
+      "height": 480,
+      "length": 39
+    },
+    "_meta": {
+      "title": "H3 Prompt & AV Latent (832x480, 39f)"
+    }
+  },
+  "9": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 6001
+    },
+    "_meta": {
+      "title": "Random Noise"
+    }
+  },
+  "10": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "conditioning": [
+        "8",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Basic Guider (CFG 1.0)"
+    }
+  },
+  "11": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Sampler: euler"
+    }
+  },
+  "12": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 4,
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "Scheduler: simple (4 steps)"
+    }
+  },
+  "13": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "9",
+        0
+      ],
+      "guider": [
+        "10",
+        0
+      ],
+      "sampler": [
+        "11",
+        0
+      ],
+      "sigmas": [
+        "12",
+        0
+      ],
+      "latent_image": [
+        "8",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "SamplerCustomAdvanced (4 NFEs)"
+    }
+  },
+  "14": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "13",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video"
+    }
+  },
+  "15": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "13",
+        0
+      ],
+      "vae": [
+        "7",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Audio"
+    }
+  },
+  "16": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": [
+        "14",
+        0
+      ],
+      "audio": [
+        "15",
+        0
+      ],
+      "fps": 24.0
+    },
+    "_meta": {
+      "title": "Create Video (24 fps)"
+    }
+  },
+  "17": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "16",
+        0
+      ],
+      "filename_prefix": "h3_turbo_unclamp_basins",
+      "format": "mp4",
+      "codec": "h264"
+    },
+    "_meta": {
+      "title": "Save Video"
+    }
+  }
+}

@@ -1,0 +1,158 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "moss_image_sft_deband.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MOSS-Image-SFT-DeBand"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen_3_4b_fp8_mixed.safetensors",
+      "type": "moss_image",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load MOSS Text Encoder"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    },
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "4": {
+    "class_type": "MAIDialTurboUnclamp",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "lora_name": "moss_image/minimal_r1/moss_sft_4step_akhaliq_r1_B21_41_fp32.safetensors",
+      "strength": 1.0,
+      "mean_clamp": 0.25,
+      "max_rank": 1,
+      "min_block": 21,
+      "max_block": -1,
+      "proj_mode": "all",
+      "clamp_mode": "adaln_projs",
+      "step1_scale": 1.0,
+      "gate_steps": 1,
+      "s_shift": 1.0,
+      "s_dev": 1.0,
+      "s_other": 1.0,
+      "graft_lora_name": "moss_image/moss_image_sft_8step_dmd2.safetensors",
+      "graft_strength": 1.0,
+      "graft_start_step": 3,
+      "graft_max_rank": 4,
+      "graft_min_block": 0
+    },
+    "_meta": {
+      "title": "Turbo Unclamp: 5-Step Quality Graft (R1 M=0.25 -> 8s R4)"
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks and distant coastal cliffs glow amber in the low sun, seabirds wheel above frothy tide lines strewn with kelp and driftwood, a small white lighthouse sits on the far headland, sailboats dot the violet-orange horizon, and warm sunset light catches sea spray and footprints in the damp sand, 50mm lens, natural film grain, shallow depth of field.",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Positive Prompt"
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Negative Prompt"
+    }
+  },
+  "7": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Empty Latent (1024x1024)"
+    }
+  },
+  "8": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "positive": [
+        "5",
+        0
+      ],
+      "negative": [
+        "6",
+        0
+      ],
+      "latent_image": [
+        "7",
+        0
+      ],
+      "seed": 5001,
+      "steps": 5,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "KSampler (5 steps Graft, CFG 1.0)"
+    }
+  },
+  "9": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "8",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "10": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "9",
+        0
+      ],
+      "filename_prefix": "moss_turbo_graft_5s"
+    },
+    "_meta": {
+      "title": "Save Image"
+    }
+  }
+}

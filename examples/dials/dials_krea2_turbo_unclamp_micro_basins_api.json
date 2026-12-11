@@ -1,0 +1,214 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "krea2/krea-2-raw.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load 13B Krea 2 Raw (BF16)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "krea2/qwen3vl_4b_fp8_scaled.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Krea 2 Qwen3-VL-4B"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "krea2/qwen_image_vae.safetensors"
+    },
+    "_meta": {
+      "title": "Load Qwen Image VAE"
+    }
+  },
+  "4": {
+    "class_type": "MAIDialTurboUnclamp",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "lora_name": "krea2/minimal_r1/krea2_turbo_s71_r4_bf16.safetensors",
+      "strength": 1.0,
+      "mean_clamp": 0.25,
+      "max_rank": 0,
+      "min_block": 0,
+      "max_block": -1,
+      "proj_mode": "all",
+      "clamp_mode": "adaln_projs",
+      "step1_scale": 1.0,
+      "gate_steps": 1,
+      "s_shift": 1.0,
+      "s_dev": 1.0,
+      "s_other": 1.0,
+      "graft_lora_name": "none",
+      "graft_strength": 1.0,
+      "graft_start_step": 3,
+      "graft_max_rank": 4,
+      "graft_min_block": 0
+    },
+    "_meta": {
+      "title": "Turbo Unclamp Krea 2: 31 MB R4 M=0.25 (or swap 9.1 MB R1)"
+    }
+  },
+  "5": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "basin_file": "dials/basins/krea2_b6_10_14_counterfactual.basin.safetensors",
+      "strength": 2.5,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 0.0,
+      "auto_spread_seed": 5001,
+      "space": "both",
+      "gate_steps": 1,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Krea 2 Early-Mid Basin (B06+10+14: Global Camera & Coastline)"
+    }
+  },
+  "6": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "5",
+        0
+      ],
+      "basin_file": "dials/basins/krea2_b17_20_23_counterfactual.basin.safetensors",
+      "strength": 2.5,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 5001,
+      "space": "both",
+      "gate_steps": 1,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Krea 2 Late Basin (B17+20+23: Studio Lighting & Props)"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "An elderly female clockmaker wearing brass-rimmed magnifying loupes, leaning over a cluttered oak workbench with tiny gold gears, tweezers, a warm brass banker's lamp on the left, hanging antique cuckoo clocks along the shadowed wall behind her, and a sleeping tabby cat curled beside a ceramic teacup on the right, shallow depth of field, 35mm film photograph.",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Positive Prompt"
+    }
+  },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Negative Prompt"
+    }
+  },
+  "9": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Empty Latent (1024x1024)"
+    }
+  },
+  "10": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "6",
+        0
+      ],
+      "positive": [
+        "7",
+        0
+      ],
+      "negative": [
+        "8",
+        0
+      ],
+      "latent_image": [
+        "9",
+        0
+      ],
+      "seed": 5001,
+      "steps": 4,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "KSampler (4 steps, CFG 1.0)"
+    }
+  },
+  "11": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "10",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "12": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "11",
+        0
+      ],
+      "filename_prefix": "krea2_turbo_unclamp_basins"
+    },
+    "_meta": {
+      "title": "Save Image"
+    }
+  }
+}

@@ -437,7 +437,7 @@ class TurboUnclamp(io.ComfyNode):
             node_id="MAIDialTurboUnclamp",
             display_name="Turbo Unclamp (alpha)",
             category="MAINodes/Dials",
-            description="Load a MOSS-Image or MiniMax H3 Turbo LoRA dynamically in FP32 with a single-scalar Step-1 "
+            description="Load a MOSS-Image, MiniMax H3, or Krea 2 Turbo LoRA dynamically in FP32 with a single-scalar Step-1 "
                         "AdaLN mean clamp (shatters Turbo mode collapse at 0 extra steps), optional on-the-fly "
                         "Rank-1/block pruning, and optional late-step quality grafting.",
             inputs=[
@@ -594,7 +594,7 @@ class BasinDialRack(io.ComfyNode):
         cls,
         model,
         basin_file="none",
-        strength=0.5,
+        strength=2.0,
         dial_1=0.0,
         dial_2=0.0,
         dial_3=0.0,
