@@ -101,6 +101,9 @@ _IG46_KEY_RE = re.compile(
 )
 
 
+TURBO_UNCLAMP_FAMILIES = ("MOSS-Image", "MiniMax H3", "Krea 2", "Ideogram 4.6")
+
+
 def detect_family(model) -> str:
     dm = getattr(getattr(model, "model", model), "diffusion_model", model)
     cls_name = type(dm).__name__
@@ -112,8 +115,15 @@ def detect_family(model) -> str:
         return "Krea 2"
     if cls_name in ("Ideogram4Transformer2DModel", "Ideogram4Transformer"):
         return "Ideogram 4.6"
+    if cls_name == "NextDiT":
+        return "Z-Image"
+    if cls_name in ("LTXAVModel", "LTXModel"):
+        return "LTX-2.5"
+    if cls_name == "QwenImage21Transformer2DModel":
+        return "Qwen-Image-2.1"
     raise ValueError(
-        f"Turbo Unclamp supports MOSS-Image, MiniMax H3, Krea 2, and Ideogram 4.6 so far, got {cls_name}"
+        "Supported DiT families are MOSS-Image, MiniMax H3, Krea 2, Ideogram 4.6, "
+        f"Z-Image, LTX-2.5, and Qwen-Image-2.1, got {cls_name}"
     )
 
 
@@ -964,6 +974,11 @@ def apply_turbo_unclamp(
 ) -> tuple[Any, str]:
     """Clone model, attach dynamic FP32 Turbo LoRA + Step-1 AdaLN Mean Clamp, and return (model, report)."""
     family = detect_family(model)
+    if family not in TURBO_UNCLAMP_FAMILIES:
+        raise ValueError(
+            f"Turbo Unclamp weight-clamping supports {', '.join(TURBO_UNCLAMP_FAMILIES)}, got {family} "
+            "(use MAIDialBasinRack for Step-1 residual basin steering on this architecture)"
+        )
     primary = load_factored_lora(
         lora_path, family, min_block=min_block, max_block=max_block, max_rank=max_rank, proj_mode=proj_mode
     )

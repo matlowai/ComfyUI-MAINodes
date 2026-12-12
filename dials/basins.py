@@ -89,14 +89,22 @@ def load_basin_file(path: str) -> dict[str, Any]:
         meta = dict(f.metadata() or {})
 
         # v1 multi-block schema: basis_sp4_b{B}, stds_sp4_b{B}, basis_ch_b{B}, stds_ch_b{B}
+        # AND dotted v1 schema: b{B}.basis_sp, b{B}.std_sp, b{B}.basis_ch, b{B}.std_ch
         blk_re = re.compile(r"^(basis|stds)_(sp\d+|ch)_b(\d+)$")
+        dot_re = re.compile(r"^b(\d+)\.(basis|stds?)_(sp\d*|ch)$")
         for k in sorted(keys):
             m = blk_re.match(k)
-            if not m:
+            if m:
+                kind, space, bi = m.group(1), m.group(2), int(m.group(3))
+                slot = "sp" if space.startswith("sp") else "ch"
+                per_block.setdefault(bi, {})[f"{kind}_{slot}"] = f.get_tensor(k).float().contiguous()
                 continue
-            kind, space, bi = m.group(1), m.group(2), int(m.group(3))
-            slot = "sp" if space.startswith("sp") else "ch"
-            per_block.setdefault(bi, {})[f"{kind}_{slot}"] = f.get_tensor(k).float().contiguous()
+            md = dot_re.match(k)
+            if md:
+                bi, raw_kind, space = int(md.group(1)), md.group(2), md.group(3)
+                kind = "stds" if raw_kind.startswith("std") else raw_kind
+                slot = "sp" if space.startswith("sp") else "ch"
+                per_block.setdefault(bi, {})[f"{kind}_{slot}"] = f.get_tensor(k).float().contiguous()
 
         # Backward compatibility with Exp 2 (moss_b34.basin.safetensors) and Exp 5 (cross_turbo_basins.safetensors)
         if not per_block and ("basis_sp4" in keys or "basis_ch" in keys):
@@ -352,6 +360,102 @@ class _H3BasinBlockPatch:
         return out
 
 
+class _Qwen21BasinBlockPatch:
+    """single_block post-block residual patch for Qwen-Image 2.1 (image tokens at trailing hw slice)."""
+
+    def __init__(self, delta_hw: torch.Tensor | None, delta_ch: torch.Tensor | None, hw: int, previous=None):
+        self.delta_hw = delta_hw  # [1, hw, D]
+        self.delta_ch = delta_ch  # [D]
+        self.hw = hw
+        self.previous = previous
+
+    def __call__(self, args, extra):
+        out = self.previous(args, extra) if self.previous is not None else extra["original_block"](args)
+        img = out["img"]
+        if img.shape[1] >= self.hw:
+            res = img.clone()
+            sl = res[:, -self.hw:, :]
+            if self.delta_hw is not None:
+                sl = sl + self.delta_hw.to(device=res.device, dtype=res.dtype)
+            if self.delta_ch is not None:
+                sl = sl + self.delta_ch.to(device=res.device, dtype=res.dtype).view(1, 1, -1)
+            res[:, -self.hw:, :] = sl
+            out = dict(out, img=res)
+        return out
+
+
+class _ZImageBasinPatch:
+    """double_block residual patch for Z-Image (NextDiT passes pure image tokens in kwargs['img'])."""
+
+    def __init__(self, deltas_by_block: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]], hw: int):
+        self.deltas_by_block = deltas_by_block
+        self.hw = hw
+
+    def __call__(self, kwargs):
+        bi = int(kwargs.get("block_index", -1))
+        entry = self.deltas_by_block.get(bi)
+        if entry is None:
+            return {}
+        d_hw, d_ch = entry
+        img = kwargs["img"]
+        if img.shape[1] < self.hw:
+            return {}
+        out = img.clone()
+        sl = out[:, :self.hw, :]
+        if d_hw is not None:
+            sl = sl + d_hw.to(device=out.device, dtype=out.dtype)
+        if d_ch is not None:
+            sl = sl + d_ch.to(device=out.device, dtype=out.dtype).view(1, 1, -1)
+        out[:, :self.hw, :] = sl
+        return {"img": out}
+
+
+class _Ltx25BasinBlockPatch:
+    """double_block post-block residual patch for LTX-2.5 (LTXAVModel video/audio streams & LTXModel video)."""
+
+    def __init__(
+        self,
+        delta_hw: torch.Tensor | None,
+        delta_ch: torch.Tensor | None,
+        latent_t: int,
+        stream: str = "video",
+        previous=None,
+    ):
+        self.delta_hw = delta_hw  # [1, hp*wp, D_v]
+        self.delta_ch = delta_ch  # [D_v] or [D_a]
+        self.latent_t = latent_t
+        self.stream = stream
+        self.previous = previous
+
+    def __call__(self, args, extra):
+        out = self.previous(args, extra) if self.previous is not None else extra["original_block"](args)
+        raw_img = out["img"]
+        is_av = isinstance(raw_img, (tuple, list)) and len(raw_img) == 2
+        if is_av:
+            vx, ax = raw_img
+        else:
+            vx, ax = raw_img, None
+
+        if self.stream == "audio":
+            if ax is not None and ax.numel() > 0 and self.delta_ch is not None:
+                ax = ax + self.delta_ch.to(device=ax.device, dtype=ax.dtype).view(1, 1, -1)
+            return dict(out, img=(vx, ax)) if is_av else out
+
+        if vx is not None and vx.numel() > 0:
+            vx_out = vx
+            if self.delta_hw is not None:
+                hw = self.delta_hw.shape[1]
+                n_vid = self.latent_t * hw
+                if vx_out.shape[1] >= n_vid:
+                    vx_out = vx_out.clone()
+                    d_up = self.delta_hw.to(device=vx_out.device, dtype=vx_out.dtype).unsqueeze(1)
+                    vx_out[:, :n_vid, :].view(vx_out.shape[0], self.latent_t, hw, vx_out.shape[-1]).add_(d_up)
+            if self.delta_ch is not None:
+                vx_out = vx_out + self.delta_ch.to(device=vx_out.device, dtype=vx_out.dtype).view(1, 1, -1)
+            return dict(out, img=(vx_out, ax)) if is_av else dict(out, img=vx_out)
+        return out
+
+
 class BasinForward:
     """Diffusion-model wrapper injecting Step-1 residual-stream basin deltas via patches_replace."""
 
@@ -364,6 +468,7 @@ class BasinForward:
         space: str = "spatial",
         gate_steps: int = 1,
         blocks_override: list[int] | None = None,
+        stream: str = "video",
     ):
         self.family = family
         self.basin = basin
@@ -372,15 +477,18 @@ class BasinForward:
         self.space = space  # "spatial", "channel", "both"
         self.gate_steps = int(gate_steps)
         self.blocks = blocks_override if blocks_override is not None else list(basin["blocks"])
+        self.stream = stream
 
     def to(self, device_or_dtype):
         return self
 
     def __call__(self, executor, x, timestep, context, *args, **kwargs):
-        if self.family == "Krea 2" and len(args) >= 3:
+        if self.family in ("Krea 2", "Qwen-Image-2.1", "LTX-2.5") and len(args) >= 3:
             transformer_options = args[2] if args[2] is not None else {}
         elif self.family == "Ideogram 4.6" and len(args) >= 2:
             transformer_options = args[1] if args[1] is not None else {}
+        elif self.family == "Z-Image":
+            transformer_options = kwargs.get("transformer_options") or {}
         elif args:
             transformer_options = args[0] if args[0] is not None else {}
         else:
@@ -478,9 +586,88 @@ class BasinForward:
                 for h in handles:
                     h.remove()
 
+        if self.family == "Z-Image":
+            dm = executor.class_obj
+            device = x.device
+            patch = int(getattr(dm, "patch_size", 2))
+            hp = (int(x.shape[-2]) + patch - 1) // patch
+            wp = (int(x.shape[-1]) + patch - 1) // patch
+            hw = int(hp * wp)
+            active = [b for b in self.blocks if b in self.basin["per_block"]]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            deltas_by_block: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+            for b in active:
+                entry = self.basin["per_block"][b]
+                d_hw = None
+                d_ch = None
+                if self.space in ("spatial", "both") and "basis_sp" in entry:
+                    d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, hp, wp, per_block_gain, device)
+                if self.space in ("channel", "both") and "basis_ch" in entry:
+                    d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
+                if d_hw is not None or d_ch is not None:
+                    deltas_by_block[b] = (d_hw, d_ch)
+            if not deltas_by_block:
+                return executor(x, timestep, context, *args, **kwargs)
+            options = transformer_options.copy()
+            patches = options["patches"] = dict(options.get("patches", {}))
+            dbl = list(patches.get("double_block", []))
+            dbl.append(_ZImageBasinPatch(deltas_by_block, hw))
+            patches["double_block"] = dbl
+            new_kwargs = dict(kwargs)
+            new_kwargs["transformer_options"] = options
+            return executor(x, timestep, context, *args, **new_kwargs)
+
         options = transformer_options.copy()
         replace = options["patches_replace"] = dict(options.get("patches_replace", {}))
         dit = replace["dit"] = dict(replace.get("dit", {}))
+
+        if self.family == "Qwen-Image-2.1":
+            _, _, h, w = x.shape
+            hw = int(h * w)
+            device = x.device
+            active = [b for b in self.blocks if b in self.basin["per_block"]]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            for b in active:
+                entry = self.basin["per_block"][b]
+                d_hw = None
+                d_ch = None
+                if self.space in ("spatial", "both") and "basis_sp" in entry:
+                    d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, h, w, per_block_gain, device)
+                if self.space in ("channel", "both") and "basis_ch" in entry:
+                    d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
+                if d_hw is None and d_ch is None:
+                    continue
+                dit[("single_block", b)] = _Qwen21BasinBlockPatch(d_hw, d_ch, hw, dit.get(("single_block", b)))
+            new_args = (*args[:2], options, *args[3:]) if len(args) >= 3 else args
+            return executor(x, timestep, context, *new_args, **kwargs)
+
+        if self.family == "LTX-2.5":
+            vid_x = x[0] if isinstance(x, (list, tuple)) else x
+            device = vid_x.device
+            latent_t = int(vid_x.shape[2])
+            hp = int(vid_x.shape[3])
+            wp = int(vid_x.shape[4])
+            active = [b for b in self.blocks if b in self.basin["per_block"]]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            for b in active:
+                entry = self.basin["per_block"][b]
+                d_hw = None
+                d_ch = None
+                if self.stream == "audio":
+                    if "basis_ch" in entry:
+                        d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
+                else:
+                    if self.space in ("spatial", "both") and "basis_sp" in entry:
+                        d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, hp, wp, per_block_gain, device)
+                    if self.space in ("channel", "both") and "basis_ch" in entry:
+                        d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
+                if d_hw is None and d_ch is None:
+                    continue
+                dit[("double_block", b)] = _Ltx25BasinBlockPatch(
+                    d_hw, d_ch, latent_t, stream=self.stream, previous=dit.get(("double_block", b))
+                )
+            new_args = (*args[:2], options, *args[3:]) if len(args) >= 3 else args
+            return executor(x, timestep, context, *new_args, **kwargs)
 
         if self.family == "MOSS-Image":
             _, _, h, w = x.shape
@@ -575,12 +762,19 @@ def apply_basin_rack(
     """Clone model, attach Step-1 residual-stream Basin Dials, and return (model, report)."""
     family = turbo_unclamp.detect_family(model)
     basin = load_basin_file(basin_path)
+    stream = "video"
     if basin["family"] != family:
-        raise ValueError(f"basin file {basin['name']} was built for {basin['family']}; this model is {family}")
+        if family == "LTX-2.5" and basin["family"] == "LTX-2.5-Audio":
+            stream = "audio"
+        else:
+            raise ValueError(f"basin file {basin['name']} was built for {basin['family']}; this model is {family}")
 
     basin, remap_note = _maybe_remap_pruned_basin(model, family, basin)
+    eff_space = space
+    if stream == "audio" or (eff_space == "spatial" and basin["max_k_sp"] == 0 and basin["max_k_ch"] > 0):
+        eff_space = "channel"
 
-    n_axes = basin["max_k_sp"] if space in ("spatial", "both") and basin["max_k_sp"] > 0 else basin["max_k_ch"]
+    n_axes = basin["max_k_sp"] if eff_space in ("spatial", "both") and basin["max_k_sp"] > 0 else basin["max_k_ch"]
     coeffs = compute_effective_coeffs(
         manual=manual_coeffs,
         n_axes=n_axes,
@@ -615,9 +809,10 @@ def apply_basin_rack(
             basin=basin,
             coeffs=coeffs,
             strength=strength,
-            space=space,
+            space=eff_space,
             gate_steps=gate_steps,
             blocks_override=active_blocks,
+            stream=stream,
         ),
     )
 
@@ -629,10 +824,11 @@ def apply_basin_rack(
     if auto_spread_radius > 0.0:
         mode_bits.append(f"auto_spread(r={auto_spread_radius:g}, seed={auto_spread_seed}, dims={auto_spread_dims})")
     mode_tag = " | " + ", ".join(mode_bits) if mode_bits else ""
+    stream_tag = f" [stream={stream}]" if family == "LTX-2.5" else ""
 
     report_lines = [
-        f"Basin Rack ({family}): {basin['name']} [{basin['method']}]",
-        f"  blocks: {active_blocks} | space={space} | Step 1..{gate_steps} | strength={strength:g}{mode_tag}",
+        f"Basin Rack ({family}{stream_tag}): {basin['name']} [{basin['method']}]",
+        f"  blocks: {active_blocks} | space={eff_space} | Step 1..{gate_steps} | strength={strength:g}{mode_tag}",
         f"  effective coeffs: {c_str}",
     ]
     if remap_note:

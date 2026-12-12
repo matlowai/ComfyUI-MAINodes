@@ -391,6 +391,161 @@ def main():
         _ = run_sampler(m_pre, sigmas[:2], lambda d, s, opts: d([vid, aud], torch.tensor([s * 1000.0]), ctx, opts))
         assert dm_hf.hit_blocks == [33], f"expected [33], got {dm_hf.hit_blocks}"
 
+        # 6e. Z-Image (NextDiT) dotted schema + 16:9 bilinear spatial + Early/Late 2D stacking!
+        class NextDiT(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_size = 2
+                self.layers = torch.nn.ModuleList([torch.nn.Identity() for _ in range(N_BLKS)])
+
+            def forward(self, x, timesteps, context, num_tokens, attention_mask=None, **kwargs):
+                return WrapperExecutor.new_class_executor(
+                    self._forward,
+                    self,
+                    get_all_wrappers(WrappersMP.DIFFUSION_MODEL, kwargs.get("transformer_options", {})),
+                ).execute(x, timesteps, context, num_tokens, attention_mask, **kwargs)
+
+            def _forward(self, x, timesteps, context, num_tokens, attention_mask=None, transformer_options={}, **kwargs):
+                bs, _, h, w = x.shape
+                hp, wp = h // self.patch_size, w // self.patch_size
+                hw = hp * wp
+                cap_len = context.shape[1]
+                img_seq = torch.cat((context, torch.zeros(bs, hw, D, dtype=x.dtype)), dim=1)
+                patches = transformer_options.get("patches", {})
+                for i, lyr in enumerate(self.layers):
+                    img_seq = lyr(img_seq)
+                    for p in patches.get("double_block", []):
+                        out = p({"img": img_seq[:, cap_len:], "x": x, "block_index": i, "transformer_options": transformer_options})
+                        if "img" in out:
+                            img_seq[:, cap_len:] = out["img"]
+                return img_seq[:, cap_len:].transpose(1, 2).reshape(bs, D, hp, wp), img_seq[:, :cap_len]
+
+        zi_early_p = os.path.join(tmp, "zimage_early.basin.safetensors")
+        zi_late_p = os.path.join(tmp, "zimage_late.basin.safetensors")
+        save_file(
+            {"b1.basis_sp": per_block[1]["basis_sp"], "b1.std_sp": per_block[1]["stds_sp"],
+             "b1.basis_ch": per_block[1]["basis_ch"], "b1.std_ch": per_block[1]["stds_ch"]},
+            zi_early_p,
+            metadata={"format": "dials_basin_v1", "model_family": "Z-Image", "blocks": "[1]"},
+        )
+        save_file(
+            {"b3.basis_sp": per_block[3]["basis_sp"], "b3.std_sp": per_block[3]["stds_sp"]},
+            zi_late_p,
+            metadata={"format": "dials_basin_v1", "model_family": "Z-Image", "blocks": "[3]"},
+        )
+        dm_zi = NextDiT().eval()
+        p_zi = comfy.model_patcher.ModelPatcher(_Wrap(dm_zi), torch.device("cpu"), torch.device("cpu"))
+        m_zi_e, _ = basins.apply_basin_rack(p_zi, zi_early_p, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        m_zi_2d, _ = basins.apply_basin_rack(m_zi_e, zi_late_p, [0, 1.0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        x_zi = torch.zeros(1, D, 12, 20)  # non-square 16:9-like hp=6, wp=10
+        o_zi_e = run_sampler(m_zi_e, sigmas, lambda d, s, opts: d(x_zi, torch.tensor([s]), ctx, 5, transformer_options=opts))
+        o_zi_2d = run_sampler(m_zi_2d, sigmas, lambda d, s, opts: d(x_zi, torch.tensor([s]), ctx, 5, transformer_options=opts))
+        assert float(o_zi_e[0][0][0].abs().max()) > 1e-3, "Z-Image Step-1 spatial steering did not apply"
+        assert float((o_zi_2d[0][0][0] - o_zi_e[0][0][0]).abs().max()) > 1e-3, "Z-Image 2D Early+Late stacking failed"
+        assert torch.equal(o_zi_2d[0][0][1], ctx), "Z-Image caption tokens must stay untouched"
+        assert float(o_zi_2d[1][0][0].abs().max()) == 0.0, "Z-Image Step 2 must stay untouched"
+
+        # 6f. Qwen-Image-2.1 trailing-image-token steering (both prefix uncached AND prefix-cached!)
+        class QwenImage21Transformer2DModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.transformer_blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(N_BLKS)])
+
+            def forward(self, x, timestep, context, ref_latents=None, image_slots=None, transformer_options={}, **kwargs):
+                return WrapperExecutor.new_class_executor(
+                    self._forward,
+                    self,
+                    get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+                ).execute(x, timestep, context, ref_latents, image_slots, transformer_options, **kwargs)
+
+            def _forward(self, x, timesteps, context, ref_latents=None, image_slots=None, transformer_options={}, cached_prefix=False, **kwargs):
+                bs, _, h, w = x.shape
+                hw = h * w
+                img_t = torch.zeros(bs, hw, D, dtype=x.dtype)
+                hs = img_t if cached_prefix else torch.cat((context, img_t), dim=1)
+                dit = transformer_options.get("patches_replace", {}).get("dit", {})
+                for i, blk in enumerate(self.transformer_blocks):
+                    if ("single_block", i) in dit:
+                        hs = dit[("single_block", i)]({"img": hs, "transformer_options": transformer_options}, {"original_block": lambda a, _b=blk: {"img": _b(a["img"])}})["img"]
+                    else:
+                        hs = blk(hs)
+                pre = None if cached_prefix else hs[:, :-hw]
+                return hs[:, -hw:].transpose(1, 2).reshape(bs, D, h, w), pre
+
+        q21_p = os.path.join(tmp, "qwen21.basin.safetensors")
+        save_file(
+            {"b1.basis_sp": per_block[1]["basis_sp"], "b1.std_sp": per_block[1]["stds_sp"],
+             "b3.basis_sp": per_block[3]["basis_sp"], "b3.std_sp": per_block[3]["stds_sp"]},
+            q21_p,
+            metadata={"format": "dials_basin_v1", "model_family": "Qwen-Image-2.1", "blocks": "[1, 3]"},
+        )
+        dm_q21 = QwenImage21Transformer2DModel().eval()
+        p_q21 = comfy.model_patcher.ModelPatcher(_Wrap(dm_q21), torch.device("cpu"), torch.device("cpu"))
+        mq21, _ = basins.apply_basin_rack(p_q21, q21_p, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        x_q21 = torch.zeros(1, D, 6, 8)
+        o_q21_full = run_sampler(mq21, sigmas, lambda d, s, opts: d(x_q21, torch.tensor([s]), ctx, None, None, opts, cached_prefix=False))
+        o_q21_cached = run_sampler(mq21, sigmas, lambda d, s, opts: d(x_q21, torch.tensor([s]), ctx, None, None, opts, cached_prefix=True))
+        assert float(o_q21_full[0][0][0].abs().max()) > 1e-3, "Qwen-Image 2.1 Step-1 steering did not apply"
+        assert torch.allclose(o_q21_full[0][0][0], o_q21_cached[0][0][0], atol=1e-5), "Qwen-Image 2.1 tail slice must match under prefix caching"
+        assert torch.equal(o_q21_full[0][0][1], ctx), "Qwen-Image 2.1 text tokens must stay untouched"
+        assert float(o_q21_full[1][0][0].abs().max()) == 0.0, "Qwen-Image 2.1 Step 2 must stay untouched"
+
+        # 6g. LTX-2.5 (LTXAVModel) Video + Audio Joint AV Basin Steering & Unimodal Isolation!
+        D_A = 8
+        class LTXAVModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.transformer_blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(N_BLKS)])
+
+            def forward(self, x, timestep, context, attention_mask=None, frame_rate=25, transformer_options={}, keyframe_idxs=None, **kwargs):
+                return WrapperExecutor.new_class_executor(
+                    self._forward,
+                    self,
+                    get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+                ).execute(x, timestep, context, attention_mask, frame_rate, transformer_options, keyframe_idxs, **kwargs)
+
+            def _forward(self, x, timestep, context, attention_mask, frame_rate=25, transformer_options={}, keyframe_idxs=None, **kwargs):
+                vid_x, aud_x = x
+                bs, _, t, h, w = vid_x.shape
+                vx = torch.zeros(bs, t * h * w, D, dtype=vid_x.dtype)
+                ax = torch.zeros(bs, aud_x.shape[2], D_A, dtype=aud_x.dtype)
+                dit = transformer_options.get("patches_replace", {}).get("dit", {})
+                for i in range(len(self.transformer_blocks)):
+                    if ("double_block", i) in dit:
+                        vx, ax = dit[("double_block", i)]({"img": (vx, ax), "transformer_options": transformer_options}, {"original_block": lambda a: {"img": a["img"]}})["img"]
+                return vx.view(bs, t, h, w, D), ax
+
+        ltx_vid_p = os.path.join(tmp, "ltx25_vid.basin.safetensors")
+        ltx_aud_p = os.path.join(tmp, "ltx25_aud.basin.safetensors")
+        save_file(
+            {"b1.basis_sp": per_block[1]["basis_sp"], "b1.std_sp": per_block[1]["stds_sp"]},
+            ltx_vid_p,
+            metadata={"format": "dials_basin_v1", "model_family": "LTX-2.5", "blocks": "[1]"},
+        )
+        save_file(
+            {"b3.basis_ch": torch.randn(4, D_A), "b3.std_ch": torch.linspace(1.5, 0.5, 4)},
+            ltx_aud_p,
+            metadata={"format": "dials_basin_v1", "model_family": "LTX-2.5-Audio", "blocks": "[3]"},
+        )
+        dm_ltx = LTXAVModel().eval()
+        p_ltx = comfy.model_patcher.ModelPatcher(_Wrap(dm_ltx), torch.device("cpu"), torch.device("cpu"))
+        vid_ltx = torch.zeros(1, D, 3, 4, 6)  # T=3, H=4, W=6
+        aud_ltx = torch.zeros(1, D_A, 12)
+        m_ltx_aud, rep_la = basins.apply_basin_rack(p_ltx, ltx_aud_p, [1.0, 0, 0, 0, 0, 0], strength=0.6, space="spatial")
+        assert "[stream=audio]" in rep_la and "space=channel" in rep_la, f"Audio basin must auto-select channel stream: {rep_la}"
+        o_la = run_sampler(m_ltx_aud, sigmas, lambda d, s, opts: d([vid_ltx, aud_ltx], torch.tensor([s]), ctx, None, 24, opts))
+        assert float(o_la[0][0][0].abs().max()) == 0.0, "LTX-2.5 Audio-only basin must NOT perturb video stream"
+        assert float(o_la[0][0][1].abs().max()) > 1e-3, "LTX-2.5 Audio-only basin did not steer audio stream"
+        assert float(o_la[1][0][1].abs().max()) == 0.0, "LTX-2.5 Audio basin leaked into Step 2"
+
+        # Joint AV stacking (Video + Audio on the same LTXAVModel!)
+        m_ltx_joint, _ = basins.apply_basin_rack(m_ltx_aud, ltx_vid_p, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        o_lj = run_sampler(m_ltx_joint, sigmas, lambda d, s, opts: d([vid_ltx, aud_ltx], torch.tensor([s]), ctx, None, 24, opts))
+        assert float(o_lj[0][0][0].abs().max()) > 1e-3, "LTX-2.5 Joint AV did not steer video stream"
+        assert torch.equal(o_lj[0][0][0][0, 0], o_lj[0][0][0][0, 2]), "LTX-2.5 spatial delta should broadcast across T frames"
+        assert torch.allclose(o_lj[0][0][1], o_la[0][0][1], atol=1e-5), "LTX-2.5 Joint AV must preserve audio steering cleanly"
+        assert float(o_lj[1][0][0].abs().max()) == 0.0 and float(o_lj[1][0][1].abs().max()) == 0.0, "LTX-2.5 Joint AV leaked into Step 2"
+
         # 7. All-zero pass-through & V3 node registration
         m_zero, _ = basins.apply_basin_rack(patcher, v1_path, [0.0] * 6)
         assert m_zero is patcher
@@ -400,7 +555,7 @@ def main():
         out_live = nodes.BasinDialRack.execute(model=patcher, basin_file=v1_path, strength=0.5, dial_1=1.0).result[0]
         assert out_live is not patcher
 
-    print("dial basins: schema v1/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, H3, HyperFlow auto-remap, Krea2, IG4.6 and node passed")
+    print("dial basins: schema v1/dotted/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, MOSS, H3, HyperFlow, Krea2, IG4.6, Z-Image, Qwen2.1, LTX-2.5 AV and node passed")
 
 
 if __name__ == "__main__":
