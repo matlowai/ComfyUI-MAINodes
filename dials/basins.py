@@ -456,6 +456,54 @@ class _Ltx25BasinBlockPatch:
         return out
 
 
+class _FluxBasinBlockPatch:
+    """double_block & single_block post-block residual patch for Flux / FLUX.2-Klein hybrid MMDiT."""
+
+    def __init__(
+        self,
+        delta_hw: torch.Tensor | None,
+        delta_ch: torch.Tensor | None,
+        hw: int,
+        is_single: bool = False,
+        previous=None,
+    ):
+        self.delta_hw = delta_hw  # [1, hw, D]
+        self.delta_ch = delta_ch  # [D]
+        self.hw = hw
+        self.is_single = is_single
+        self.previous = previous
+
+    def __call__(self, args, extra):
+        out = self.previous(args, extra) if self.previous is not None else extra["original_block"](args)
+        img = out["img"]
+        if not self.is_single:
+            if img.shape[1] < self.hw:
+                return out
+            img = img.clone()
+            if self.delta_hw is not None:
+                img[:, : self.hw, :].add_(self.delta_hw.to(device=img.device, dtype=img.dtype))
+            if self.delta_ch is not None:
+                img[:, : self.hw, :].add_(self.delta_ch.to(device=img.device, dtype=img.dtype).view(1, 1, -1))
+            return dict(out, img=img)
+
+        t_opts = args.get("transformer_options", {}) if isinstance(args, dict) else {}
+        sl = t_opts.get("img_slice")
+        if sl is not None and len(sl) == 2 and (sl[1] - sl[0]) >= self.hw:
+            s0 = int(sl[0])
+            s1 = s0 + self.hw
+        elif img.shape[1] >= self.hw:
+            s0 = img.shape[1] - self.hw
+            s1 = img.shape[1]
+        else:
+            return out
+        img = img.clone()
+        if self.delta_hw is not None:
+            img[:, s0:s1, :].add_(self.delta_hw.to(device=img.device, dtype=img.dtype))
+        if self.delta_ch is not None:
+            img[:, s0:s1, :].add_(self.delta_ch.to(device=img.device, dtype=img.dtype).view(1, 1, -1))
+        return dict(out, img=img)
+
+
 class BasinForward:
     """Diffusion-model wrapper injecting Step-1 residual-stream basin deltas via patches_replace."""
 
@@ -485,6 +533,8 @@ class BasinForward:
     def __call__(self, executor, x, timestep, context, *args, **kwargs):
         if self.family in ("Krea 2", "Qwen-Image-2.1", "LTX-2.5") and len(args) >= 3:
             transformer_options = args[2] if args[2] is not None else {}
+        elif self.family == "Flux" and len(args) >= 5:
+            transformer_options = args[4] if args[4] is not None else {}
         elif self.family == "Ideogram 4.6" and len(args) >= 2:
             transformer_options = args[1] if args[1] is not None else {}
         elif self.family == "Z-Image":
@@ -667,6 +717,34 @@ class BasinForward:
                     d_hw, d_ch, latent_t, stream=self.stream, previous=dit.get(("double_block", b))
                 )
             new_args = (*args[:2], options, *args[3:]) if len(args) >= 3 else args
+            return executor(x, timestep, context, *new_args, **kwargs)
+
+        if self.family == "Flux":
+            dm = executor.class_obj
+            ps = int(getattr(dm, "patch_size", 1))
+            hp = (int(x.shape[-2]) + ps - 1) // ps
+            wp = (int(x.shape[-1]) + ps - 1) // ps
+            hw = int(hp * wp)
+            device = x.device
+            n_double = len(getattr(dm, "double_blocks", ()))
+            active = [b for b in self.blocks if b in self.basin["per_block"]]
+            per_block_gain = self.strength / math.sqrt(max(len(active), 1))
+            for b in active:
+                entry = self.basin["per_block"][b]
+                d_hw = None
+                d_ch = None
+                if self.space in ("spatial", "both") and "basis_sp" in entry:
+                    d_hw = _spatial_delta_for_grid(entry["basis_sp"], entry["stds_sp"], self.coeffs, hp, wp, per_block_gain, device)
+                if self.space in ("channel", "both") and "basis_ch" in entry:
+                    d_ch = _channel_delta(entry["basis_ch"], entry["stds_ch"], self.coeffs, per_block_gain, device)
+                if d_hw is None and d_ch is None:
+                    continue
+                if b < n_double:
+                    dit[("double_block", b)] = _FluxBasinBlockPatch(d_hw, d_ch, hw, is_single=False, previous=dit.get(("double_block", b)))
+                else:
+                    sb = b - n_double
+                    dit[("single_block", sb)] = _FluxBasinBlockPatch(d_hw, d_ch, hw, is_single=True, previous=dit.get(("single_block", sb)))
+            new_args = (*args[:4], options, *args[5:]) if len(args) >= 5 else args
             return executor(x, timestep, context, *new_args, **kwargs)
 
         if self.family == "MOSS-Image":

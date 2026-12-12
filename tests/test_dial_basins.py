@@ -546,6 +546,52 @@ def main():
         assert torch.allclose(o_lj[0][0][1], o_la[0][0][1], atol=1e-5), "LTX-2.5 Joint AV must preserve audio steering cleanly"
         assert float(o_lj[1][0][0].abs().max()) == 0.0 and float(o_lj[1][0][1].abs().max()) == 0.0, "LTX-2.5 Joint AV leaked into Step 2"
 
+        # 6h. 8th DiT Family: Flux / FLUX.2-Klein hybrid double_blocks + single_blocks!
+        class Flux(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_size = 1
+                self.double_blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(2)])
+                self.single_blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(4)])
+
+            def forward(self, x, timestep, context, y=None, guidance=None, ref_latents=None, control=None, transformer_options={}, **kwargs):
+                return WrapperExecutor.new_class_executor(
+                    self._forward,
+                    self,
+                    get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options),
+                ).execute(x, timestep, context, y, guidance, ref_latents, control, transformer_options, **kwargs)
+
+            def _forward(self, x, timestep, context, y=None, guidance=None, ref_latents=None, control=None, transformer_options={}, **kwargs):
+                bs, _, h, w = x.shape
+                hw = h * w
+                img = torch.zeros(bs, hw, D, dtype=x.dtype)
+                txt = context.clone()
+                dit = transformer_options.get("patches_replace", {}).get("dit", {})
+                for i in range(len(self.double_blocks)):
+                    if ("double_block", i) in dit:
+                        out = dit[("double_block", i)]({"img": img, "txt": txt, "transformer_options": transformer_options}, {"original_block": lambda a: {"img": a["img"], "txt": a["txt"]}})
+                        img, txt = out["img"], out["txt"]
+                comb = torch.cat((txt, img), dim=1)
+                t_opts = dict(transformer_options, img_slice=[txt.shape[1], comb.shape[1]])
+                for i in range(len(self.single_blocks)):
+                    if ("single_block", i) in dit:
+                        comb = dit[("single_block", i)]({"img": comb, "transformer_options": t_opts}, {"original_block": lambda a: {"img": a["img"]}})["img"]
+                return comb[:, txt.shape[1]:].view(bs, h, w, D), comb[:, :txt.shape[1]]
+
+        flx_dbl_p = os.path.join(tmp, "flux_double.basin.safetensors")
+        flx_sgl_p = os.path.join(tmp, "flux_single.basin.safetensors")
+        save_file({"b1.basis_sp": per_block[1]["basis_sp"], "b1.std_sp": per_block[1]["stds_sp"]}, flx_dbl_p, metadata={"format": "dials_basin_v1", "model_family": "Flux", "blocks": "[1]"})
+        save_file({"b4.basis_sp": per_block[3]["basis_sp"], "b4.std_sp": per_block[3]["stds_sp"]}, flx_sgl_p, metadata={"format": "dials_basin_v1", "model_family": "Flux", "blocks": "[4]"})
+        dm_flx = Flux().eval()
+        p_flx = comfy.model_patcher.ModelPatcher(_Wrap(dm_flx), torch.device("cpu"), torch.device("cpu"))
+        m_flx, _ = basins.apply_basin_rack(p_flx, flx_dbl_p, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        m_flx, _ = basins.apply_basin_rack(m_flx, flx_sgl_p, [1.0, 0, 0, 0, 0, 0], strength=0.5, space="spatial")
+        x_flx = torch.zeros(1, D, 6, 8)
+        o_flx = run_sampler(m_flx, sigmas, lambda d, s, opts: d(x_flx, torch.tensor([s]), ctx, None, None, None, None, opts))
+        assert float(o_flx[0][0][0].abs().max()) > 1e-3, "Flux hybrid double+single Step-1 basin steering did not apply"
+        assert torch.equal(o_flx[0][0][1], ctx), "Flux text tokens must stay untouched"
+        assert float(o_flx[1][0][0].abs().max()) == 0.0, "Flux Step 2 must stay untouched"
+
         # 7. All-zero pass-through & V3 node registration
         m_zero, _ = basins.apply_basin_rack(patcher, v1_path, [0.0] * 6)
         assert m_zero is patcher
@@ -555,7 +601,7 @@ def main():
         out_live = nodes.BasinDialRack.execute(model=patcher, basin_file=v1_path, strength=0.5, dial_1=1.0).result[0]
         assert out_live is not patcher
 
-    print("dial basins: schema v1/dotted/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, MOSS, H3, HyperFlow, Krea2, IG4.6, Z-Image, Qwen2.1, LTX-2.5 AV and node passed")
+    print("dial basins: schema v1/dotted/legacy, resolution-agnostic 4x4, Step-1 gating, 2^3 corners, Auto-Spread, stacking, MOSS, H3, HyperFlow, Krea2, IG4.6, Z-Image, Qwen2.1, LTX-2.5 AV, Flux/FLUX.2 and node passed")
 
 
 if __name__ == "__main__":

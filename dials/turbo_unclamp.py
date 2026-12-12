@@ -121,9 +121,11 @@ def detect_family(model) -> str:
         return "LTX-2.5"
     if cls_name == "QwenImage21Transformer2DModel":
         return "Qwen-Image-2.1"
+    if cls_name in ("Flux", "Flux2"):
+        return "Flux"
     raise ValueError(
         "Supported DiT families are MOSS-Image, MiniMax H3, Krea 2, Ideogram 4.6, "
-        f"Z-Image, LTX-2.5, and Qwen-Image-2.1, got {cls_name}"
+        f"Z-Image, LTX-2.5, Qwen-Image-2.1, and Flux, got {cls_name}"
     )
 
 
