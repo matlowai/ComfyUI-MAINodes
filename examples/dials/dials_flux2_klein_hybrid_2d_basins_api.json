@@ -1,0 +1,232 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "flux-klein/flux-2-klein-base-9b.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load FLUX.2-Klein-9B (8 Double + 24 Single)"
+    }
+  },
+  "2": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "basin_file": "dials/basins/flux2_klein_double_spatial.basin.safetensors",
+      "strength": 1.8,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 5001,
+      "space": "spatial",
+      "gate_steps": 3,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack #1: Double-Stream B2/4/6 Layout"
+    }
+  },
+  "3": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "basin_file": "dials/basins/flux2_klein_single_spatial.basin.safetensors",
+      "strength": 1.8,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 15001,
+      "space": "spatial",
+      "gate_steps": 3,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack #2: Single-Stream B22/25/28 Style"
+    }
+  },
+  "4": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "flux2-klein-9b/qwen_3_8b_fp8mixed.safetensors",
+      "type": "flux2",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-8B (FLUX.2-Klein)"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    },
+    "_meta": {
+      "title": "Load FLUX.2 VAE"
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "4",
+        0
+      ],
+      "text": "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks glow amber in the low sun, 50mm lens, natural film grain."
+    },
+    "_meta": {
+      "title": "Positive Prompt"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "4",
+        0
+      ],
+      "text": ""
+    },
+    "_meta": {
+      "title": "Negative Prompt"
+    }
+  },
+  "8": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Empty FLUX.2 Latent (1024px)"
+    }
+  },
+  "9": {
+    "class_type": "Flux2Scheduler",
+    "inputs": {
+      "steps": 20,
+      "width": 1024,
+      "height": 1024
+    },
+    "_meta": {
+      "title": "Flux2Scheduler (20s)"
+    }
+  },
+  "10": {
+    "class_type": "CFGGuider",
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "positive": [
+        "6",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "cfg": 4.0
+    },
+    "_meta": {
+      "title": "CFGGuider (CFG 4.0)"
+    }
+  },
+  "11": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Euler Sampler"
+    }
+  },
+  "12": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 5001
+    },
+    "_meta": {
+      "title": "RandomNoise"
+    }
+  },
+  "13": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "12",
+        0
+      ],
+      "guider": [
+        "10",
+        0
+      ],
+      "sampler": [
+        "11",
+        0
+      ],
+      "sigmas": [
+        "9",
+        0
+      ],
+      "latent_image": [
+        "8",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SamplerCustomAdvanced (FLUX.2-Klein 20s)"
+    }
+  },
+  "14": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "13",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "15": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "14",
+        0
+      ],
+      "filename_prefix": "dials_flux2_klein_hybrid_2d_basins"
+    },
+    "_meta": {
+      "title": "Save FLUX.2-Klein Hybrid 2D Basins"
+    }
+  }
+}
