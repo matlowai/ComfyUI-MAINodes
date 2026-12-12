@@ -1,0 +1,683 @@
+{
+  "id": "ef303977-f2e6-55c0-8a04-b508eb69ad11",
+  "revision": 0,
+  "last_node_id": 12,
+  "last_link_id": 12,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "title": "Load Z-Image-Turbo (6.15B BF16)",
+      "pos": [
+        0,
+        0
+      ],
+      "size": [
+        340,
+        100
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "z_image_turbo_bf16.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "z_image_turbo_bf16.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 2,
+      "type": "ModelSamplingAuraFlow",
+      "title": "AuraFlow Shift (3.0)",
+      "pos": [
+        380,
+        0
+      ],
+      "size": [
+        260,
+        80
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ModelSamplingAuraFlow"
+      },
+      "widgets_values": [
+        3.0
+      ],
+      "widgets_values_named": {
+        "shift": 3.0
+      }
+    },
+    {
+      "id": 3,
+      "type": "MAIDialBasinRack",
+      "title": "Basin Dial Rack #1: Early B04/06/08 Layout/Composition",
+      "pos": [
+        680,
+        0
+      ],
+      "size": [
+        380,
+        380
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "report",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAIDialBasinRack"
+      },
+      "widgets_values": [
+        "dials/basins/zimage_early_spatial_counterfactual.basin.safetensors",
+        1.1,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -1,
+        1.0,
+        1.0,
+        5001,
+        "spatial",
+        1,
+        6,
+        ""
+      ],
+      "widgets_values_named": {
+        "basin_file": "dials/basins/zimage_early_spatial_counterfactual.basin.safetensors",
+        "strength": 1.1,
+        "dial_1": 0.0,
+        "dial_2": 0.0,
+        "dial_3": 0.0,
+        "dial_4": 0.0,
+        "dial_5": 0.0,
+        "dial_6": 0.0,
+        "permute_corner": -1,
+        "permute_scale": 1.0,
+        "auto_spread_radius": 1.0,
+        "auto_spread_seed": 5001,
+        "space": "spatial",
+        "gate_steps": 1,
+        "auto_spread_dims": 6,
+        "blocks_csv": ""
+      }
+    },
+    {
+      "id": 4,
+      "type": "MAIDialBasinRack",
+      "title": "Basin Dial Rack #2: Late B20/23/26 Lighting/Finish",
+      "pos": [
+        1100,
+        0
+      ],
+      "size": [
+        380,
+        380
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "report",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAIDialBasinRack"
+      },
+      "widgets_values": [
+        "dials/basins/zimage_late_style_counterfactual.basin.safetensors",
+        1.5,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -1,
+        1.0,
+        1.0,
+        5002,
+        "spatial",
+        1,
+        6,
+        ""
+      ],
+      "widgets_values_named": {
+        "basin_file": "dials/basins/zimage_late_style_counterfactual.basin.safetensors",
+        "strength": 1.5,
+        "dial_1": 0.0,
+        "dial_2": 0.0,
+        "dial_3": 0.0,
+        "dial_4": 0.0,
+        "dial_5": 0.0,
+        "dial_6": 0.0,
+        "permute_corner": -1,
+        "permute_scale": 1.0,
+        "auto_spread_radius": 1.0,
+        "auto_spread_seed": 5002,
+        "space": "spatial",
+        "gate_steps": 1,
+        "auto_spread_dims": 6,
+        "blocks_csv": ""
+      }
+    },
+    {
+      "id": 5,
+      "type": "CLIPLoader",
+      "title": "Load Z-Image Qwen3-4B",
+      "pos": [
+        0,
+        160
+      ],
+      "size": [
+        340,
+        110
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            4,
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "z_qwen_3_4b.safetensors",
+        "lumina2",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "z_qwen_3_4b.safetensors",
+        "type": "lumina2",
+        "device": "default"
+      }
+    },
+    {
+      "id": 6,
+      "type": "VAELoader",
+      "title": "Load FLUX/Z-Image VAE",
+      "pos": [
+        0,
+        320
+      ],
+      "size": [
+        340,
+        90
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            11
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "ae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "ae.safetensors"
+      }
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "title": "Positive Prompt",
+      "pos": [
+        380,
+        160
+      ],
+      "size": [
+        260,
+        160
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            7
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks glow amber in the low sun, 50mm lens, natural film grain."
+      ],
+      "widgets_values_named": {
+        "text": "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks glow amber in the low sun, 50mm lens, natural film grain."
+      }
+    },
+    {
+      "id": 8,
+      "type": "CLIPTextEncode",
+      "title": "Negative Prompt",
+      "pos": [
+        380,
+        360
+      ],
+      "size": [
+        260,
+        100
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        ""
+      ],
+      "widgets_values_named": {
+        "text": ""
+      }
+    },
+    {
+      "id": 9,
+      "type": "EmptySD3LatentImage",
+      "title": "1024x1024 Latent (works at 16:9 / 2K too!)",
+      "pos": [
+        680,
+        420
+      ],
+      "size": [
+        280,
+        110
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EmptySD3LatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ],
+      "widgets_values_named": {
+        "width": 1024,
+        "height": 1024,
+        "batch_size": 1
+      }
+    },
+    {
+      "id": 10,
+      "type": "KSampler",
+      "title": "KSampler 4s Turbo (Beats 8s Full in 1.19s!)",
+      "pos": [
+        1540,
+        80
+      ],
+      "size": [
+        320,
+        280
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 6
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 7
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 8
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            10
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        5001,
+        4,
+        1.0,
+        "euler",
+        "simple",
+        1.0
+      ],
+      "widgets_values_named": {
+        "seed": 5001,
+        "steps": 4,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    {
+      "id": 11,
+      "type": "VAEDecode",
+      "title": "VAE Decode",
+      "pos": [
+        1900,
+        80
+      ],
+      "size": [
+        220,
+        80
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 10
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 11
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            12
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      }
+    },
+    {
+      "id": 12,
+      "type": "SaveImage",
+      "title": "Save Z-Image 2D Basins",
+      "pos": [
+        2160,
+        80
+      ],
+      "size": [
+        320,
+        320
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 12
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "dials_zimage_4s_2d_basins"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "dials_zimage_4s_2d_basins"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      2,
+      0,
+      3,
+      0,
+      "MODEL"
+    ],
+    [
+      3,
+      3,
+      0,
+      4,
+      0,
+      "MODEL"
+    ],
+    [
+      4,
+      5,
+      0,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      5,
+      5,
+      0,
+      8,
+      0,
+      "CLIP"
+    ],
+    [
+      6,
+      4,
+      0,
+      10,
+      0,
+      "MODEL"
+    ],
+    [
+      7,
+      7,
+      0,
+      10,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      8,
+      8,
+      0,
+      10,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      9,
+      9,
+      0,
+      10,
+      3,
+      "LATENT"
+    ],
+    [
+      10,
+      10,
+      0,
+      11,
+      0,
+      "LATENT"
+    ],
+    [
+      11,
+      6,
+      0,
+      11,
+      1,
+      "VAE"
+    ],
+    [
+      12,
+      11,
+      0,
+      12,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        60,
+        60
+      ]
+    }
+  },
+  "version": 0.4
+}

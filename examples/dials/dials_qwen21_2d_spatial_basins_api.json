@@ -1,0 +1,162 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "qwen-image-2.1/qwen_image_2.1_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen-Image 2.1 (32-Blk int8_convrot)"
+    }
+  },
+  "2": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "basin_file": "dials/basins/qwen21_early_spatial.basin.safetensors",
+      "strength": 1.0,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 5001,
+      "space": "spatial",
+      "gate_steps": 1,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack #1: Early B04/07/10 Layout (3.36x!)"
+    }
+  },
+  "3": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "basin_file": "dials/basins/qwen21_late_spatial.basin.safetensors",
+      "strength": 1.2,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 5002,
+      "space": "spatial",
+      "gate_steps": 1,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack #2: Late B22/25/28 Lighting/Tone"
+    }
+  },
+  "4": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen-image-2.1/qwen3vl_8b_int8_convrot.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-8B"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen-image-2.1/qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "_meta": {
+      "title": "Load Qwen-Image 2.1 VAE (BF16)"
+    }
+  },
+  "6": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+      "clip": [
+        "4",
+        0
+      ],
+      "prompt": "A candid 35mm photograph of a pretty young woman in her mid-twenties with windswept chestnut hair, wearing a lightweight cream linen sundress, walking barefoot along the wet shoreline of a wide Pacific beach at golden sunset. Behind her, a weathered wooden fishing pier stretches into rolling turquoise surf, dramatic sea stacks glow amber in the low sun, 50mm lens, natural film grain.",
+      "negative_prompt": "",
+      "resolution": 1024
+    },
+    "_meta": {
+      "title": "TextEncode Qwen-Image 2.1 (1024px)"
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "positive": [
+        "6",
+        0
+      ],
+      "negative": [
+        "6",
+        1
+      ],
+      "latent_image": [
+        "6",
+        2
+      ],
+      "seed": 5001,
+      "steps": 20,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "KSampler (20s Zero-Shift, ~4.77s!)"
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "8",
+        0
+      ],
+      "filename_prefix": "dials_qwen21_2d_spatial_basins"
+    },
+    "_meta": {
+      "title": "Save Qwen-Image 2.1 2D Basins"
+    }
+  }
+}

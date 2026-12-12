@@ -1,0 +1,336 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "ltx25/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load LTX-2.5 22B AV Distilled"
+    }
+  },
+  "2": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "basin_file": "dials/basins/ltx25_early_b10_16_22_spatial.basin.safetensors",
+      "strength": 2.0,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 6001,
+      "space": "spatial",
+      "gate_steps": 1,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack #1: Pre-Cliff Video B10/16/22"
+    }
+  },
+  "3": {
+    "class_type": "MAIDialBasinRack",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "basin_file": "dials/basins/ltx25_audio_b36_40_44.basin.safetensors",
+      "strength": 2.2,
+      "dial_1": 0.0,
+      "dial_2": 0.0,
+      "dial_3": 0.0,
+      "dial_4": 0.0,
+      "dial_5": 0.0,
+      "dial_6": 0.0,
+      "permute_corner": -1,
+      "permute_scale": 1.0,
+      "auto_spread_radius": 1.0,
+      "auto_spread_seed": 6002,
+      "space": "channel",
+      "gate_steps": 1,
+      "auto_spread_dims": 6,
+      "blocks_csv": ""
+    },
+    "_meta": {
+      "title": "Basin Dial Rack #2: Audio-Stream B36/40/44 Soundscape"
+    }
+  },
+  "4": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "ltx25/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+      "type": "ltxv",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load LTX-2.5 Gemma4-12B"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "ltx25/ltx-2.5-video-vae-bf16.safetensors"
+    },
+    "_meta": {
+      "title": "Load LTX-2.5 Video VAE"
+    }
+  },
+  "6": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "ltx25/ltx-2.5-audio-vae-bf16.safetensors"
+    },
+    "_meta": {
+      "title": "Load LTX-2.5 Audio VAE"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "An armored medieval knight in weathered steel plate standing in a misty torch-lit stone courtyard at dusk, swinging a gleaming steel longsword in a wide diagonal downward arc with sparks spraying from an iron braziers stand, metallic clangs and roaring flames echoing in stereo audio, cinematic 35mm film, crisp motion.",
+      "clip": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Positive AV Prompt"
+    }
+  },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "blurry, low quality, distorted, static",
+      "clip": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Negative Prompt"
+    }
+  },
+  "9": {
+    "class_type": "LTXVConditioning",
+    "inputs": {
+      "positive": [
+        "7",
+        0
+      ],
+      "negative": [
+        "8",
+        0
+      ],
+      "frame_rate": 24.0
+    },
+    "_meta": {
+      "title": "LTXV Frame Rate Conditioning (24fps)"
+    }
+  },
+  "10": {
+    "class_type": "EmptyLTXVLatentVideo",
+    "inputs": {
+      "width": 768,
+      "height": 512,
+      "length": 49,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Empty Video Latent (768x512 x 49f)"
+    }
+  },
+  "11": {
+    "class_type": "LTXVEmptyLatentAudio",
+    "inputs": {
+      "frames_number": 49,
+      "frame_rate": 24.0,
+      "batch_size": 1,
+      "audio_vae": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Empty Audio Latent (49f @ 24fps)"
+    }
+  },
+  "12": {
+    "class_type": "LTXVConcatAVLatent",
+    "inputs": {
+      "video_latent": [
+        "10",
+        0
+      ],
+      "audio_latent": [
+        "11",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Concat Joint AV Latent"
+    }
+  },
+  "13": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 6001
+    },
+    "_meta": {
+      "title": "Random Noise"
+    }
+  },
+  "14": {
+    "class_type": "LTXVDualCFGGuider",
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "positive": [
+        "9",
+        0
+      ],
+      "negative": [
+        "9",
+        1
+      ],
+      "video_cfg": 1.0,
+      "audio_cfg": 1.0
+    },
+    "_meta": {
+      "title": "LTXV Dual CFG Guider (1.0/1.0 Distilled)"
+    }
+  },
+  "15": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Sampler: euler"
+    }
+  },
+  "16": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+    },
+    "_meta": {
+      "title": "LTX-2.5 8-Step Distilled Sigmas"
+    }
+  },
+  "17": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "13",
+        0
+      ],
+      "guider": [
+        "14",
+        0
+      ],
+      "sampler": [
+        "15",
+        0
+      ],
+      "sigmas": [
+        "16",
+        0
+      ],
+      "latent_image": [
+        "12",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SamplerCustomAdvanced (49f Joint AV in ~3s!)"
+    }
+  },
+  "18": {
+    "class_type": "LTXVSeparateAVLatent",
+    "inputs": {
+      "av_latent": [
+        "17",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Separate AV Latent"
+    }
+  },
+  "19": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "18",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video"
+    }
+  },
+  "20": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "18",
+        1
+      ],
+      "vae": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Stereo Audio"
+    }
+  },
+  "21": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": [
+        "19",
+        0
+      ],
+      "audio": [
+        "20",
+        0
+      ],
+      "fps": 24.0
+    },
+    "_meta": {
+      "title": "Assemble Joint AV Video"
+    }
+  },
+  "22": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "21",
+        0
+      ],
+      "filename_prefix": "dials_ltx25_joint_av_basins",
+      "format": "auto",
+      "codec": "auto"
+    },
+    "_meta": {
+      "title": "Save LTX-2.5 Joint AV Clip"
+    }
+  }
+}
