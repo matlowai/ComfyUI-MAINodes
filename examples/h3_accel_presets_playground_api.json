@@ -1,0 +1,154 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 FL2VA (int8_convrot)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE (fp16)"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (fp32)"
+    }
+  },
+  "5": {
+    "class_type": "H3AccelPreset",
+    "inputs": {
+      "model": ["1", 0],
+      "preset": "Base 20-step + LiteCa Balanced (FE8/N5/O1 + TTC, ~1.94x)",
+      "pika_lora": "pika_h3_flex_fl2va_comfy_bf16.safetensors",
+      "anyflow2_lora": "none",
+      "lora_strength": 1.0,
+      "steps_override": 0,
+      "cfg_override": -1.0,
+      "shift_video": 12.0,
+      "shift_audio": 3.0
+    },
+    "_meta": {
+      "title": "H3 Acceleration Preset (Pick Any Recipe!)"
+    }
+  },
+  "6": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "clip": ["2", 0],
+      "vae": ["3", 0],
+      "prompt": "Cinematic 35mm film shot of a rugged coastal stone lighthouse perched on jagged dark basalt cliffs during a dramatic twilight storm. Towering ocean waves crash violently against the rocks, sending white sea spray spiraling into the howling wind while the bright warm lighthouse beam sweeps slowly across rain-streaked clouds and churning surf. Realistic rolling thunder, roaring ocean breakers, howling wind, and distant seabird cries.",
+      "width": 1280,
+      "height": 704,
+      "length": 124
+    },
+    "_meta": {
+      "title": "Prompt & 1280x704 AV Latent (124f / 5.17s)"
+    }
+  },
+  "7": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 42
+    },
+    "_meta": {
+      "title": "Fixed A/B Comparison Seed"
+    }
+  },
+  "8": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": ["5", 0],
+      "conditioning": ["6", 0]
+    },
+    "_meta": {
+      "title": "BasicGuider (CFG=1.0)"
+    }
+  },
+  "9": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": ["7", 0],
+      "guider": ["8", 0],
+      "sampler": ["5", 1],
+      "sigmas": ["5", 2],
+      "latent_image": ["6", 1]
+    },
+    "_meta": {
+      "title": "MiniMax-H3 Sampler"
+    }
+  },
+  "10": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["9", 0],
+      "vae": ["3", 0]
+    },
+    "_meta": {
+      "title": "Decode Video"
+    }
+  },
+  "11": {
+    "class_type": "H3AntiBrickVAEDecode",
+    "inputs": {
+      "images": ["10", 0],
+      "patch_size": 16,
+      "ramp_radius": 6,
+      "edge_tau": 0.055,
+      "seam_smooth": 0.25,
+      "passes": 2
+    },
+    "_meta": {
+      "title": "Anti-Brick Seam Lift (~15ms)"
+    }
+  },
+  "12": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": ["9", 0],
+      "vae": ["4", 0]
+    },
+    "_meta": {
+      "title": "Decode Stereo Audio"
+    }
+  },
+  "13": {
+    "class_type": "MAIVideoOut",
+    "inputs": {
+      "images": ["11", 0],
+      "fps": 24.0,
+      "filename_prefix": "video/h3_accel_playground",
+      "codec": "h264",
+      "crf": 12,
+      "audio": ["12", 0],
+      "write_meta": true,
+      "draft_preview": false
+    },
+    "_meta": {
+      "title": "Save Video + Audio (CRF 12)"
+    }
+  }
+}

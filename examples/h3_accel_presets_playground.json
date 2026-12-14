@@ -1,0 +1,764 @@
+{
+  "id": "a6f7e1c4-9b32-5f18-8c4a-3e91d402b711",
+  "revision": 0,
+  "last_node_id": 18,
+  "last_link_id": 17,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "title": "Load MiniMax-H3 FL2VA (int8_convrot)",
+      "pos": [0, 20],
+      "size": [380, 120],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [1]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)",
+      "pos": [0, 170],
+      "size": [380, 145],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [2]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "title": "Load H3 Video VAE (fp16)",
+      "pos": [0, 345],
+      "size": [380, 100],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [3, 12]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      }
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "title": "Load H3 Audio VAE (fp32)",
+      "pos": [0, 475],
+      "size": [380, 100],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [14]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "H3AccelPreset",
+      "title": "H3 Acceleration Preset (Pick Any Recipe!)",
+      "pos": [440, 20],
+      "size": [470, 310],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [4]
+        },
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [8]
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "links": [9]
+        },
+        {
+          "name": "cfg",
+          "type": "FLOAT",
+          "links": null
+        },
+        {
+          "name": "preset_info",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AccelPreset"
+      },
+      "widgets_values": [
+        "Base 20-step + LiteCa Balanced (FE8/N5/O1 + TTC, ~1.94x)",
+        "pika_h3_flex_fl2va_comfy_bf16.safetensors",
+        "none",
+        1.0,
+        0,
+        -1.0,
+        12.0,
+        3.0
+      ],
+      "widgets_values_named": {
+        "preset": "Base 20-step + LiteCa Balanced (FE8/N5/O1 + TTC, ~1.94x)",
+        "pika_lora": "pika_h3_flex_fl2va_comfy_bf16.safetensors",
+        "anyflow2_lora": "none",
+        "lora_strength": 1.0,
+        "steps_override": 0,
+        "cfg_override": -1.0,
+        "shift_video": 12.0,
+        "shift_audio": 3.0
+      }
+    },
+    {
+      "id": 6,
+      "type": "MiniMaxH3ImageToVideo",
+      "title": "Prompt & 1280x704 AV Latent (124f / 5.17s)",
+      "pos": [440, 360],
+      "size": [470, 260],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 3
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [5]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [10]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "Cinematic 35mm film shot of a rugged coastal stone lighthouse perched on jagged dark basalt cliffs during a dramatic twilight storm. Towering ocean waves crash violently against the rocks, sending white sea spray spiraling into the howling wind while the bright warm lighthouse beam sweeps slowly across rain-streaked clouds and churning surf. Realistic rolling thunder, roaring ocean breakers, howling wind, and distant seabird cries.",
+        1280,
+        704,
+        124
+      ],
+      "widgets_values_named": {
+        "prompt": "Cinematic 35mm film shot of a rugged coastal stone lighthouse perched on jagged dark basalt cliffs during a dramatic twilight storm. Towering ocean waves crash violently against the rocks, sending white sea spray spiraling into the howling wind while the bright warm lighthouse beam sweeps slowly across rain-streaked clouds and churning surf. Realistic rolling thunder, roaring ocean breakers, howling wind, and distant seabird cries.",
+        "width": 1280,
+        "height": 704,
+        "length": 124
+      }
+    },
+    {
+      "id": 7,
+      "type": "RandomNoise",
+      "title": "Fixed A/B Comparison Seed",
+      "pos": [970, 20],
+      "size": [280, 100],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [6]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [42, "fixed"],
+      "widgets_values_named": {
+        "noise_seed": 42
+      }
+    },
+    {
+      "id": 8,
+      "type": "BasicGuider",
+      "title": "BasicGuider (CFG=1.0)",
+      "pos": [970, 150],
+      "size": [280, 90],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 4
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [7]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 9,
+      "type": "SamplerCustomAdvanced",
+      "title": "MiniMax-H3 Sampler",
+      "pos": [970, 275],
+      "size": [300, 180],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 6
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 7
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 8
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 9
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [11, 13]
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "VAEDecode",
+      "title": "Decode Video",
+      "pos": [1330, 60],
+      "size": [240, 80],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 11
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [15]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 11,
+      "type": "H3AntiBrickVAEDecode",
+      "title": "Anti-Brick Seam Lift (~15ms)",
+      "pos": [1330, 175],
+      "size": [280, 175],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 15
+        }
+      ],
+      "outputs": [
+        {
+          "name": "debricked_images",
+          "type": "IMAGE",
+          "links": [16]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AntiBrickVAEDecode"
+      },
+      "widgets_values": [16, 6, 0.055, 0.25, 2],
+      "widgets_values_named": {
+        "patch_size": 16,
+        "ramp_radius": 6,
+        "edge_tau": 0.055,
+        "seam_smooth": 0.25,
+        "passes": 2
+      }
+    },
+    {
+      "id": 12,
+      "type": "VAEDecodeAudio",
+      "title": "Decode Stereo Audio",
+      "pos": [1330, 390],
+      "size": [240, 80],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 13
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 14
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [17]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 13,
+      "type": "MAIVideoOut",
+      "title": "Save Video + Audio (CRF 12)",
+      "pos": [1660, 120],
+      "size": [340, 290],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 16
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 17
+        },
+        {
+          "name": "hold_map",
+          "type": "STRING",
+          "link": null
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "path",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "name": "meta_json",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAIVideoOut"
+      },
+      "widgets_values": [
+        24.0,
+        "video/h3_accel_playground",
+        "h264",
+        12,
+        "",
+        true,
+        false,
+        "taeh3"
+      ],
+      "widgets_values_named": {
+        "fps": 24.0,
+        "filename_prefix": "video/h3_accel_playground",
+        "codec": "h264",
+        "crf": 12,
+        "notes": "",
+        "write_meta": true,
+        "draft_preview": false,
+        "draft_vae_name": "taeh3"
+      }
+    },
+    {
+      "id": 14,
+      "type": "H3LiteCa",
+      "title": "Manual Palette: H3 LiteCa Feature Cache",
+      "pos": [0, 720],
+      "size": [380, 240],
+      "flags": {},
+      "order": 13,
+      "mode": 4,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3LiteCa"
+      },
+      "widgets_values": [
+        "paper_balanced (FE8/N5/O1 + TTC, ~1.9-2.3x)",
+        8,
+        5,
+        1,
+        3,
+        true,
+        false
+      ],
+      "widgets_values_named": {
+        "preset": "paper_balanced (FE8/N5/O1 + TTC, ~1.9-2.3x)",
+        "warmup_steps": 8,
+        "refresh_interval": 5,
+        "max_order": 1,
+        "gate_rank": 3,
+        "use_ttc": true,
+        "offload_history": false
+      }
+    },
+    {
+      "id": 15,
+      "type": "H3SparkAttn",
+      "title": "Manual Palette: H3 Spark / Sol / INT8 Attention",
+      "pos": [410, 720],
+      "size": [390, 260],
+      "flags": {},
+      "order": 14,
+      "mode": 4,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3SparkAttn"
+      },
+      "widgets_values": [
+        "spark_fidelity (k=0.20, reweight)",
+        0.2,
+        1.0,
+        true,
+        "query",
+        true,
+        0,
+        4096
+      ],
+      "widgets_values_named": {
+        "mode": "spark_fidelity (k=0.20, reweight)",
+        "topk_ratio": 0.2,
+        "tau": 1.0,
+        "reweight": true,
+        "tail_granularity": "query",
+        "protect_audio": true,
+        "dense_warmup_steps": 0,
+        "min_tokens": 4096
+      }
+    },
+    {
+      "id": 16,
+      "type": "H3AnyFlow2LoRA",
+      "title": "Manual Palette: H3 AnyFlow 2.0 LoRA (.safetensors)",
+      "pos": [830, 720],
+      "size": [360, 120],
+      "flags": {},
+      "order": 15,
+      "mode": 4,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AnyFlow2LoRA"
+      },
+      "widgets_values": [
+        "none",
+        1.0
+      ],
+      "widgets_values_named": {
+        "lora_name": "none",
+        "strength": 1.0
+      }
+    },
+    {
+      "id": 17,
+      "type": "H3AnyFlow2Sigmas",
+      "title": "Manual Palette: H3 AnyFlow 2.0 Sigmas",
+      "pos": [830, 865],
+      "size": [360, 120],
+      "flags": {},
+      "order": 16,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AnyFlow2Sigmas"
+      },
+      "widgets_values": [
+        "t2va",
+        4,
+        12.0
+      ],
+      "widgets_values_named": {
+        "mode": "t2va",
+        "steps": 4,
+        "shift_video": 12.0
+      }
+    },
+    {
+      "id": 18,
+      "type": "Note",
+      "title": "MiniMax-H3 Acceleration Playground Guide (Native 720p Measured Results)",
+      "pos": [1230, 680],
+      "size": [770, 340],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "MINIMAX-H3 ACCELERATION PLAYGROUND (ONE-DROPDOWN A/B SWITCHER)\nSwitch the 'preset' dropdown on node #5 (H3 Acceleration Preset) with the SAME seed (42) to compare:\n\n1. TRAINING-FREE ACCELERATORS (Zero extra LoRAs needed!):\n   - Base 20-step Dense: quality reference (1.00x).\n   - LiteCa Balanced (FE8/N5/O1 + TTC): ~1.94x at 20 steps / ~2.30x at 30 steps, ~26.8-27.6 dB PSNR vs dense, 0.00 dB audio SNR shift.\n   - Comfy-Kitchen INT8 Dense: ~1.25x speedup, ~34.4 dB PSNR (virtually lossless), 0.00 dB audio shift.\n   - Spark-Attn Fidelity (k=0.20 + Audio Pin): ~1.44x speedup, uses verified [video|prefix] video_start=0 fix + dense audio/prefix pinning.\n   - Spark-Attn + 20% Dense Warmup: first 4 steps dense for sharp structure, then Spark k=0.20.\n   - LiteCa Balanced + Spark-Attn Stack: ~2.7x training-free speedup combining step caching + sparse attention.\n   - Sol-Attn (tau=1.0 + Audio Pin): ~1.60x adaptive threshold sparse attention.\n\n2. DISTILLED FEW-STEP RECIPES (Select LoRA in node #5):\n   - Pika H3 Flex (6-step LCM, ~3.4x): pick your Pika H3 Flex .safetensors in 'pika_lora'.\n   - AnyFlow 2.0 T2VA/FL2VA (4-step Euler, ~4.9x) & +Spark (~6.7x): pick a .safetensors AnyFlow 2.0 LoRA in 'anyflow2_lora'.\n     (MAINodes is safetensors-only: if you downloaded NVIDIA's .pt checkpoint, save raw['ema'] via safetensors.torch.save_file once.)\n   - AnyFlow 2.0 Ref2VA (4-step Euler): swap UNETLoader to Ref2VA checkpoint & replace node #6 with MiniMaxH3ReferenceToVideo.\n\nTIPS:\n- For FL2VA (first/last-frame pairs), wire LoadImage(s) into node #6 'first_frame' and/or 'last_frame'.\n- For manual dialing, un-bypass the palette nodes (#14-#17) and splice them between UNETLoader and BasicGuider.\n- On 16-24 GB GPUs, enable 'offload_history' on H3LiteCa to keep its 2 anchor nodes in CPU RAM."
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 5, 0, "MODEL"],
+    [2, 2, 0, 6, 0, "CLIP"],
+    [3, 3, 0, 6, 1, "VAE"],
+    [4, 5, 0, 8, 0, "MODEL"],
+    [5, 6, 0, 8, 1, "CONDITIONING"],
+    [6, 7, 0, 9, 0, "NOISE"],
+    [7, 8, 0, 9, 1, "GUIDER"],
+    [8, 5, 1, 9, 2, "SAMPLER"],
+    [9, 5, 2, 9, 3, "SIGMAS"],
+    [10, 6, 1, 9, 4, "LATENT"],
+    [11, 9, 0, 10, 0, "LATENT"],
+    [12, 3, 0, 10, 1, "VAE"],
+    [13, 9, 0, 12, 0, "LATENT"],
+    [14, 4, 0, 12, 1, "VAE"],
+    [15, 10, 0, 11, 0, "IMAGE"],
+    [16, 11, 0, 13, 0, "IMAGE"],
+    [17, 12, 0, 13, 1, "AUDIO"]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "1. Loaders (MiniMax-H3 FL2VA / Ref2VA + Qwen3-VL + AV VAEs)",
+      "bounding": [-20, -40, 420, 650],
+      "color": "#3f789e",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "2. One-Click Acceleration Preset Switcher + Prompt / Optional FL2VA Frames",
+      "bounding": [420, -40, 510, 680],
+      "color": "#2a5d46",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "3. Sample, Anti-Brick Decode & Save AV MP4",
+      "bounding": [950, -40, 1070, 650],
+      "color": "#6e3d8b",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 4,
+      "title": "4. Manual Building-Block Palette (Bypassed — Splice to Tune Dials Individually)",
+      "bounding": [-20, 660, 1230, 360],
+      "color": "#5c4a2a",
+      "font_size": 22,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.65,
+      "offset": [60, 120]
+    }
+  },
+  "version": 0.4
+}
