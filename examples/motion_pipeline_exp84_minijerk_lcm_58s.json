@@ -1,0 +1,1634 @@
+{
+  "id": "2fef5fc9-f160-5e7e-8cc0-1a646c81b5f0",
+  "revision": 0,
+  "last_node_id": 28,
+  "last_link_id": 35,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "title": "Load MiniMax-H3 FL2VA (int8_convrot)",
+      "pos": [
+        0,
+        20
+      ],
+      "size": [
+        360,
+        134
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 2,
+      "type": "LoraLoaderModelOnly",
+      "title": "Load Pika H3 Flex (6s LCM)",
+      "pos": [
+        380,
+        20
+      ],
+      "size": [
+        360,
+        134
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            2,
+            21
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoraLoaderModelOnly"
+      },
+      "widgets_values": [
+        "pika_h3_flex_fl2va_comfy_bf16.safetensors",
+        1.0
+      ],
+      "widgets_values_named": {
+        "lora_name": "pika_h3_flex_fl2va_comfy_bf16.safetensors",
+        "strength_model": 1.0
+      }
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)",
+      "pos": [
+        0,
+        180
+      ],
+      "size": [
+        360,
+        160
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            3
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "title": "Load H3 Video VAE (fp16)",
+      "pos": [
+        0,
+        350
+      ],
+      "size": [
+        360,
+        108
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4,
+            13,
+            19,
+            30
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "VAELoader",
+      "title": "Load H3 Audio VAE (fp32)",
+      "pos": [
+        0,
+        460
+      ],
+      "size": [
+        360,
+        108
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            16
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    {
+      "id": 6,
+      "type": "H3MiniJerkGuide",
+      "title": "\u2605 Step-1 MiniJerkGuide v2 (4.1 MB, +0.1s!)",
+      "pos": [
+        740,
+        20
+      ],
+      "size": [
+        360,
+        186
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3MiniJerkGuide"
+      },
+      "widgets_values": [
+        "h3_mini_jerk_guide_v2_B30_38_44_multidomain_bf16.safetensors",
+        0.85,
+        false,
+        0.4
+      ],
+      "widgets_values_named": {
+        "guide_file": "h3_mini_jerk_guide_v2_B30_38_44_multidomain_bf16.safetensors",
+        "strength": 0.85,
+        "bell_anneal": false,
+        "max_rel_norm": 0.4
+      }
+    },
+    {
+      "id": 7,
+      "type": "MiniMaxH3ImageToVideo",
+      "title": "Prompt & Empty 1280x704 AV Latent (73f)",
+      "pos": [
+        1180,
+        20
+      ],
+      "size": [
+        400,
+        260
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            6,
+            23
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            11
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "Over-the-top Hollywood 35mm IMAX live-action high-fantasy epic film shot, rich cinematic lighting, crisp shutter detail. On a jagged volcanic basalt cliff above rivers of glowing magma under storm clouds, a battle-scarred sorcerer in intricately engraved obsidian-and-bronze plate armor and tattered crimson cloak spins dynamically and hurls a blinding twin-ring arcane fire-and-lightning vortex from his staff as a colossal winged obsidian dragon swoops low directly behind him, blasting torrents of glowing embers, sparks, and swirling volcanic ash across the camera lens. Sweeping anamorphic camera, thunderous dragon roar and crackling arcane fire audio.",
+        1280,
+        704,
+        73
+      ],
+      "widgets_values_named": {
+        "prompt": "Over-the-top Hollywood 35mm IMAX live-action high-fantasy epic film shot, rich cinematic lighting, crisp shutter detail. On a jagged volcanic basalt cliff above rivers of glowing magma under storm clouds, a battle-scarred sorcerer in intricately engraved obsidian-and-bronze plate armor and tattered crimson cloak spins dynamically and hurls a blinding twin-ring arcane fire-and-lightning vortex from his staff as a colossal winged obsidian dragon swoops low directly behind him, blasting torrents of glowing embers, sparks, and swirling volcanic ash across the camera lens. Sweeping anamorphic camera, thunderous dragon roar and crackling arcane fire audio.",
+        "width": 1280,
+        "height": 704,
+        "length": 73
+      }
+    },
+    {
+      "id": 8,
+      "type": "RandomNoise",
+      "title": "Stage-1 Seed",
+      "pos": [
+        1180,
+        310
+      ],
+      "size": [
+        320,
+        134
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            7
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        8705,
+        "fixed"
+      ],
+      "widgets_values_named": {
+        "noise_seed": 8705
+      }
+    },
+    {
+      "id": 9,
+      "type": "KSamplerSelect",
+      "title": "Sampler: lcm",
+      "pos": [
+        1180,
+        420
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            9,
+            26
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSamplerSelect"
+      },
+      "widgets_values": [
+        "lcm"
+      ],
+      "widgets_values_named": {
+        "sampler_name": "lcm"
+      }
+    },
+    {
+      "id": 10,
+      "type": "ManualSigmas",
+      "title": "Pika 6-Step Exact Knots",
+      "pos": [
+        1180,
+        500
+      ],
+      "size": [
+        360,
+        108
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            10
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ManualSigmas"
+      },
+      "widgets_values": [
+        "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+      ],
+      "widgets_values_named": {
+        "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+      }
+    },
+    {
+      "id": 11,
+      "type": "BasicGuider",
+      "title": "Stage-1 Guider",
+      "pos": [
+        1620,
+        20
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 5
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 12,
+      "type": "SamplerCustomAdvanced",
+      "title": "Stage-1 Sampler (6 NFEs, ~26s)",
+      "pos": [
+        1620,
+        160
+      ],
+      "size": [
+        320,
+        186
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 7
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 8
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 9
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 10
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 11
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            12,
+            15
+          ]
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 13,
+      "type": "VAEDecode",
+      "title": "Stage-1 Video Decode",
+      "pos": [
+        2000,
+        120
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 12
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 13
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            14
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 14,
+      "type": "H3AntiBrickVAEDecode",
+      "title": "\u2605 Anti-Brick Lift #1 (~15ms, pre-S2!)",
+      "pos": [
+        2220,
+        120
+      ],
+      "size": [
+        320,
+        212
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 14
+        }
+      ],
+      "outputs": [
+        {
+          "name": "debricked_images",
+          "type": "IMAGE",
+          "links": [
+            17
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AntiBrickVAEDecode"
+      },
+      "widgets_values": [
+        16,
+        6,
+        0.055,
+        0.25,
+        2
+      ],
+      "widgets_values_named": {
+        "patch_size": 16,
+        "ramp_radius": 6,
+        "edge_tau": 0.055,
+        "seam_smooth": 0.25,
+        "passes": 2
+      }
+    },
+    {
+      "id": 15,
+      "type": "VAEDecodeAudio",
+      "title": "Stage-1 Native Audio (Preserved 100%!)",
+      "pos": [
+        2000,
+        340
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 15
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 16
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            35
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 16,
+      "type": "H3AnimeHold4Prepare",
+      "title": "Uniform-Hold Prepare (24fps hold=2 Live-Action -> 158f)",
+      "pos": [
+        2700,
+        20
+      ],
+      "size": [
+        320,
+        160
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 17
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dilated_images",
+          "type": "IMAGE",
+          "links": [
+            18
+          ]
+        },
+        {
+          "name": "orig_frame_count",
+          "type": "INT",
+          "links": [
+            32
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AnimeHold4Prepare"
+      },
+      "widgets_values": [
+        1,
+        2
+      ],
+      "widgets_values_named": {
+        "step_stride": 1,
+        "hold_factor": 2
+      }
+    },
+    {
+      "id": 17,
+      "type": "VAEEncode",
+      "title": "Stage-2 Video Encode (158f)",
+      "pos": [
+        3080,
+        20
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "pixels",
+          "type": "IMAGE",
+          "link": 18
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            20
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEEncode"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 18,
+      "type": "H3V2VInit",
+      "title": "H3 V2V Init (Nested AV Latent)",
+      "pos": [
+        3080,
+        140
+      ],
+      "size": [
+        320,
+        420
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 20
+        },
+        {
+          "name": "oracle_samples",
+          "type": "LATENT",
+          "link": null
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": null
+        },
+        {
+          "name": "audio_latent",
+          "type": "LATENT",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            28
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3V2VInit"
+      },
+      "widgets_values": [
+        0,
+        0.0,
+        2,
+        0,
+        false,
+        false,
+        "custom (use audio_strength)",
+        1.0,
+        0,
+        0
+      ],
+      "widgets_values_named": {
+        "length": 0,
+        "freeze_threshold": 0.0,
+        "freeze_grow": 2,
+        "mask_feather": 0,
+        "invert_mask": false,
+        "time_varying": false,
+        "audio_mode": "custom (use audio_strength)",
+        "audio_strength": 1.0,
+        "audio_prefix_ticks": 0,
+        "audio_prefix_release_ticks": 0
+      }
+    },
+    {
+      "id": 19,
+      "type": "H3Anime48fpsK3Clock",
+      "title": "K=3 48fps Clock (Auto-Handoff <= 0.40)",
+      "pos": [
+        2700,
+        260
+      ],
+      "size": [
+        320,
+        238
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 21
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            22
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3Anime48fpsK3Clock"
+      },
+      "widgets_values": [
+        0.5,
+        3,
+        0.4,
+        0.0,
+        20,
+        36
+      ],
+      "widgets_values_named": {
+        "t_scale": 0.5,
+        "keep_fine_bands": 3,
+        "handoff_sigma": 0.4,
+        "rys_alpha": 0.0,
+        "rys_block_start": 20,
+        "rys_block_end": 36
+      }
+    },
+    {
+      "id": 20,
+      "type": "BasicGuider",
+      "title": "Stage-2 Guider (K=3 -> Native Stock)",
+      "pos": [
+        3480,
+        20
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 22
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 23
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            25
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 21,
+      "type": "RandomNoise",
+      "title": "Stage-2 Seed",
+      "pos": [
+        3480,
+        140
+      ],
+      "size": [
+        320,
+        134
+      ],
+      "flags": {},
+      "order": 20,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            24
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        8905,
+        "fixed"
+      ],
+      "widgets_values_named": {
+        "noise_seed": 8905
+      }
+    },
+    {
+      "id": 22,
+      "type": "ManualSigmas",
+      "title": "2-Step LCM Knots (0.571 -> 0.333 -> 0)",
+      "pos": [
+        3480,
+        260
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            27
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ManualSigmas"
+      },
+      "widgets_values": [
+        "0.571429, 0.333333, 0.0"
+      ],
+      "widgets_values_named": {
+        "sigmas": "0.571429, 0.333333, 0.0"
+      }
+    },
+    {
+      "id": 23,
+      "type": "SamplerCustomAdvanced",
+      "title": "\u2605 Stage-2 Sampler (2 NFEs, ~30s HD!)",
+      "pos": [
+        3860,
+        60
+      ],
+      "size": [
+        320,
+        186
+      ],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 24
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 25
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 26
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 27
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 28
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            29
+          ]
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 24,
+      "type": "VAEDecode",
+      "title": "Stage-2 Video Decode",
+      "pos": [
+        4240,
+        20
+      ],
+      "size": [
+        320,
+        108
+      ],
+      "flags": {},
+      "order": 23,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 29
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 30
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            31
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 25,
+      "type": "H3AnimeHold4Recover",
+      "title": "Recover Exact 24fps (24fps hold=2 Live-Action)",
+      "pos": [
+        4240,
+        130
+      ],
+      "size": [
+        320,
+        212
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 31
+        },
+        {
+          "name": "orig_frame_count",
+          "type": "INT",
+          "widget": {
+            "name": "orig_frame_count"
+          },
+          "link": 32
+        }
+      ],
+      "outputs": [
+        {
+          "name": "recovered_24fps_images",
+          "type": "IMAGE",
+          "links": [
+            33
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AnimeHold4Recover"
+      },
+      "widgets_values": [
+        73,
+        1,
+        2,
+        0
+      ],
+      "widgets_values_named": {
+        "orig_frame_count": 73,
+        "step_stride": 1,
+        "hold_factor": 2,
+        "cel_offset": 0
+      }
+    },
+    {
+      "id": 26,
+      "type": "H3AntiBrickVAEDecode",
+      "title": "\u2605 Anti-Brick Lift #2 (~15ms, pre-CRF12!)",
+      "pos": [
+        4240,
+        340
+      ],
+      "size": [
+        320,
+        212
+      ],
+      "flags": {},
+      "order": 25,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 33
+        }
+      ],
+      "outputs": [
+        {
+          "name": "debricked_images",
+          "type": "IMAGE",
+          "links": [
+            34
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3AntiBrickVAEDecode"
+      },
+      "widgets_values": [
+        16,
+        6,
+        0.055,
+        0.25,
+        2
+      ],
+      "widgets_values_named": {
+        "patch_size": 16,
+        "ramp_radius": 6,
+        "edge_tau": 0.055,
+        "seam_smooth": 0.25,
+        "passes": 2
+      }
+    },
+    {
+      "id": 27,
+      "type": "MAIVideoOut",
+      "title": "Save CRF-12 MP4 (+ Untouched Step-1 Audio!)",
+      "pos": [
+        4600,
+        130
+      ],
+      "size": [
+        320,
+        368
+      ],
+      "flags": {},
+      "order": 26,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 34
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 35
+        },
+        {
+          "name": "hold_map",
+          "type": "STRING",
+          "link": null
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "path",
+          "type": "STRING",
+          "links": []
+        },
+        {
+          "name": "meta_json",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAIVideoOut"
+      },
+      "widgets_values": [
+        24.0,
+        "video/h3_exp84_minijerk_lcm",
+        "h264",
+        12,
+        "",
+        true,
+        false,
+        "taeh3"
+      ],
+      "widgets_values_named": {
+        "fps": 24.0,
+        "filename_prefix": "video/h3_exp84_minijerk_lcm",
+        "codec": "h264",
+        "crf": 12,
+        "notes": "",
+        "write_meta": true,
+        "draft_preview": false,
+        "draft_vae_name": "taeh3"
+      }
+    },
+    {
+      "id": 28,
+      "type": "Note",
+      "title": "README \u2014 Anime 12fps vs Live-Action 24fps",
+      "pos": [
+        0,
+        -300
+      ],
+      "size": [
+        780,
+        240
+      ],
+      "flags": {},
+      "order": 27,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "\u2605 EXP 84/87 SWEET-SPOT CHAMPION: STEP-1 MINIJERK v2 -> 2-STEP LCM K=3 + ANTIBRICK (~57\u201358s Native HD!)\n- Adds 4.1 MB H3MiniJerkGuide v2 (+0.1s!) on Step 1 ONLY -> lifts sharpness +18%..+47% across BOTH Live-Action & Anime!\n- Live-Action Fantasy FULL 24fps (default here!): step_stride=1, hold_factor=2, cel_offset=0 (158f = 17*9+5, t_scale=0.50).\n- Anime 12fps on-twos: switch step_stride=2, hold_factor=4, cel_offset=2 on BOTH Prepare & Recover!\n- Guide file location: ComfyUI/models/loras/dials/jerk_guides/h3_mini_jerk_guide_v2_B30_38_44_multidomain_bf16.safetensors\n- Keep MAIVideoOut crf=12 to preserve clean dark-sky gradients with zero 16x16 H.264 macroblocking."
+      ],
+      "color": "#232",
+      "bgcolor": "#353"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      2,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      2,
+      0,
+      6,
+      0,
+      "MODEL"
+    ],
+    [
+      3,
+      3,
+      0,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      4,
+      0,
+      7,
+      1,
+      "VAE"
+    ],
+    [
+      5,
+      6,
+      0,
+      11,
+      0,
+      "MODEL"
+    ],
+    [
+      6,
+      7,
+      0,
+      11,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      8,
+      0,
+      12,
+      0,
+      "NOISE"
+    ],
+    [
+      8,
+      11,
+      0,
+      12,
+      1,
+      "GUIDER"
+    ],
+    [
+      9,
+      9,
+      0,
+      12,
+      2,
+      "SAMPLER"
+    ],
+    [
+      10,
+      10,
+      0,
+      12,
+      3,
+      "SIGMAS"
+    ],
+    [
+      11,
+      7,
+      1,
+      12,
+      4,
+      "LATENT"
+    ],
+    [
+      12,
+      12,
+      0,
+      13,
+      0,
+      "LATENT"
+    ],
+    [
+      13,
+      4,
+      0,
+      13,
+      1,
+      "VAE"
+    ],
+    [
+      14,
+      13,
+      0,
+      14,
+      0,
+      "IMAGE"
+    ],
+    [
+      15,
+      12,
+      0,
+      15,
+      0,
+      "LATENT"
+    ],
+    [
+      16,
+      5,
+      0,
+      15,
+      1,
+      "VAE"
+    ],
+    [
+      17,
+      14,
+      0,
+      16,
+      0,
+      "IMAGE"
+    ],
+    [
+      18,
+      16,
+      0,
+      17,
+      0,
+      "IMAGE"
+    ],
+    [
+      19,
+      4,
+      0,
+      17,
+      1,
+      "VAE"
+    ],
+    [
+      20,
+      17,
+      0,
+      18,
+      0,
+      "LATENT"
+    ],
+    [
+      21,
+      2,
+      0,
+      19,
+      0,
+      "MODEL"
+    ],
+    [
+      22,
+      19,
+      0,
+      20,
+      0,
+      "MODEL"
+    ],
+    [
+      23,
+      7,
+      0,
+      20,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      24,
+      21,
+      0,
+      23,
+      0,
+      "NOISE"
+    ],
+    [
+      25,
+      20,
+      0,
+      23,
+      1,
+      "GUIDER"
+    ],
+    [
+      26,
+      9,
+      0,
+      23,
+      2,
+      "SAMPLER"
+    ],
+    [
+      27,
+      22,
+      0,
+      23,
+      3,
+      "SIGMAS"
+    ],
+    [
+      28,
+      18,
+      0,
+      23,
+      4,
+      "LATENT"
+    ],
+    [
+      29,
+      23,
+      0,
+      24,
+      0,
+      "LATENT"
+    ],
+    [
+      30,
+      4,
+      0,
+      24,
+      1,
+      "VAE"
+    ],
+    [
+      31,
+      24,
+      0,
+      25,
+      0,
+      "IMAGE"
+    ],
+    [
+      32,
+      16,
+      1,
+      25,
+      1,
+      "INT"
+    ],
+    [
+      33,
+      25,
+      0,
+      26,
+      0,
+      "IMAGE"
+    ],
+    [
+      34,
+      26,
+      0,
+      27,
+      0,
+      "IMAGE"
+    ],
+    [
+      35,
+      15,
+      0,
+      27,
+      1,
+      "AUDIO"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "Models & Loaders (MiniMax-H3 FL2VA + Pika 6s)",
+      "bounding": [
+        -20,
+        -40,
+        1140,
+        620
+      ],
+      "color": "#3f789e",
+      "font_size": 24,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "Stage 1 \u2014 Choreography + Untouched Native 24fps Audio (~26\u201338s HD)",
+      "bounding": [
+        1160,
+        -40,
+        1460,
+        620
+      ],
+      "color": "#2a5d46",
+      "font_size": 24,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "Stage 2 \u2014 30s K=3 2-Step LCM (24fps hold=2 Live-Action) + AntiBrick + CRF-12 Export",
+      "bounding": [
+        2680,
+        -40,
+        2120,
+        620
+      ],
+      "color": "#6e3d8b",
+      "font_size": 24,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.65,
+      "offset": [
+        80,
+        340
+      ]
+    }
+  },
+  "version": 0.4
+}

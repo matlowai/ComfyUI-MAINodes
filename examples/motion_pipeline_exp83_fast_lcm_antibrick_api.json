@@ -1,0 +1,391 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 FL2VA (int8_convrot)"
+    }
+  },
+  "2": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "lora_name": "pika_h3_flex_fl2va_comfy_bf16.safetensors",
+      "strength_model": 1.0
+    },
+    "_meta": {
+      "title": "Load Pika H3 Flex (6s LCM)"
+    }
+  },
+  "3": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE (fp16)"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (fp32)"
+    }
+  },
+  "6": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ],
+      "prompt": "High-budget theatrical Japanese 2D anime sakuga sequence at golden autumn sunset in a Kyoto mountain shrine courtyard. A silver-haired kitsune shrine guardian in ornate white-and-crimson layered kimono robes, full dark hakama trousers, fox ears, and three flowing silver-tipped fox tails leaps into the air and executes a blistering tornado spin, sweeping twin giant crimson iron war-fans that ignite concentric ribbons of golden fire and whirl hundreds of glowing autumn maple leaves around the stone courtyard. Sharp cel ink lines, warm sunset rim light, roaring wind and flame whoosh audio.",
+      "width": 1280,
+      "height": 704,
+      "length": 73
+    },
+    "_meta": {
+      "title": "Prompt & Empty 1280x704 AV Latent (73f)"
+    }
+  },
+  "7": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 8702
+    },
+    "_meta": {
+      "title": "Stage-1 Seed"
+    }
+  },
+  "8": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "lcm"
+    },
+    "_meta": {
+      "title": "Sampler: lcm"
+    }
+  },
+  "9": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+    },
+    "_meta": {
+      "title": "Pika 6-Step Exact Knots"
+    }
+  },
+  "10": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "conditioning": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Guider"
+    }
+  },
+  "11": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "7",
+        0
+      ],
+      "guider": [
+        "10",
+        0
+      ],
+      "sampler": [
+        "8",
+        0
+      ],
+      "sigmas": [
+        "9",
+        0
+      ],
+      "latent_image": [
+        "6",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Sampler (6 NFEs, ~26s)"
+    }
+  },
+  "12": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "11",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Video Decode"
+    }
+  },
+  "13": {
+    "class_type": "H3AntiBrickVAEDecode",
+    "inputs": {
+      "images": [
+        "12",
+        0
+      ],
+      "patch_size": 16,
+      "ramp_radius": 6,
+      "edge_tau": 0.055,
+      "seam_smooth": 0.25,
+      "passes": 2
+    },
+    "_meta": {
+      "title": "\u2605 Anti-Brick Lift #1 (~15ms, pre-S2!)"
+    }
+  },
+  "14": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "11",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Native Audio (Preserved 100%!)"
+    }
+  },
+  "15": {
+    "class_type": "H3AnimeHold4Prepare",
+    "inputs": {
+      "images": [
+        "13",
+        0
+      ],
+      "step_stride": 2,
+      "hold_factor": 4
+    },
+    "_meta": {
+      "title": "Uniform-Hold Prepare (12fps hold=4 Anime -> 158f)"
+    }
+  },
+  "16": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": [
+        "15",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-2 Video Encode (158f)"
+    }
+  },
+  "17": {
+    "class_type": "H3V2VInit",
+    "inputs": {
+      "samples": [
+        "16",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "H3 V2V Init (Nested AV Latent)"
+    }
+  },
+  "18": {
+    "class_type": "H3Anime48fpsK3Clock",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "t_scale": 0.5,
+      "keep_fine_bands": 3,
+      "handoff_sigma": 0.4,
+      "rys_alpha": 0.0,
+      "rys_block_start": 20,
+      "rys_block_end": 36
+    },
+    "_meta": {
+      "title": "K=3 48fps Clock (Auto-Handoff <= 0.40)"
+    }
+  },
+  "19": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "18",
+        0
+      ],
+      "conditioning": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-2 Guider (K=3 -> Native Stock)"
+    }
+  },
+  "20": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 8902
+    },
+    "_meta": {
+      "title": "Stage-2 Seed"
+    }
+  },
+  "21": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "0.571429, 0.333333, 0.0"
+    },
+    "_meta": {
+      "title": "2-Step LCM Knots (0.571 -> 0.333 -> 0)"
+    }
+  },
+  "22": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "20",
+        0
+      ],
+      "guider": [
+        "19",
+        0
+      ],
+      "sampler": [
+        "8",
+        0
+      ],
+      "sigmas": [
+        "21",
+        0
+      ],
+      "latent_image": [
+        "17",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "\u2605 Stage-2 Sampler (2 NFEs, ~30s HD!)"
+    }
+  },
+  "23": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "22",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-2 Video Decode"
+    }
+  },
+  "24": {
+    "class_type": "H3AnimeHold4Recover",
+    "inputs": {
+      "images": [
+        "23",
+        0
+      ],
+      "orig_frame_count": [
+        "15",
+        1
+      ],
+      "step_stride": 2,
+      "hold_factor": 4,
+      "cel_offset": 2
+    },
+    "_meta": {
+      "title": "Recover Exact 24fps (12fps hold=4 Anime)"
+    }
+  },
+  "25": {
+    "class_type": "H3AntiBrickVAEDecode",
+    "inputs": {
+      "images": [
+        "24",
+        0
+      ],
+      "patch_size": 16,
+      "ramp_radius": 6,
+      "edge_tau": 0.055,
+      "seam_smooth": 0.25,
+      "passes": 2
+    },
+    "_meta": {
+      "title": "\u2605 Anti-Brick Lift #2 (~15ms, pre-CRF12!)"
+    }
+  },
+  "26": {
+    "class_type": "MAIVideoOut",
+    "inputs": {
+      "images": [
+        "25",
+        0
+      ],
+      "fps": 24.0,
+      "filename_prefix": "video/h3_exp83_fast_lcm",
+      "codec": "h264",
+      "crf": 12,
+      "audio": [
+        "14",
+        0
+      ],
+      "write_meta": true,
+      "draft_preview": false
+    },
+    "_meta": {
+      "title": "Save CRF-12 MP4 (+ Untouched Step-1 Audio!)"
+    }
+  }
+}

@@ -1,0 +1,407 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 FL2VA (int8_convrot)"
+    }
+  },
+  "2": {
+    "class_type": "LoraLoaderModelOnly",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "lora_name": "pika_h3_flex_fl2va_comfy_bf16.safetensors",
+      "strength_model": 1.0
+    },
+    "_meta": {
+      "title": "Load Pika H3 Flex (6s LCM)"
+    }
+  },
+  "3": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE (fp16)"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (fp32)"
+    }
+  },
+  "6": {
+    "class_type": "H3MiniJerkGuide",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "guide_file": "h3_mini_jerk_guide_v2_B30_38_44_multidomain_bf16.safetensors",
+      "strength": 0.85,
+      "bell_anneal": false,
+      "max_rel_norm": 0.4
+    },
+    "_meta": {
+      "title": "\u2605 Step-1 MiniJerkGuide v2 (4.1 MB, +0.1s!)"
+    }
+  },
+  "7": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "clip": [
+        "3",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ],
+      "prompt": "Over-the-top Hollywood 35mm IMAX live-action high-fantasy epic film shot, rich cinematic lighting, crisp shutter detail. On a jagged volcanic basalt cliff above rivers of glowing magma under storm clouds, a battle-scarred sorcerer in intricately engraved obsidian-and-bronze plate armor and tattered crimson cloak spins dynamically and hurls a blinding twin-ring arcane fire-and-lightning vortex from his staff as a colossal winged obsidian dragon swoops low directly behind him, blasting torrents of glowing embers, sparks, and swirling volcanic ash across the camera lens. Sweeping anamorphic camera, thunderous dragon roar and crackling arcane fire audio.",
+      "width": 1280,
+      "height": 704,
+      "length": 73
+    },
+    "_meta": {
+      "title": "Prompt & Empty 1280x704 AV Latent (73f)"
+    }
+  },
+  "8": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 8705
+    },
+    "_meta": {
+      "title": "Stage-1 Seed"
+    }
+  },
+  "9": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "lcm"
+    },
+    "_meta": {
+      "title": "Sampler: lcm"
+    }
+  },
+  "10": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+    },
+    "_meta": {
+      "title": "Pika 6-Step Exact Knots"
+    }
+  },
+  "11": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "6",
+        0
+      ],
+      "conditioning": [
+        "7",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Guider"
+    }
+  },
+  "12": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "8",
+        0
+      ],
+      "guider": [
+        "11",
+        0
+      ],
+      "sampler": [
+        "9",
+        0
+      ],
+      "sigmas": [
+        "10",
+        0
+      ],
+      "latent_image": [
+        "7",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Sampler (6 NFEs, ~26s)"
+    }
+  },
+  "13": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "12",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Video Decode"
+    }
+  },
+  "14": {
+    "class_type": "H3AntiBrickVAEDecode",
+    "inputs": {
+      "images": [
+        "13",
+        0
+      ],
+      "patch_size": 16,
+      "ramp_radius": 6,
+      "edge_tau": 0.055,
+      "seam_smooth": 0.25,
+      "passes": 2
+    },
+    "_meta": {
+      "title": "\u2605 Anti-Brick Lift #1 (~15ms, pre-S2!)"
+    }
+  },
+  "15": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "12",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-1 Native Audio (Preserved 100%!)"
+    }
+  },
+  "16": {
+    "class_type": "H3AnimeHold4Prepare",
+    "inputs": {
+      "images": [
+        "14",
+        0
+      ],
+      "step_stride": 1,
+      "hold_factor": 2
+    },
+    "_meta": {
+      "title": "Uniform-Hold Prepare (24fps hold=2 Live-Action -> 158f)"
+    }
+  },
+  "17": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": [
+        "16",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-2 Video Encode (158f)"
+    }
+  },
+  "18": {
+    "class_type": "H3V2VInit",
+    "inputs": {
+      "samples": [
+        "17",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "H3 V2V Init (Nested AV Latent)"
+    }
+  },
+  "19": {
+    "class_type": "H3Anime48fpsK3Clock",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "t_scale": 0.5,
+      "keep_fine_bands": 3,
+      "handoff_sigma": 0.4,
+      "rys_alpha": 0.0,
+      "rys_block_start": 20,
+      "rys_block_end": 36
+    },
+    "_meta": {
+      "title": "K=3 48fps Clock (Auto-Handoff <= 0.40)"
+    }
+  },
+  "20": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "19",
+        0
+      ],
+      "conditioning": [
+        "7",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-2 Guider (K=3 -> Native Stock)"
+    }
+  },
+  "21": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 8905
+    },
+    "_meta": {
+      "title": "Stage-2 Seed"
+    }
+  },
+  "22": {
+    "class_type": "ManualSigmas",
+    "inputs": {
+      "sigmas": "0.571429, 0.333333, 0.0"
+    },
+    "_meta": {
+      "title": "2-Step LCM Knots (0.571 -> 0.333 -> 0)"
+    }
+  },
+  "23": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "21",
+        0
+      ],
+      "guider": [
+        "20",
+        0
+      ],
+      "sampler": [
+        "9",
+        0
+      ],
+      "sigmas": [
+        "22",
+        0
+      ],
+      "latent_image": [
+        "18",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "\u2605 Stage-2 Sampler (2 NFEs, ~30s HD!)"
+    }
+  },
+  "24": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "23",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stage-2 Video Decode"
+    }
+  },
+  "25": {
+    "class_type": "H3AnimeHold4Recover",
+    "inputs": {
+      "images": [
+        "24",
+        0
+      ],
+      "orig_frame_count": [
+        "16",
+        1
+      ],
+      "step_stride": 1,
+      "hold_factor": 2,
+      "cel_offset": 0
+    },
+    "_meta": {
+      "title": "Recover Exact 24fps (24fps hold=2 Live-Action)"
+    }
+  },
+  "26": {
+    "class_type": "H3AntiBrickVAEDecode",
+    "inputs": {
+      "images": [
+        "25",
+        0
+      ],
+      "patch_size": 16,
+      "ramp_radius": 6,
+      "edge_tau": 0.055,
+      "seam_smooth": 0.25,
+      "passes": 2
+    },
+    "_meta": {
+      "title": "\u2605 Anti-Brick Lift #2 (~15ms, pre-CRF12!)"
+    }
+  },
+  "27": {
+    "class_type": "MAIVideoOut",
+    "inputs": {
+      "images": [
+        "26",
+        0
+      ],
+      "fps": 24.0,
+      "filename_prefix": "video/h3_exp84_minijerk_lcm",
+      "codec": "h264",
+      "crf": 12,
+      "audio": [
+        "15",
+        0
+      ],
+      "write_meta": true,
+      "draft_preview": false
+    },
+    "_meta": {
+      "title": "Save CRF-12 MP4 (+ Untouched Step-1 Audio!)"
+    }
+  }
+}
