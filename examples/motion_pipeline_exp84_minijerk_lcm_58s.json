@@ -1291,7 +1291,7 @@
         "text": ""
       },
       "widgets_values": [
-        "\u2605 EXP 84/87 SWEET-SPOT CHAMPION: STEP-1 MINIJERK v2 -> 2-STEP LCM K=3 + ANTIBRICK (~57\u201358s Native HD!)\n- Adds 4.1 MB H3MiniJerkGuide v2 (+0.1s!) on Step 1 ONLY -> lifts sharpness +18%..+47% across BOTH Live-Action & Anime!\n- Live-Action Fantasy FULL 24fps (default here!): step_stride=1, hold_factor=2, cel_offset=0 (158f = 17*9+5, t_scale=0.50).\n- Anime 12fps on-twos: switch step_stride=2, hold_factor=4, cel_offset=2 on BOTH Prepare & Recover!\n- Guide file location: ComfyUI/models/loras/dials/jerk_guides/h3_mini_jerk_guide_v2_B30_38_44_multidomain_bf16.safetensors\n- Keep MAIVideoOut crf=12 to preserve clean dark-sky gradients with zero 16x16 H.264 macroblocking."
+        "\u2605 EXP 84/87/88 SWEET-SPOT CHAMPION: STEP-1 MINIJERK v2 -> 2-STEP LCM K=3 + ANTIBRICK (~55\u201358s Native HD!)\n- Adds 4.1 MB H3MiniJerkGuide v2 (strength=0.85, confirmed peak in Exp 88!) on Step 1 ONLY -> lifts sharpness +15%..+47% across BOTH Live-Action & Anime!\n- Live-Action Fantasy FULL 24fps (default here!): step_stride=1, hold_factor=2, cel_offset=0 (158f = 17*9+5, t_scale=0.50).\n- Anime 12fps on-twos: switch step_stride=2, hold_factor=4, cel_offset=2 on BOTH Prepare & Recover!\n- ULTRA-CRISP 70s TIER (Exp 88 #1 Sharpness!): change Stage-2 ManualSigmas to \"0.65, 0.571429, 0.333333, 0.0\" (+15s = 1 extra LCM step!).\n- Guide file: ComfyUI/models/loras/dials/jerk_guides/h3_mini_jerk_guide_v2_B30_38_44_multidomain_bf16.safetensors\n- Keep MAIVideoOut crf=12 to preserve clean dark-sky gradients with zero 16x16 H.264 macroblocking."
       ],
       "color": "#232",
       "bgcolor": "#353"
