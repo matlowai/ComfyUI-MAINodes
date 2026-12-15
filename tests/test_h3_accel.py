@@ -342,6 +342,17 @@ def test_liteca_ref2va_cond_mask_and_continuous_substeps():
     a_avg = 0.5 * (eng._coordinates[5] + eng._coordinates[6])
     assert float((a_mid - a_avg).abs().max()) < 1e-6
 
+    # Regression: real MiniMax-H3 shift=12.0 sigmas rounded through fp32 timestep/1000.0 must snap exact knots!
+    for steps in (20, 30):
+        t_lin = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
+        s_shift = (12.0 * t_lin) / (1.0 + 11.0 * t_lin)
+        for k in range(steps):
+            # Simulate ComfyUI's fp32 timestep = sigma * 1000.0 -> timestep.item() / 1000.0 (+ worst-case +/- 5e-7 jitter)
+            for jitter in (0.0, 5e-7, -5e-7):
+                sv = float((s_shift[k] * 1000.0).float().item()) / 1000.0 + jitter
+                p_k, idx_k, n_k = ha._resolve_continuous_position(s_shift, sv)
+                assert (p_k, idx_k, n_k) == (float(k), k, steps), f"steps={steps} k={k} jitter={jitter}: got {(p_k, idx_k, n_k)}"
+
 
 def test_liteca_final_layer_jvp_matches_finite_diff_and_pdd():
     """_final_layer_jvp via final_layer.forward must match central finite difference on pdd=1 and pdd=4."""

@@ -111,27 +111,43 @@ def _resolve_step_index(transformer_options: dict, sigma_val: float | None = Non
 
 
 def _resolve_continuous_position(sample_sigmas: torch.Tensor, sigma_val: float) -> tuple[float, int, int]:
-    """Map `sigma_val` onto continuous schedule position `[0.0, n_steps]` plus `(floor_step, n_steps)`.
+    """Map `sigma_val` onto continuous schedule position `[0.0, n_steps]` plus `(step_idx, n_steps)`.
 
-    Exact integer indices on schedule knots; linear interpolation in `sigma` between knots so
-    midpoint / Heun / DPM++ SDE sub-step evaluations get accurate `alpha(position)` and Taylor lag.
+    Snaps float32 `timestep / 1000.0` rounding jitter cleanly onto exact integer schedule knots so
+    high-shift (`shift=12.0`) schedules never drift by `1e-4` into the previous step index, while
+    still interpolating smoothly in `sigma` for genuine midpoint / Heun / SDE sub-step evaluations.
     """
     ss = sample_sigmas.detach().float().cpu().tolist()
     n_steps = len(ss) - 1
     if n_steps < 1:
         return -1.0, -1, 0
     s = float(sigma_val)
-    if s >= ss[0] - 1e-7:
+    if s >= ss[0] - 1e-6:
         return 0.0, 0, n_steps
-    if s <= ss[-1] + 1e-7:
+    if s <= ss[-1] + 1e-6:
         return float(n_steps), n_steps - 1, n_steps
+
+    # First check exact-knot proximity (guards against float32 sigma*1000/1000 rounding at shift=12.0).
+    best_k = min(range(len(ss)), key=lambda k: abs(ss[k] - s))
+    adj_spans = []
+    if best_k > 0:
+        adj_spans.append(abs(ss[best_k - 1] - ss[best_k]))
+    if best_k < n_steps:
+        adj_spans.append(abs(ss[best_k] - ss[best_k + 1]))
+    local_span = min(adj_spans) if adj_spans else 1.0
+    if abs(ss[best_k] - s) <= max(2e-6, 1e-3 * local_span):
+        return float(best_k), min(n_steps - 1, best_k), n_steps
+
     for i in range(n_steps):
         hi, lo = ss[i], ss[i + 1]
         if hi >= s >= lo:
             span = hi - lo
             frac = 0.0 if span <= 1e-12 else (hi - s) / span
             pos = float(i) + frac
-            return pos, min(n_steps - 1, int(math.floor(pos + 1e-6))), n_steps
+            if abs(pos - round(pos)) < 1e-3:
+                k = int(round(pos))
+                return float(k), min(n_steps - 1, k), n_steps
+            return pos, min(n_steps - 1, int(math.floor(pos))), n_steps
     idx = int((sample_sigmas[:-1].float() - s).abs().argmin().item())
     return float(idx), idx, n_steps
 
