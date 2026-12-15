@@ -14,7 +14,7 @@ import pytest
 import torch
 
 PACK_ROOT = Path(__file__).resolve().parent.parent
-COMFY_ROOT = Path(os.environ.get("COMFYUI_DIR", "/mnt/work/ai/apps/ComfyUI"))
+COMFY_ROOT = Path(os.environ["COMFYUI_DIR"]) if os.environ.get("COMFYUI_DIR") else PACK_ROOT.parent.parent
 EXAMPLES_DIR = PACK_ROOT / "examples"
 
 if str(COMFY_ROOT) not in sys.path:
