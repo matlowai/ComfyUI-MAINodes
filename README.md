@@ -84,6 +84,19 @@ The full guide, with every graph, node table, timing table and the alpha
 features (repair, window mode, DyRoPE, chaining, the editor), is
 [`docs/MOTION_LAB.md`](docs/MOTION_LAB.md).
 
+## Fast HD De-Smear & Acceleration (experimental)
+
+Two new MiniMax-H3 suites on the `experimental` branch:
+
+- **Acceleration (`MAINodes/Accel`, [`h3_accel.py`](h3_accel.py)):**
+  - **H3 LiteCa Feature Cache (`H3LiteCa`)**: pure-PyTorch `FE8/N5/O1` + rank-3 AdaLN SVD + TTC feature caching (`~1.9–2.3×` speedup on 20-step Base H3, zero extra weights, works on both pruned & unpruned FL2VA/Ref2VA + `int8_convrot`).
+  - **H3 Spark / Sol / INT8 Attention (`H3SparkAttn`)**: sparse/quantized attention override fixing `spark_h3_kitchen.spark_attn`'s `video_start > 0` noise bug via `[video | prefix]` reorder + audio sink pinning + optional dense warmup steps (falls back cleanly to `comfy_kitchen` dense INT8 / Sol-Attn).
+  - **H3 AnyFlow 2.0 (`H3AnyFlow2LoRA`, `H3AnyFlow2Sigmas`)**: loads safetensors 4-step AnyFlow 2.0 LoRAs ([`dc-ai/AnyFlow2-LoRA-Collections`](https://huggingface.co/dc-ai/AnyFlow2-LoRA-Collections)) with `[value; gate] -> [gate; value]` swap and model-scoped horizon head (zero global class patches).
+  - **H3 Acceleration Preset (`H3AccelPreset`)**: single dropdown switching 13 measured presets in [`examples/h3_accel_presets_playground.json`](examples/h3_accel_presets_playground.json) (benchmark clips: [`MATLOWAI/minimax-h3-accel-bench-20261214`](https://huggingface.co/datasets/MATLOWAI/minimax-h3-accel-bench-20261214)).
+- **Fast HD Anti-Spaghetti & AntiBrick (`MAINodes/Motion`, [`h3_fast_antispaghetti.py`](h3_fast_antispaghetti.py)):**
+  - **H3 Anti-Brick VAE Decode (`H3AntiBrickVAEDecode`)**: `~15ms` GPU Float32 seam-lift removing MiniMax-H3 ViT3DDecoder's `16×16` disjoint unpatchify grid before Stage-2 re-encode & export.
+  - **Fast 55–73s Native HD De-Smear (`H3AnimeHoldExpand`, `H3AnimeHoldRecover`, `H3Anime48fpsK3Clock`, `H3MiniJerkGuide`, `H3AutoBurstInpaintMask`)**: uniform `hold=4` (`12fps` anime) or `hold=2` (`24fps` live-action) 2-step LCM `K=3` Stage 2 + untouched Step-1 audio, with optional `4.1 MB` `MiniJerkGuide v2` (`strength=0.85`). Ready-to-drop workflows: [`motion_pipeline_exp83_fast_lcm_antibrick.json`](examples/motion_pipeline_exp83_fast_lcm_antibrick.json), [`motion_pipeline_exp84_minijerk_lcm_58s.json`](examples/motion_pipeline_exp84_minijerk_lcm_58s.json), [`motion_pipeline_exp84_auto_burst_infill_90s.json`](examples/motion_pipeline_exp84_auto_burst_infill_90s.json). Weights & interactive comparisons: [`MATLOWAI/minimax-h3-turbo-shrink`](https://huggingface.co/MATLOWAI/minimax-h3-turbo-shrink) · [Turbo Shrink Space](https://huggingface.co/spaces/MATLOWAI/turbo-shrink).
+
 ## Dials (alpha)
 
 Training-free steering sliders for MiniMax H3 (also MOSS-Image, and Krea 2 with limits). A **dial** is a ~14 KB file
@@ -109,6 +122,7 @@ simple Load/Apply Dial nodes, is [ComfyUI-Dials](https://github.com/matlowai/Com
 | **Keep audio clean** | an "audio: protect" option leaves the soundtrack undialled (measured: speech errors 0.29 to 0.00 in 3 of 4 cases) |
 | **Works with de-rope** | a hold-map link keeps time curves in real clip time through a de-rope run |
 | **Other models** | the same nodes detect MOSS-Image (works, about 2-4x H3's strengths) and Krea 2 (partial); dial files remember their model family |
+| **Turbo Unclamp & Basin Rack** | `MAIDialTurboUnclamp` breaks few-step Turbo mode collapse on Step 1 via `mean_clamp` (`M`), on-the-fly rank pruning & Step-1 Quality Grafting; `MAIDialBasinRack` steers locked-seed 2D spatial/style basins across 8 DiT families (MOSS, MiniMax-H3/Image, Krea 2, Ideogram 4.6, Z-Image, Qwen-Image 2.1, LTX-2.5 AV, FLUX.2-Klein-9B). Weights & 10 workflows in [`examples/dials/`](examples/dials/) and the [Turbo Shrink HF Collection](https://huggingface.co/collections/MATLOWAI/turbo-shrink-sub-1mb-loras-basins-and-55s-hd-de-smear-6b207df9ac43f1c2ca2d461a) |
 | **Examples and help** | a Simple front door (Render Preset, Dial Rack, one blueprint; core-only and KJNodes variants) and Pika H3 Flex + de-rope workflows for the rack, picture dials (folders, two pictures, groups) and prompt sets in [`examples/dials/`](examples/dials/); Node Info guides on the Dial Rack, Make Dial from Pictures, Render Preset and H3 De-rope Sigmas |
 
 **Honest limits.** Dials are alpha. Strengths are starting points measured on Pika H3 Flex's 6-step schedule, mostly
@@ -185,7 +199,7 @@ Cloned before 2026-08-19 and `git pull` errors? Run
 `git fetch origin && git reset --hard origin/main`, or re-clone.
 
 Restart ComfyUI. Nodes appear under `latent/minimax/motion`,
-`image/minimax/motion`, `sampling/custom_sampling/schedulers` and `MAINodes/Dials`.
+`image/minimax/motion`, `sampling/custom_sampling/schedulers`, `MAINodes/Dials`, `MAINodes/Motion`, and `MAINodes/Accel`.
 
 ## Support MAINodes
 
