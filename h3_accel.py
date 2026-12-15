@@ -30,7 +30,8 @@ Method attributions:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+import contextlib
+from dataclasses import dataclass, field
 import logging
 import math
 import re
@@ -41,6 +42,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 
+import comfy.ldm.minimax.model as mm_core
 import comfy.lora
 import comfy.model_management as mm
 import comfy.patcher_extension
@@ -67,6 +69,29 @@ _LC_MODALITIES = 3
 _LC_TTC_SAMPLES = 256
 _LC_BOUNDS = (-5.0, 5.0)
 _LC_RIDGE = 0.1
+_LC_CHECK_ROWS = 32
+_LC_CHECK_WARN_REL = 0.15
+
+_LC_TIMELINE_BY_KIND = {
+    "text": "video",
+    "video": "video",
+    "cond": "video_cond",
+    "ref_img": "video_cond",
+    "audio": "audio",
+    "cond_audio": "audio_cond",
+    "ref_audio": "audio_cond",
+}
+
+
+def _outside_malloc_graph():
+    """Pause ComfyUI's CUDA malloc graph while allocating persistent cache tensors."""
+    try:
+        import comfy.model_prefetch as _mp
+        if hasattr(_mp, "pause_malloc_graph"):
+            return _mp.pause_malloc_graph()
+    except ImportError:
+        pass
+    return contextlib.nullcontext()
 
 
 def _resolve_step_index(transformer_options: dict, sigma_val: float | None = None) -> tuple[int, int]:
@@ -83,6 +108,32 @@ def _resolve_step_index(transformer_options: dict, sigma_val: float | None = Non
     n_steps = int(ss.numel() - 1)
     idx = int((ss[:-1].float() - float(sigma_val)).abs().argmin().item())
     return idx, n_steps
+
+
+def _resolve_continuous_position(sample_sigmas: torch.Tensor, sigma_val: float) -> tuple[float, int, int]:
+    """Map `sigma_val` onto continuous schedule position `[0.0, n_steps]` plus `(floor_step, n_steps)`.
+
+    Exact integer indices on schedule knots; linear interpolation in `sigma` between knots so
+    midpoint / Heun / DPM++ SDE sub-step evaluations get accurate `alpha(position)` and Taylor lag.
+    """
+    ss = sample_sigmas.detach().float().cpu().tolist()
+    n_steps = len(ss) - 1
+    if n_steps < 1:
+        return -1.0, -1, 0
+    s = float(sigma_val)
+    if s >= ss[0] - 1e-7:
+        return 0.0, 0, n_steps
+    if s <= ss[-1] + 1e-7:
+        return float(n_steps), n_steps - 1, n_steps
+    for i in range(n_steps):
+        hi, lo = ss[i], ss[i + 1]
+        if hi >= s >= lo:
+            span = hi - lo
+            frac = 0.0 if span <= 1e-12 else (hi - s) / span
+            pos = float(i) + frac
+            return pos, min(n_steps - 1, int(math.floor(pos + 1e-6))), n_steps
+    idx = int((sample_sigmas[:-1].float() - s).abs().argmin().item())
+    return float(idx), idx, n_steps
 
 
 def _mod_segments_to_tag_runs(mod_segments: list[tuple[int, int, Any]]) -> list[tuple[int, int, int]]:
@@ -144,26 +195,61 @@ def liteca_is_anchor(step: int, warmup_steps: int, refresh_interval: int) -> boo
     return step < warmup_steps or (step - warmup_steps + 1) % refresh_interval == 0
 
 
+def liteca_plan_schedule(total_steps: int, warmup_steps: int, refresh_interval: int, max_order: int) -> tuple[set[int], set[int], set[int]]:
+    """Compute `(anchors, capture_steps, fit_steps)` for a fixed schedule.
+
+    Skips bank capture & TTC fitting on early warmup anchors that would be evicted from the rolling
+    `max_order + 1` window before any cached step or TTC fit ever reads them (identical cached-step
+    predictions, less warmup hook/memory overhead).
+    """
+    anchors = [s for s in range(total_steps) if liteca_is_anchor(s, warmup_steps, refresh_interval)]
+    keep = max(1, int(max_order) + 1)
+    capture: set[int] = set()
+    fits: set[int] = set()
+    fitted: int | None = None
+    for idx, step in enumerate(anchors):
+        if idx > 0 and step - anchors[idx - 1] >= 1:
+            fitted = idx
+        after = anchors[idx + 1] if idx + 1 < len(anchors) else total_steps
+        if after - step <= 1:
+            continue
+        capture.update(range(max(0, idx - keep + 1), idx + 1))
+        if fitted is not None:
+            fits.add(fitted)
+            capture.update(range(max(0, fitted - keep), fitted + 1))
+    return set(anchors), {anchors[i] for i in capture}, {anchors[i] for i in fits}
+
+
 @torch.no_grad()
-def pooled_gate_basis(groups: tuple[torch.Tensor, ...], rank: int) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
-    """Shared rank-K centered temporal SVD across modality gate tables `[T, 2*L, hidden]`.
+def pooled_gate_basis(
+    groups: tuple[torch.Tensor, ...],
+    rank: int,
+    *,
+    return_means: bool = False,
+):
+    """Shared rank-K centered temporal SVD across modality/timeline gate tables `[T, 2*L, hidden]`.
 
     Uses a tiny `[T, T]` FP64 Gram matrix so eigendecomposition takes < 2 ms even for 50-block H3.
-    Returns `(coordinates [T, rank], weights_per_group tuple of [rank, 2*L, hidden])`.
+    Returns `(coordinates [T, rank], weights_per_group)` (or `(coords, weights, means)` when `return_means=True`).
     """
     steps = groups[0].shape[0]
     device = groups[0].device
+    means = tuple(g.float().mean(dim=0, keepdim=True) for g in groups)
     if rank <= 0:
-        return (
-            torch.empty((steps, 0), dtype=torch.float32, device=device),
-            tuple(torch.empty((0, *g.shape[1:]), dtype=torch.float32, device=device) for g in groups),
-        )
-    centered = tuple((g.float() - g.float().mean(dim=0, keepdim=True)).flatten(1).double() for g in groups)
+        empty_c = torch.empty((steps, 0), dtype=torch.float32, device=device)
+        empty_w = tuple(torch.empty((0, *g.shape[1:]), dtype=torch.float32, device=device) for g in groups)
+        return (empty_c, empty_w, means) if return_means else (empty_c, empty_w)
+    centered = tuple((g.float() - m).flatten(1).double() for g, m in zip(groups, means))
     gram = sum(c @ c.T for c in centered)
     eigvals, eigvecs = torch.linalg.eigh(gram)
     live = min(rank, int(eigvals.shape[0]))
-    singular = eigvals[-live:].flip(0).clamp_min(0.0).sqrt()
+    chosen = eigvals[-live:].flip(0).clamp_min(0.0)
     temporal = eigvecs[:, -live:].flip(1)
+
+    # Zero out numerically dead directions (e.g. constant conditioning timelines).
+    max_ev = float(chosen.max().item()) if chosen.numel() > 0 else 0.0
+    alive = chosen > (torch.finfo(torch.float64).eps * max(1, steps) * max_ev)
+    singular = torch.where(alive, chosen.sqrt(), torch.zeros_like(chosen))
 
     # Deterministic sign convention on largest-magnitude entry per basis column.
     pivots = temporal.abs().argmax(dim=0)
@@ -171,7 +257,7 @@ def pooled_gate_basis(groups: tuple[torch.Tensor, ...], rank: int) -> tuple[torc
     signs = torch.where(signs == 0, torch.ones_like(signs), signs)
     temporal = temporal * signs[None, :]
 
-    denom = torch.where(singular > 0, singular, torch.full_like(singular, float("inf")))
+    denom = torch.where(alive, singular, torch.full_like(singular, float("inf")))
     weights = tuple(
         ((temporal.T @ c) / denom[:, None]).reshape(live, *src.shape[1:]).float()
         for c, src in zip(centered, groups)
@@ -184,35 +270,69 @@ def pooled_gate_basis(groups: tuple[torch.Tensor, ...], rank: int) -> tuple[torc
             torch.cat((w, w.new_zeros((pad_k, *w.shape[1:]))), dim=0)
             for w in weights
         )
-    return coordinates, weights
+    return (coordinates, weights, means) if return_means else (coordinates, weights)
+
+
+@torch.no_grad()
+def _project_gate_point(
+    point_groups: tuple[torch.Tensor, ...],
+    weights: tuple[torch.Tensor, ...],
+    means: tuple[torch.Tensor, ...],
+) -> torch.Tensor:
+    """Project an extra gate point (e.g. `sigma=0` endpoint) onto an existing gate basis."""
+    rank = int(weights[0].shape[0])
+    total = torch.zeros(rank, dtype=torch.float64, device=weights[0].device)
+    if rank == 0:
+        return total.float()
+    for gate, weight, mean in zip(point_groups, weights, means):
+        total = total + weight.flatten(1).double() @ (gate.float() - mean.squeeze(0)).flatten().double()
+    return total.float()
+
+
+def _taylor_weights(
+    steps: tuple[float, ...],
+    query_pos: float,
+    max_order: int,
+    warmup_steps: int,
+) -> list[float]:
+    """Compute scalar linear combination weights for divided-difference Taylor extrapolation."""
+    n = len(steps)
+    if n == 0:
+        return []
+    if abs(query_pos - steps[-1]) < 1e-9 or n == 1:
+        return [0.0] * (n - 1) + [1.0]
+    current = list(torch.eye(n, dtype=torch.float64).unbind(0))
+    cur_steps = steps
+    derivs = [current[-1]]
+    for degree in range(1, min(max_order, n - 1) + 1):
+        if steps[-degree] < float(warmup_steps - 1) - 1e-6:
+            break
+        current = [
+            (right - left) / float(b - a)
+            for left, right, a, b in zip(current, current[1:], cur_steps, cur_steps[1:])
+        ]
+        cur_steps = cur_steps[1:]
+        derivs.append(current[-1])
+    lag = float(query_pos - steps[-1])
+    out = derivs[0].clone()
+    for degree, deriv in enumerate(derivs[1:], 1):
+        out.add_(deriv, alpha=float(lag**degree) / float(math.factorial(degree)))
+    return [float(v) for v in out.tolist()]
 
 
 def _taylor_forecast(
     values: Sequence[torch.Tensor],
-    steps: tuple[int, ...],
-    query_step: int,
+    steps: tuple[float, ...],
+    query_step: float,
     max_order: int,
     warmup_steps: int,
 ) -> torch.Tensor:
     """Divided-difference Taylor extrapolation in FP32 matching LiteCa's TaylorForecaster."""
-    if query_step == steps[-1]:
-        return values[-1].clone()
-    current = list(values)
-    current_steps = steps
-    derivs = [current[-1]]
-    for degree in range(1, min(max_order, len(steps) - 1) + 1):
-        if steps[-degree] < warmup_steps - 1:
-            break
-        current = [
-            (right - left) / float(b - a)
-            for left, right, a, b in zip(current, current[1:], current_steps, current_steps[1:])
-        ]
-        current_steps = current_steps[1:]
-        derivs.append(current[-1])
-    lag = query_step - steps[-1]
-    out = derivs[0].clone()
-    for degree, deriv in enumerate(derivs[1:], 1):
-        out.add_(deriv, alpha=float(lag**degree) / float(math.factorial(degree)))
+    ws = _taylor_weights(tuple(float(s) for s in steps), float(query_step), max_order, warmup_steps)
+    out = torch.zeros_like(values[-1], dtype=torch.float32)
+    for w, val in zip(ws, values):
+        if w != 0.0:
+            out.add_(val.float(), alpha=w)
     return out
 
 
@@ -269,10 +389,30 @@ def solve_box_ridge(
 
 @dataclass
 class _LiteCaNode:
-    step: int
+    position: float
     alpha: torch.Tensor
     residual: torch.Tensor
     banks: tuple[torch.Tensor, ...]
+
+    @property
+    def step(self) -> int:
+        return int(round(self.position))
+
+    def to_cpu_(self) -> None:
+        if self.residual.device.type != "cpu":
+            self.residual = self.residual.detach().to("cpu", non_blocking=False)
+        self.banks = tuple(
+            b.detach().to("cpu", non_blocking=False) if b.device.type != "cpu" else b
+            for b in self.banks
+        )
+
+
+@dataclass
+class _LiteCaProposal:
+    branch_key: tuple
+    node: _LiteCaNode
+    gram: torch.Tensor | None = None
+    rhs: torch.Tensor | None = None
 
 
 class _LiteCaBranchState:
@@ -281,12 +421,16 @@ class _LiteCaBranchState:
     def __init__(self, max_order: int, gate_rank: int):
         self.history: deque[_LiteCaNode] = deque(maxlen=max(1, max_order + 1))
         self.coefficients: tuple[float, ...] = (1.0,) * gate_rank
-        self.last_step: int = -1
+        self.last_position: float = -1.0
+
+    @property
+    def last_step(self) -> int:
+        return int(round(self.last_position)) if self.last_position >= 0.0 else -1
 
     def reset(self, gate_rank: int) -> None:
         self.history.clear()
         self.coefficients = (1.0,) * gate_rank
-        self.last_step = -1
+        self.last_position = -1.0
 
 
 def _sample_row_indices(start: int, stop: int, max_samples: int = _LC_TTC_SAMPLES, device: torch.device = torch.device("cpu")) -> torch.Tensor:
@@ -298,34 +442,214 @@ def _sample_row_indices(start: int, stop: int, max_samples: int = _LC_TTC_SAMPLE
     return offsets + start
 
 
+def _kind_for_pos(layout: Any, start: int) -> str:
+    for a, b, kind in layout.segments:
+        if a <= start < b:
+            return str(kind)
+    return "video"
+
+
+def _mask_row_levels(dm: nn.Module, kind: str, layout: Any, fwd_kwargs: dict) -> torch.Tensor | None:
+    """Return per-row mask values in `[0, 1]` when a video/audio denoise mask is partial, else `None`."""
+    if getattr(dm, "audio_latents_dim", None) is None:
+        return None
+    if kind == "video" and fwd_kwargs.get("denoise_mask") is not None:
+        _, latent_t, lat_h, lat_w, _ = layout.signature
+        return mm_core.mask_row_values(fwd_kwargs["denoise_mask"][0, 0].to(torch.float32), latent_t, lat_h, lat_w)
+    if kind == "audio" and fwd_kwargs.get("audio_denoise_mask") is not None:
+        values = fwd_kwargs["audio_denoise_mask"][0, 0].to(torch.float32).reshape(-1)
+        return None if bool((values >= 1.0 - 1e-3).all()) else values
+    return None
+
+
+def _build_h3_timeline_classes(
+    dm: nn.Module,
+    layout: Any,
+    mod_segments: list[tuple[int, int, Any]],
+    fwd_kwargs: dict,
+) -> tuple[tuple[tuple[Any, int], ...], list[tuple[int, int, Any]]]:
+    """Classify every packed token span by `(timeline, modality_tag)`.
+
+    Properly distinguishes denoising `video`/`audio` from pinned `video_cond` (`cond`/`ref_img` at
+    `max(t_v, visual_cond_noise_aug)`), pinned `audio_cond` (`cond_audio`/`ref_audio` at `max(t_a,
+    audio_cond_noise_aug)`), mixed `text_token_tags`, and per-row `denoise_mask`/`audio_denoise_mask`
+    levels.
+    """
+    classes: list[tuple[Any, int]] = []
+    class_idx: dict[tuple[Any, int], int] = {}
+    ranges: list[tuple[int, int, Any]] = []
+
+    def _get_cls(timeline: Any, tag: int) -> int:
+        key = (timeline, int(tag))
+        idx = class_idx.get(key)
+        if idx is None:
+            idx = len(classes)
+            class_idx[key] = idx
+            classes.append(key)
+        return idx
+
+    for a, b, row in mod_segments:
+        kind = _kind_for_pos(layout, a)
+        levels = _mask_row_levels(dm, kind, layout, fwd_kwargs) if kind in ("video", "audio") else None
+        if levels is None:
+            if isinstance(row, torch.Tensor):
+                # Fallback if row is per-token tensor without an active denoise_mask
+                tags = (row.view(-1) % _LC_MODALITIES).tolist()
+                tl = _LC_TIMELINE_BY_KIND.get(kind, "video")
+                run_s = 0
+                for i in range(1, len(tags) + 1):
+                    if i == len(tags) or tags[i] != tags[run_s]:
+                        cid = _get_cls(tl, tags[run_s])
+                        ranges.append((a + run_s, a + i, cid))
+                        run_s = i
+            else:
+                tag = int(row) % _LC_MODALITIES if kind == "text" else int(mm_core.SEG_TAG.get(kind, int(row) % _LC_MODALITIES))
+                tl = _LC_TIMELINE_BY_KIND.get(kind, "video")
+                cid = _get_cls(tl, tag)
+                if ranges and isinstance(ranges[-1][2], int) and ranges[-1][1] == a and ranges[-1][2] == cid:
+                    ranges[-1] = (ranges[-1][0], b, cid)
+                else:
+                    ranges.append((a, b, cid))
+            continue
+
+        tag = int(mm_core.SEG_TAG[kind])
+        unique = levels.unique()
+        ids = [_get_cls((kind + "_mask", round(float(v), 6)), tag) for v in unique.tolist()]
+        if len(ids) == 1:
+            ranges.append((a, b, ids[0]))
+        else:
+            table = torch.tensor(ids, dtype=torch.long, device=levels.device)
+            ranges.append((a, b, table[torch.searchsorted(unique, levels)]))
+
+    return tuple(classes), ranges
+
+
+def _eval_h3_timeline_t(
+    timeline: Any,
+    sigma: float,
+    *,
+    has_audio: bool,
+    shift_v: float,
+    shift_a: float,
+    vis_cond_aug: float,
+    aud_cond_aug: float,
+) -> float:
+    """Exact MiniMax-H3 timestep `t in [0, 1]` for a timeline at video noise level `sigma`."""
+    level = max(float(sigma), 1e-6) if has_audio else max(float(sigma), 0.0)
+    t_v = max(0.0, min(1.0, 1.0 - level))
+    if not has_audio:
+        return max(t_v, vis_cond_aug) if timeline == "video_cond" else t_v
+    s_a = float(time_shift_sigma(torch.tensor(level, dtype=torch.float32), shift_v, shift_a).item())
+    t_a = max(0.0, min(1.0, 1.0 - s_a))
+    if timeline == "video":
+        return t_v
+    if timeline == "audio":
+        return t_a
+    if timeline == "video_cond":
+        return max(t_v, vis_cond_aug)
+    if timeline == "audio_cond":
+        return max(t_a, aud_cond_aug)
+    kind, mask_val = timeline
+    if kind == "video_mask":
+        return min(max(0.0, 1.0 - float(mask_val) * level), max(t_v, vis_cond_aug))
+    return min(max(0.0, 1.0 - float(mask_val) * (1.0 - t_a)), max(t_a, aud_cond_aug))
+
+
 @torch.no_grad()
 def _final_layer_jvp(
-    final_layer: nn.Module,
+    dm: nn.Module,
     t_emb: torch.Tensor,
-    row_t_idx: torch.Tensor,
-    sampled_outputs: list[tuple[torch.Tensor, nn.Module]],
+    mod_segments: list[tuple[int, int, Any]],
+    layout: Any,
     full_hidden: torch.Tensor,
     direction: torch.Tensor,
-) -> torch.Tensor:
-    """Analytic JVP of MiniMax-H3 `FinalLayer` (RMSNorm + AdaLN scale + linear head) on sampled rows."""
-    _, scale = final_layer.adaln_proj(t_emb)
-    scale_f = scale.float()
-    norm = final_layer.norm
-    norm_w = None if norm.weight is None else mm.cast_to(norm.weight, device=full_hidden.device, dtype=torch.float32)
-    outs = []
-    for rows, proj in sampled_outputs:
-        h = full_hidden.index_select(0, rows).float()
-        v = direction.index_select(0, rows).float()
-        rms = torch.sqrt((h * h).mean(dim=-1, keepdim=True) + norm.eps)
-        unit = h / rms
-        tangent = (v - unit * (unit * v).mean(dim=-1, keepdim=True)) / rms
-        if norm_w is not None:
-            tangent = tangent * norm_w
-        t_idx = row_t_idx.index_select(0, rows)
-        gains = scale_f.index_select(0, t_idx)
-        w = mm.cast_to(proj.weight, device=full_hidden.device, dtype=torch.float32)
-        outs.append(F.linear(tangent * (1.0 + gains), w).flatten())
-    return torch.cat(outs)
+    *,
+    sigma_v: float,
+    sample_sigmas: torch.Tensor | None,
+    shift_v: float,
+    shift_a: float,
+) -> torch.Tensor | None:
+    """Exact analytical JVP of MiniMax-H3 `FinalLayer` via `final_layer.forward(...)`.
+
+    Passes the exact RMSNorm tangent `unit` (and zero baseline `rest`) through `final_layer.forward`
+    and rescales by `rms(unit)`: because `RMSNorm(unit) == unit / rms(unit)`, this cancels shifts
+    and linear biases identically while automatically respecting dynamic LoRAs on `video_out` /
+    `audio_out`, PDD multi-step heads (`pdd_steps > 1`), and audio-free `H3-Image` checkpoints.
+    """
+    fl = getattr(dm, "final_layer", None)
+    if fl is None:
+        return None
+    has_audio = getattr(dm, "audio_latents_dim", None) is not None and getattr(fl, "audio_out", None) is not None
+
+    targets: list[tuple[str, int, int]] = []
+    for kind in (("video", "audio") if has_audio else ("video",)):
+        segs = [(a, b) for a, b, nm in layout.segments if nm == kind]
+        if segs:
+            a, b = segs[-1]
+            if b > a:
+                targets.append((kind, a, b))
+    if not targets:
+        return None
+
+    device = full_hidden.device
+    row_t_idx = _mod_segments_to_t_indices(mod_segments, int(full_hidden.shape[0]), device)
+
+    sampled_rows: list[torch.Tensor] = []
+    counts: list[int] = []
+    seg_labels: dict[str, torch.Tensor] = {}
+    for kind, a, b in targets:
+        rows = _sample_row_indices(a, b, _LC_TTC_SAMPLES, device=device)
+        sampled_rows.append(rows)
+        counts.append(int(rows.numel()))
+        seg_labels[kind] = row_t_idx.index_select(0, rows)
+
+    all_rows = torch.cat(sampled_rows, dim=0)
+    h = full_hidden.index_select(0, all_rows).float()
+    v = direction.index_select(0, all_rows).float()
+    eps = float(fl.norm.eps)
+    spread = torch.sqrt((h * h).mean(dim=-1, keepdim=True) + eps)
+    normal = h / spread
+    change = (v - normal * (normal * v).mean(dim=-1, keepdim=True)) / spread
+    size = torch.sqrt((change * change).mean(dim=-1, keepdim=True) + eps)
+
+    # Evaluate through final_layer.forward in model dtype (cast inputs cleanly to match t_emb/norm).
+    eval_dtype = full_hidden.dtype
+    u_in = change.to(eval_dtype)
+    z_in = torch.zeros_like(u_in)
+
+    def _run_head(x_rows: torch.Tensor) -> list[torch.Tensor]:
+        if not has_audio:
+            pdd_sig = getattr(dm, "pdd_sigmas", mm_core.pdd_grid(fl.pdd_steps, shift_v))
+            seg = (0, counts[0], seg_labels["video"])
+            return list(fl(x_rows, t_emb, seg, None, sigma_v, sample_sigmas, (pdd_sig,)))
+        n_pdd = int(getattr(fl, "pdd_steps", 1))
+        grids = (mm_core.pdd_grid(n_pdd, shift_v), mm_core.pdd_grid(n_pdd, shift_a))
+        kinds = [k for k, _, _ in targets]
+        if kinds == ["video"]:
+            return list(fl(x_rows, t_emb, (0, counts[0], seg_labels["video"]), None, sigma_v, sample_sigmas, grids[:1]))
+        if kinds == ["audio"]:
+            padded = torch.cat((x_rows[:1], x_rows), dim=0)
+            out = fl(padded, t_emb, (0, 1, seg_labels["audio"][:1]), (1, 1 + counts[0], seg_labels["audio"]),
+                     sigma_v, sample_sigmas, grids)
+            return [out[1]]
+        return list(
+            fl(
+                x_rows, t_emb,
+                (0, counts[0], seg_labels["video"]),
+                (counts[0], counts[0] + counts[1], seg_labels["audio"]),
+                sigma_v, sample_sigmas, grids,
+            )
+        )
+
+    moved = _run_head(u_in)
+    rest = _run_head(z_in)
+    flat: list[torch.Tensor] = []
+    offset = 0
+    for part_m, part_r, cnt in zip(moved, rest, counts):
+        sc = size[offset : offset + cnt]
+        flat.append(((part_m.float() - part_r.float()) * sc).flatten())
+        offset += cnt
+    return torch.cat(flat, dim=0)
 
 
 class _LiteCaEngine:
@@ -340,6 +664,7 @@ class _LiteCaEngine:
         gate_rank: int,
         use_ttc: bool,
         offload_history: bool,
+        skip_dead_warmup: bool = True,
     ):
         self.warmup_steps = int(warmup_steps)
         self.refresh_interval = int(refresh_interval)
@@ -347,40 +672,99 @@ class _LiteCaEngine:
         self.gate_rank = int(gate_rank)
         self.use_ttc = bool(use_ttc)
         self.offload_history = bool(offload_history)
+        self.skip_dead_warmup = bool(skip_dead_warmup)
 
         self._basis_cache_key: tuple | None = None
-        self._coordinates: torch.Tensor | None = None
-        self._weights: tuple[torch.Tensor, ...] | None = None  # 3 x [K, 2*L, hidden]
+        self._coordinates: torch.Tensor | None = None  # [T+1, K] (includes sigma[-1] endpoint)
+        self._weights: tuple[torch.Tensor, ...] | None = None  # n_classes x [K, 2*L, hidden]
+        self._gate_tables: tuple[torch.Tensor, ...] | None = None  # n_classes x [T, 2*L, hidden] (for Step-0 integrity check)
         self._branches: dict[tuple, _LiteCaBranchState] = {}
+        self._pending: list[_LiteCaProposal] = []
         self._layout_sig: tuple | None = None
-        self.stats = {"anchor_steps": 0, "cached_steps": 0, "ttc_fits": 0, "runs": 0}
+        self._plan_key: tuple | None = None
+        self._plan_capture: set[int] | None = None
+        self._plan_fits: set[int] | None = None
+        self._integrity_checked: bool = False
+        self._auto_offloaded: bool = False
+        self.stats = {"anchor_steps": 0, "cached_steps": 0, "ttc_fits": 0, "runs": 0, "skipped_warmup_captures": 0}
 
     def reset_run(self) -> None:
         self._branches.clear()
+        self._pending.clear()
         self._layout_sig = None
+        self._plan_key = None
+        self._plan_capture = None
+        self._plan_fits = None
+        self._integrity_checked = False
 
     def release_cache(self) -> None:
-        self._branches.clear()
-        self._layout_sig = None
+        self.reset_run()
         self._basis_cache_key = None
         self._coordinates = None
         self._weights = None
+        self._gate_tables = None
+
+    def _ensure_plan(self, total_steps: int) -> tuple[set[int], set[int]]:
+        key = (total_steps, self.warmup_steps, self.refresh_interval, self.max_order, self.skip_dead_warmup)
+        if self._plan_key != key or self._plan_capture is None or self._plan_fits is None:
+            anchors, cap, fits = liteca_plan_schedule(total_steps, self.warmup_steps, self.refresh_interval, self.max_order)
+            if not self.skip_dead_warmup:
+                cap = set(anchors)
+                fits = set(anchors)
+            self._plan_key = key
+            self._plan_capture = cap
+            self._plan_fits = fits
+        return self._plan_capture, self._plan_fits
+
+    def alpha_at(self, position: float) -> torch.Tensor:
+        """Interpolate `[K]` gate coordinates at continuous schedule position `[0, T]`."""
+        coords = self._coordinates
+        assert coords is not None
+        if coords.shape[1] == 0:
+            return coords[0]
+        last = int(coords.shape[0]) - 1
+        pos = max(0.0, min(float(last), float(position)))
+        lo = int(math.floor(pos))
+        hi = min(last, lo + 1)
+        frac = pos - float(lo)
+        if frac <= 1e-9 or lo == hi:
+            return coords[lo]
+        return coords[lo] * (1.0 - frac) + coords[hi] * frac
+
+    def _spill_history_to_cpu(self) -> None:
+        """Auto-OOM fallback: move all stored anchor nodes to CPU RAM and keep future nodes there."""
+        self.offload_history = True
+        self._auto_offloaded = True
+        for br in self._branches.values():
+            for nd in br.history:
+                nd.to_cpu_()
+        for prop in self._pending:
+            prop.node.to_cpu_()
+        mm.soft_empty_cache()
+        log.info("[H3LiteCa] VRAM tight during anchor allocation — spilled cached anchor history to CPU RAM automatically.")
 
     @torch.no_grad()
     def ensure_basis(
         self,
         dm: nn.Module,
+        classes: tuple[tuple[Any, int], ...],
         sample_sigmas: torch.Tensor,
         shift_v: float,
         shift_a: float,
+        vis_cond_aug: float,
+        aud_cond_aug: float,
         device: torch.device,
         dtype: torch.dtype,
+        transformer_options: dict,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
-        sigmas_v = sample_sigmas[:-1].detach().float().cpu()
+        sigmas_all = sample_sigmas.detach().float().cpu().tolist()
         key = (
-            tuple(round(float(x), 7) for x in sigmas_v.tolist()),
+            tuple(round(float(x), 7) for x in sigmas_all),
+            classes,
             round(float(shift_v), 5),
             round(float(shift_a), 5),
+            round(float(vis_cond_aug), 5),
+            round(float(aud_cond_aug), 5),
             self.gate_rank,
             id(dm),
             str(device),
@@ -389,24 +773,60 @@ class _LiteCaEngine:
         if self._basis_cache_key == key and self._coordinates is not None and self._weights is not None:
             return self._coordinates, self._weights
 
-        t_v_all = (1.0 - sigmas_v).clamp(0.0, 1.0)
-        sigmas_a = time_shift_sigma(sigmas_v.clamp(min=1e-6), float(shift_v), float(shift_a))
-        t_a_all = (1.0 - sigmas_a).clamp(0.0, 1.0)
+        has_audio = getattr(dm, "audio_latents_dim", None) is not None
+        timelines = list(dict.fromkeys(tl for tl, _ in classes))
+        n_pts = len(sigmas_all)  # T + 1 (includes sigma[-1] endpoint)
+        n_steps = max(1, n_pts - 1)
+        n_mod = 2 * len(dm.blocks)
 
-        groups: list[torch.Tensor] = []
-        for tag, ts in ((0, t_v_all), (1, t_v_all), (2, t_a_all)):
-            emb = dm._time_embedding(ts.tolist(), device, dtype)
-            block_gates: list[torch.Tensor] = []
-            for block in dm.blocks:
-                chunks = block.adaln_proj(emb)
-                block_gates.append(chunks[2][tag::_LC_MODALITIES].float())
-                block_gates.append(chunks[5][tag::_LC_MODALITIES].float())
-            groups.append(torch.stack(block_gates, dim=1))  # [T, 2*L, hidden]
+        prev_prefetch = transformer_options.get("prefetch_dynamic_vbars")
+        if prev_prefetch:
+            transformer_options["prefetch_dynamic_vbars"] = False
+        try:
+            with _outside_malloc_graph():
+                tables = [
+                    torch.empty((n_pts, n_mod, dm.hidden_size), dtype=torch.float32, device=device)
+                    for _ in classes
+                ]
+                times = [
+                    _eval_h3_timeline_t(
+                        tl, s,
+                        has_audio=has_audio,
+                        shift_v=shift_v,
+                        shift_a=shift_a,
+                        vis_cond_aug=vis_cond_aug,
+                        aud_cond_aug=aud_cond_aug,
+                    )
+                    for tl in timelines
+                    for s in sigmas_all
+                ]
+                emb = dm._time_embedding(times, device, dtype)
+                tl_index = {tl: i for i, tl in enumerate(timelines)}
+                for b_idx, block in enumerate(dm.blocks):
+                    chunks = block.adaln_proj(emb)
+                    for tbl, (tl, tag) in zip(tables, classes):
+                        base = tl_index[tl] * n_pts
+                        rows = torch.arange(base, base + n_pts, device=device) * _LC_MODALITIES + int(tag)
+                        tbl[:, 2 * b_idx] = chunks[2].index_select(0, rows).float()
+                        tbl[:, 2 * b_idx + 1] = chunks[5].index_select(0, rows).float()
 
-        coords, weights = pooled_gate_basis(tuple(groups), self.gate_rank)
-        self._basis_cache_key = key
-        self._coordinates = coords.to(device=device, dtype=torch.float32)
-        self._weights = tuple(w.to(device=device, dtype=dtype).contiguous() for w in weights)
+                grid = tuple(tbl[:-1] for tbl in tables)
+                last_pt = tuple(tbl[-1] for tbl in tables)
+                coords_grid, weights, means = pooled_gate_basis(grid, self.gate_rank, return_means=True)
+                coord_end = _project_gate_point(last_pt, weights, means)
+                coords_full = torch.cat((coords_grid, coord_end.unsqueeze(0)), dim=0)
+
+                self._basis_cache_key = key
+                self._coordinates = coords_full.to(device=device, dtype=torch.float32)
+                self._weights = tuple(w.to(device=device, dtype=dtype).contiguous() for w in weights)
+                # Keep one-step gate slice only if integrity check hasn't run yet
+                self._gate_tables = tuple(tbl[:n_steps].detach() for tbl in tables) if not self._integrity_checked else None
+        finally:
+            if prev_prefetch is not None:
+                transformer_options["prefetch_dynamic_vbars"] = prev_prefetch
+            else:
+                transformer_options.pop("prefetch_dynamic_vbars", None)
+
         return self._coordinates, self._weights
 
     def get_branch(self, branch_key: tuple) -> _LiteCaBranchState:
@@ -419,41 +839,43 @@ class _LiteCaEngine:
     def _predict_base_and_directions(
         self,
         branch: _LiteCaBranchState,
-        step_idx: int,
+        position: float,
         alpha_q: torch.Tensor,
         h_in: torch.Tensor,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
-        nodes = tuple(branch.history)
-        steps = tuple(n.step for n in nodes)
+        nodes_hist = tuple(branch.history)
+        positions = tuple(n.position for n in nodes_hist)
+        ws = _taylor_weights(positions, position, self.max_order, self.warmup_steps)
         device = h_in.device
-        residuals = [n.residual.to(device=device, dtype=torch.float32) for n in nodes]
-        base_res = _taylor_forecast(residuals, steps, step_idx, self.max_order, self.warmup_steps)
-
-        directions: list[torch.Tensor] = []
-        for k in range(self.gate_rank):
-            aq = float(alpha_q[k].item())
-            parts = [
-                n.banks[k].to(device=device, dtype=torch.float32) * (aq - float(n.alpha[k].item()))
-                for n in nodes
-            ]
-            directions.append(_taylor_forecast(parts, steps, step_idx, self.max_order, self.warmup_steps))
+        base_res = torch.zeros_like(h_in, dtype=torch.float32)
+        directions = [torch.zeros_like(h_in, dtype=torch.float32) for _ in range(self.gate_rank)]
+        for w, nd in zip(ws, nodes_hist):
+            if w == 0.0:
+                continue
+            base_res.add_(nd.residual.to(device=device, dtype=torch.float32), alpha=w)
+            for k in range(self.gate_rank):
+                scale = w * (float(alpha_q[k].item()) - float(nd.alpha[k].item()))
+                if scale != 0.0:
+                    directions[k].add_(nd.banks[k].to(device=device, dtype=torch.float32), alpha=scale)
         return base_res, tuple(directions)
 
     @torch.no_grad()
-    def predict_skip(self, branch: _LiteCaBranchState, step_idx: int, alpha_q: torch.Tensor, h_in: torch.Tensor) -> torch.Tensor:
-        base_res, directions = self._predict_base_and_directions(branch, step_idx, alpha_q, h_in)
-        res = base_res
-        for coeff, direction in zip(branch.coefficients, directions):
-            if coeff != 0.0:
-                res = res + float(coeff) * direction
-        return h_in + res.to(h_in.dtype)
+    def predict_skip(self, branch: _LiteCaBranchState, position: float, alpha_q: torch.Tensor, h_in: torch.Tensor) -> torch.Tensor:
+        with _outside_malloc_graph():
+            base_res, directions = self._predict_base_and_directions(branch, position, alpha_q, h_in)
+            res = base_res
+            for coeff, direction in zip(branch.coefficients, directions):
+                if coeff != 0.0:
+                    res = res + float(coeff) * direction
+            return h_in + res.to(h_in.dtype)
 
     @torch.no_grad()
-    def commit_anchor(
+    def stage_anchor(
         self,
+        branch_key: tuple,
         branch: _LiteCaBranchState,
         dm: nn.Module,
-        step_idx: int,
+        position: float,
         alpha_q: torch.Tensor,
         h_in: torch.Tensor,
         full_hidden: torch.Tensor,
@@ -461,55 +883,77 @@ class _LiteCaEngine:
         t_emb: torch.Tensor,
         mod_segments: list[tuple[int, int, Any]],
         layout: Any,
+        *,
+        do_fit: bool,
+        sigma_v: float,
+        sample_sigmas: torch.Tensor | None,
+        shift_v: float,
+        shift_a: float,
     ) -> None:
-        residual = (full_hidden - h_in).to(h_in.dtype)
+        with _outside_malloc_graph():
+            residual = (full_hidden - h_in).to(h_in.dtype)
+            gram = None
+            rhs = None
 
-        # Optional TTC readout calibration against previous anchor history before pushing current node.
-        if (
-            self.use_ttc
-            and self.gate_rank > 0
-            and len(branch.history) > 0
-            and hasattr(dm, "final_layer")
-            and getattr(dm.final_layer, "pdd_steps", 1) == 1
-        ):
-            lag = step_idx - branch.history[-1].step
-            if lag >= 1:
-                sampled_outputs: list[tuple[torch.Tensor, nn.Module]] = []
-                fl = dm.final_layer
-                for a, b, kind in layout.segments:
-                    if kind == "video" and getattr(fl, "video_out", None) is not None:
-                        rows = _sample_row_indices(a, b, _LC_TTC_SAMPLES, device=full_hidden.device)
-                        if rows.numel() > 0:
-                            sampled_outputs.append((rows, fl.video_out))
-                    elif kind == "audio" and getattr(fl, "audio_out", None) is not None:
-                        rows = _sample_row_indices(a, b, _LC_TTC_SAMPLES, device=full_hidden.device)
-                        if rows.numel() > 0:
-                            sampled_outputs.append((rows, fl.audio_out))
-                if sampled_outputs:
-                    base_res, directions = self._predict_base_and_directions(branch, step_idx, alpha_q, h_in)
-                    hidden_base = h_in.float() + base_res
-                    displacement = full_hidden.float() - hidden_base
-                    row_t_idx = _mod_segments_to_t_indices(mod_segments, int(full_hidden.shape[0]), full_hidden.device)
-                    target = _final_layer_jvp(fl, t_emb, row_t_idx, sampled_outputs, full_hidden, displacement)
+            if (
+                do_fit
+                and self.use_ttc
+                and self.gate_rank > 0
+                and len(branch.history) > 0
+                and (position - branch.history[-1].position) >= 1.0 - 1e-6
+            ):
+                base_res, directions = self._predict_base_and_directions(branch, position, alpha_q, h_in)
+                displacement = full_hidden.float() - (h_in.float() + base_res)
+                target = _final_layer_jvp(
+                    dm, t_emb, mod_segments, layout, full_hidden, displacement,
+                    sigma_v=sigma_v, sample_sigmas=sample_sigmas, shift_v=shift_v, shift_a=shift_a,
+                )
+                if target is not None and torch.isfinite(target).all():
                     cols = [
-                        _final_layer_jvp(fl, t_emb, row_t_idx, sampled_outputs, full_hidden, d)
+                        _final_layer_jvp(
+                            dm, t_emb, mod_segments, layout, full_hidden, d,
+                            sigma_v=sigma_v, sample_sigmas=sample_sigmas, shift_v=shift_v, shift_a=shift_a,
+                        )
                         for d in directions
                     ]
-                    if torch.isfinite(target).all() and all(torch.isfinite(c).all() for c in cols):
+                    if all(c is not None and torch.isfinite(c).all() for c in cols):
                         mat = torch.stack([c.float() for c in cols], dim=0)
                         gram = (mat @ mat.T).double().cpu()
                         rhs = (mat @ target.float()).double().cpu()
-                        branch.coefficients = solve_box_ridge(gram, rhs, bounds=_LC_BOUNDS, ridge=_LC_RIDGE)
-                        self.stats["ttc_fits"] += 1
 
-        if self.offload_history:
-            stored_res = residual.detach().to("cpu", non_blocking=False)
-            stored_banks = tuple(b.detach().to("cpu", non_blocking=False) for b in banks)
-        else:
-            stored_res = residual.detach()
-            stored_banks = tuple(b.detach() for b in banks)
-        branch.history.append(_LiteCaNode(step_idx, alpha_q.detach().cpu(), stored_res, stored_banks))
-        branch.last_step = step_idx
+            if self.offload_history:
+                stored_res = residual.detach().to("cpu", non_blocking=False)
+                stored_banks = tuple(b.detach().to("cpu", non_blocking=False) for b in banks)
+            else:
+                stored_res = residual.detach()
+                stored_banks = tuple(b.detach() for b in banks)
+
+            node = _LiteCaNode(position, alpha_q.detach().cpu(), stored_res, stored_banks)
+            self._pending.append(_LiteCaProposal(branch_key=branch_key, node=node, gram=gram, rhs=rhs))
+
+    @torch.no_grad()
+    def flush_pending(self) -> None:
+        """Solve one joint TTC system across all CFG branches of the finished step, then commit history."""
+        if not self._pending:
+            return
+        pending, self._pending = self._pending, []
+        fitted = [p for p in pending if p.gram is not None and p.rhs is not None]
+        if fitted:
+            gram = sum(p.gram for p in fitted)
+            rhs = sum(p.rhs for p in fitted)
+            coeffs = solve_box_ridge(gram, rhs, bounds=_LC_BOUNDS, ridge=_LC_RIDGE)
+            for p in pending:
+                br = self.get_branch(p.branch_key)
+                br.coefficients = coeffs
+            self.stats["ttc_fits"] += 1
+
+        for p in pending:
+            br = self.get_branch(p.branch_key)
+            if br.history and abs(br.history[-1].position - p.node.position) < 1e-6:
+                br.history[-1] = p.node
+            else:
+                br.history.append(p.node)
+            br.last_position = p.node.position
 
 
 def apply_h3_liteca(
@@ -522,6 +966,7 @@ def apply_h3_liteca(
     use_ttc: bool = True,
     offload_history: bool = False,
     enabled: bool = True,
+    skip_dead_warmup: bool = True,
 ):
     """Install native LiteCa feature caching onto a cloned ComfyUI MiniMax-H3 `ModelPatcher`."""
     if not enabled:
@@ -538,6 +983,7 @@ def apply_h3_liteca(
         gate_rank=gate_rank,
         use_ttc=use_ttc,
         offload_history=offload_history,
+        skip_dead_warmup=skip_dead_warmup,
     )
     m = model.clone()
     to = m.model_options["transformer_options"] = m.model_options.get("transformer_options", {}).copy()
@@ -550,11 +996,14 @@ def apply_h3_liteca(
         try:
             return executor(*args, **kwargs)
         finally:
+            engine.flush_pending()
             log.info(
-                "[H3LiteCa] run complete: anchor=%d cached=%d ttc_fits=%d (FE=%d N=%d O=%d K=%d)",
+                "[H3LiteCa] run complete: anchor=%d cached=%d ttc_fits=%d skipped_warmup=%d auto_ram=%s (FE=%d N=%d O=%d K=%d)",
                 engine.stats["anchor_steps"],
                 engine.stats["cached_steps"],
                 engine.stats["ttc_fits"],
+                engine.stats["skipped_warmup_captures"],
+                engine._auto_offloaded,
                 engine.warmup_steps,
                 engine.refresh_interval,
                 engine.max_order,
@@ -564,44 +1013,60 @@ def apply_h3_liteca(
 
     m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE, "mainodes_h3_liteca_sampler", _sampler_wrapper)
 
+    # Flush joint CFG TTC proposals at the end of every calc_cond_batch step!
+    def _cond_batch_wrapper(executor, *args, **kwargs):
+        out = executor(*args, **kwargs)
+        engine.flush_pending()
+        return out
+
+    m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.CALC_COND_BATCH, "mainodes_h3_liteca_cond", _cond_batch_wrapper)
+
     # Diffusion-model wrapper: decides anchor vs cached step, skips `_run_blocks` cleanly on cached steps
-    # (avoiding even low-VRAM prefetch transfers on skipped steps!), and provides anchor context to block hooks.
+    # (bypassing RoPE table, prefetch queue, and all 50 block loops!), and coordinates multi-timeline basis.
     def _diffusion_wrapper(executor, x, timestep, context, transformer_options={}, *args, **kwargs):
         dm_inst = executor.class_obj
         t_opts = transformer_options
+        sample_sigmas = t_opts.get("sample_sigmas")
+        if not isinstance(sample_sigmas, torch.Tensor) or sample_sigmas.numel() < 2:
+            return executor(x, timestep, context, t_opts, *args, **kwargs)
+
         sigma_v = float(timestep.flatten()[0].item()) / 1000.0
-        step_idx, n_steps = _resolve_step_index(t_opts, sigma_v)
+        pos, step_idx, n_steps = _resolve_continuous_position(sample_sigmas, sigma_v)
 
         if step_idx < 0 or n_steps <= engine.warmup_steps:
             return executor(x, timestep, context, t_opts, *args, **kwargs)
 
-        sample_sigmas = t_opts["sample_sigmas"]
         branch_key = tuple(t_opts.get("cond_or_uncond", (0,)))
-        if step_idx == 0 and branch_key in engine._branches and engine._branches[branch_key].last_step >= 0:
+        # Flush pending proposals from previous step or if the same branch repeats (e.g. direct dm() calls).
+        if engine._pending and (
+            abs(engine._pending[0].node.position - pos) > 1e-6
+            or any(p.branch_key == branch_key for p in engine._pending)
+        ):
+            engine.flush_pending()
+
+        if step_idx == 0 and pos <= 1e-6 and branch_key in engine._branches and engine._branches[branch_key].last_position >= 0.0:
             engine.reset_run()
 
         branch = engine.get_branch(branch_key)
         shift_v = float(t_opts.get("minimax_h3_sigma_shift_video", getattr(dm_inst, "sigma_shift_video", 12.0)))
         shift_a = float(t_opts.get("minimax_h3_sigma_shift_audio", getattr(dm_inst, "sigma_shift_audio", 3.0)))
-        device = x[0].device if isinstance(x, (list, tuple)) else x.device
-        dtype = context.dtype
-
-        coords, weights = engine.ensure_basis(dm_inst, sample_sigmas, shift_v, shift_a, device, dtype)
-        alpha_q = coords[step_idx]
+        payload = kwargs.get("minimax_payload") or {}
+        vis_cond_aug = float(payload.get("visual_cond_noise_aug", mm_core.VISUAL_COND_TIMESTEP))
+        aud_cond_aug = float(payload.get("audio_cond_noise_aug", mm_core.AUDIO_COND_TIMESTEP))
 
         # Decide anchor vs cached: never skip without history or on repeated/non-monotonic step evals.
         scheduled_anchor = liteca_is_anchor(step_idx, engine.warmup_steps, engine.refresh_interval)
-        can_skip = (not scheduled_anchor) and len(branch.history) > 0 and (step_idx > branch.last_step)
-        record_history = (not can_skip) and (step_idx > branch.last_step)
+        can_skip = (not scheduled_anchor) and len(branch.history) > 0 and (pos > branch.last_position + 1e-6) and (engine._coordinates is not None)
 
         if can_skip:
             engine.stats["cached_steps"] += 1
+            alpha_q = engine.alpha_at(pos)
             orig_run_blocks = dm_inst._run_blocks
 
             def _skip_run_blocks(h, t_emb, mod_segments, layout, to_inner):
                 if engine._layout_sig is not None and layout.signature != engine._layout_sig:
                     return orig_run_blocks(h, t_emb, mod_segments, layout, to_inner)
-                return engine.predict_skip(branch, step_idx, alpha_q, h)
+                return engine.predict_skip(branch, pos, alpha_q, h)
 
             dm_inst._run_blocks = _skip_run_blocks
             try:
@@ -609,19 +1074,41 @@ def apply_h3_liteca(
             finally:
                 dm_inst._run_blocks = orig_run_blocks
 
-        # Anchor step: run full blocks through patches_replace["dit"] while streaming low-rank banks.
+        # Anchor step: check whether `plan()` needs bank capture / TTC fit on this warmup anchor.
         engine.stats["anchor_steps"] += 1
+        cap_steps, fit_steps = engine._ensure_plan(n_steps)
+        need_capture = (pos > branch.last_position + 1e-6) and ((not scheduled_anchor) or (step_idx in cap_steps))
+        do_fit = need_capture and ((not scheduled_anchor) or (step_idx in fit_steps))
+        if not need_capture:
+            if pos > branch.last_position + 1e-6:
+                engine.stats["skipped_warmup_captures"] += 1
+                branch.last_position = pos
+            return executor(x, timestep, context, t_opts, *args, **kwargs)
+
         step_state: dict[str, Any] = {
             "engine": engine,
             "dm": dm_inst,
+            "branch_key": branch_key,
             "branch": branch,
+            "pos": pos,
             "step_idx": step_idx,
-            "alpha_q": alpha_q,
-            "weights": weights,
-            "record_history": record_history,
+            "sample_sigmas": sample_sigmas,
+            "sigma_v": sigma_v,
+            "shift_v": shift_v,
+            "shift_a": shift_a,
+            "vis_cond_aug": vis_cond_aug,
+            "aud_cond_aug": aud_cond_aug,
+            "fwd_kwargs": kwargs,
+            "record_history": True,
+            "do_fit": do_fit,
             "h_in": None,
             "banks": None,
-            "tag_runs": None,
+            "weights": None,
+            "alpha_q": None,
+            "class_ranges": None,
+            "check_rows": None,
+            "check_cls": None,
+            "check_sum": None,
         }
         prev_ctx = t_opts.get("_mainodes_liteca_step")
         t_opts["_mainodes_liteca_step"] = step_state
@@ -667,45 +1154,111 @@ def apply_h3_liteca(
                 if b_idx == 0:
                     if eng._layout_sig is not None and layout.signature != eng._layout_sig:
                         eng.reset_run()
-                        st["branch"] = eng.get_branch(tuple(t_opts.get("cond_or_uncond", (0,))))
+                        st["branch"] = eng.get_branch(st["branch_key"])
                     eng._layout_sig = layout.signature
-                    st["h_in"] = h_cur.clone()
-                    st["tag_runs"] = _mod_segments_to_tag_runs(block_args["mod_segments"])
-                    if eng.gate_rank > 0:
-                        st["banks"] = tuple(torch.zeros_like(h_cur) for _ in range(eng.gate_rank))
-                    else:
-                        st["banks"] = ()
+
+                    classes, class_ranges = _build_h3_timeline_classes(
+                        dm_inst, layout, block_args["mod_segments"], st["fwd_kwargs"],
+                    )
+                    _, weights = eng.ensure_basis(
+                        dm_inst, classes, st["sample_sigmas"],
+                        st["shift_v"], st["shift_a"], st["vis_cond_aug"], st["aud_cond_aug"],
+                        h_cur.device, h_cur.dtype, t_opts,
+                    )
+                    st["weights"] = weights
+                    st["alpha_q"] = eng.alpha_at(st["pos"])
+                    st["class_ranges"] = class_ranges
+
+                    with _outside_malloc_graph(), torch.no_grad():
+                        def _alloc_banks():
+                            st["h_in"] = h_cur.detach().clone()
+                            if eng.gate_rank > 0:
+                                st["banks"] = tuple(torch.zeros_like(st["h_in"]) for _ in range(eng.gate_rank))
+                            else:
+                                st["banks"] = ()
+
+                        try:
+                            _alloc_banks()
+                        except torch.OutOfMemoryError:
+                            st["h_in"] = None
+                            st["banks"] = None
+                            eng._spill_history_to_cpu()
+                            _alloc_banks()
+
+                        # Step-0 / first-capture residual integrity check (warns if downstream patch modifies blocks)
+                        if (
+                            not eng._integrity_checked
+                            and eng._gate_tables is not None
+                            and abs(st["pos"] - round(st["pos"])) < 1e-6
+                            and eng.gate_rank > 0
+                        ):
+                            seq_n = int(h_cur.shape[0])
+                            c_rows = torch.linspace(0, seq_n - 1, min(seq_n, _LC_CHECK_ROWS)).long()
+                            c_cls = torch.zeros(c_rows.numel(), dtype=torch.long)
+                            for ra, rb, owner in class_ranges:
+                                inside = (c_rows >= ra) & (c_rows < rb)
+                                if not bool(inside.any()):
+                                    continue
+                                if isinstance(owner, torch.Tensor):
+                                    c_cls[inside] = owner.cpu()[c_rows[inside] - ra]
+                                else:
+                                    c_cls[inside] = int(owner)
+                            st["check_rows"] = c_rows.to(h_cur.device)
+                            st["check_cls"] = c_cls.to(h_cur.device)
+                            st["check_sum"] = torch.zeros((int(c_rows.numel()), int(h_cur.shape[-1])), dtype=torch.float32, device=h_cur.device)
 
                 handles = []
                 if eng.gate_rank > 0 and st["banks"] is not None:
                     blk = dm_inst.blocks[b_idx]
-                    tag_runs = st["tag_runs"]
+                    class_ranges = st["class_ranges"]
                     banks = st["banks"]
                     w_all = st["weights"]
                     attn_slot = 2 * b_idx
                     mlp_slot = 2 * b_idx + 1
                     mlp_cursor = [0]
+                    check_rows = st["check_rows"]
+                    check_cls = st["check_cls"]
+                    check_sum = st["check_sum"]
+                    check_step = int(round(st["pos"])) if check_rows is not None else -1
+                    gate_tables = eng._gate_tables if check_rows is not None else None
+
+                    @torch.no_grad()
+                    def _accumulate_slice(out_slice: torch.Tensor, offset: int, slot: int) -> None:
+                        out_slice = out_slice.detach()
+                        n_rows = int(out_slice.shape[0])
+                        end = offset + n_rows
+                        for a, b, owner in class_ranges:
+                            lo = max(a, offset)
+                            hi = min(b, end)
+                            if hi <= lo:
+                                continue
+                            seg_out = out_slice[lo - offset : hi - offset]
+                            if isinstance(owner, torch.Tensor):
+                                row_c = owner[lo - a : hi - a].to(seg_out.device)
+                                # Stack class weight vectors for this slot: [n_cls, K, H]
+                                w_slot = torch.stack([w[:, slot] for w in w_all], dim=0).to(seg_out.dtype)
+                                for k in range(eng.gate_rank):
+                                    banks[k][lo:hi].addcmul_(seg_out, w_slot[row_c, k])
+                            else:
+                                w_cls = w_all[int(owner)]
+                                for k in range(eng.gate_rank):
+                                    banks[k][lo:hi].addcmul_(seg_out, w_cls[k, slot].to(seg_out.dtype))
+
+                        if check_rows is not None and gate_tables is not None:
+                            inside = (check_rows >= offset) & (check_rows < end)
+                            if bool(inside.any()):
+                                idx_rel = check_rows[inside] - offset
+                                cls_in = check_cls[inside]
+                                g_slot = torch.stack([gt[check_step, slot] for gt in gate_tables], dim=0)
+                                check_sum[inside] += out_slice.index_select(0, idx_rel).float() * g_slot.index_select(0, cls_in)
 
                     def _attn_hook(_mod, _inp, out):
-                        for a, b, tag in tag_runs:
-                            seg_out = out[a:b]
-                            w_tag = w_all[tag]
-                            for k in range(eng.gate_rank):
-                                banks[k][a:b].addcmul_(seg_out, w_tag[k, attn_slot].to(seg_out.dtype))
+                        _accumulate_slice(out, 0, attn_slot)
 
                     def _mlp_hook(_mod, _inp, out):
                         offset = mlp_cursor[0]
-                        n_rows = int(out.shape[0])
-                        end = offset + n_rows
-                        mlp_cursor[0] = end
-                        for a, b, tag in tag_runs:
-                            lo = max(a, offset)
-                            hi = min(b, end)
-                            if hi > lo:
-                                seg_out = out[lo - offset : hi - offset]
-                                w_tag = w_all[tag]
-                                for k in range(eng.gate_rank):
-                                    banks[k][lo:hi].addcmul_(seg_out, w_tag[k, mlp_slot].to(seg_out.dtype))
+                        mlp_cursor[0] = offset + int(out.shape[0])
+                        _accumulate_slice(out, offset, mlp_slot)
 
                     handles.append(blk.attn.register_forward_hook(_attn_hook))
                     handles.append(blk.mlp.register_forward_hook(_mlp_hook))
@@ -717,17 +1270,39 @@ def apply_h3_liteca(
                         hd.remove()
 
                 if b_idx == n_blk - 1 and st["h_in"] is not None:
-                    eng.commit_anchor(
+                    h_out_det = out_dict["img"].detach()
+                    if st["check_rows"] is not None and st["check_sum"] is not None:
+                        with torch.no_grad():
+                            actual = (h_out_det.index_select(0, st["check_rows"]).float()
+                                      - st["h_in"].index_select(0, st["check_rows"]).float())
+                            denom = float(actual.norm().item())
+                            rel_err = float((st["check_sum"] - actual).norm().item()) / denom if denom > 0.0 else 0.0
+                        eng._integrity_checked = True
+                        eng._gate_tables = None
+                        if rel_err > _LC_CHECK_WARN_REL:
+                            log.warning(
+                                "[H3LiteCa] Block-output integrity check drifted by %.1f%% — another patch/LoRA may "
+                                "modify blocks after H3LiteCa. Place H3LiteCa LAST on the model (after LoRAs & dials).",
+                                rel_err * 100.0,
+                            )
+
+                    eng.stage_anchor(
+                        st["branch_key"],
                         st["branch"],
                         dm_inst,
-                        st["step_idx"],
+                        st["pos"],
                         st["alpha_q"],
                         st["h_in"],
-                        out_dict["img"],
+                        h_out_det,
                         st["banks"] or (),
-                        block_args["t_emb"],
+                        block_args["t_emb"].detach(),
                         block_args["mod_segments"],
                         layout,
+                        do_fit=st["do_fit"],
+                        sigma_v=st["sigma_v"],
+                        sample_sigmas=st["sample_sigmas"],
+                        shift_v=st["shift_v"],
+                        shift_a=st["shift_a"],
                     )
                     st["h_in"] = None
                     st["banks"] = None

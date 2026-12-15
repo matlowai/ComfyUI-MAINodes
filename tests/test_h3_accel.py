@@ -221,6 +221,7 @@ def test_liteca_synthetic_h3_20step_pruned_and_unpruned(use_adaln_curves):
         eng.stats["anchor_steps"] = 0
         eng.stats["cached_steps"] = 0
         eng.stats["ttc_fits"] = 0
+        eng.stats["skipped_warmup_captures"] = 0
         for step in range(20):
             s = sigmas[step]
             t_opts = {
@@ -236,7 +237,215 @@ def test_liteca_synthetic_h3_20step_pruned_and_unpruned(use_adaln_curves):
             assert torch.isfinite(out[0]).all() and torch.isfinite(out[1]).all()
         assert eng.stats["anchor_steps"] == 10, f"run {run_idx}: expected 10 anchors, got {eng.stats}"
         assert eng.stats["cached_steps"] == 10, f"run {run_idx}: expected 10 cached, got {eng.stats}"
-        assert eng.stats["ttc_fits"] >= 8
+        assert eng.stats["skipped_warmup_captures"] == 5, f"run {run_idx}: expected 5 dead warmup skips, got {eng.stats}"
+        assert eng.stats["ttc_fits"] >= 3, f"run {run_idx}: expected >=3 TTC fits, got {eng.stats}"
+
+
+def test_liteca_dead_warmup_skip_exact_parity():
+    """Skipping dead warmup captures (plan()) must produce identical cached-step predictions."""
+    ha = _h3_accel()
+    patcher = _make_tiny_h3_patcher(use_adaln_curves=True)
+    sigmas = torch.linspace(1.0, 0.0, 21)
+    x_in, context = _make_tiny_h3_inputs()
+
+    def _run(skip_dead: bool):
+        p = ha.apply_h3_liteca(
+            patcher, warmup_steps=8, refresh_interval=5, max_order=1, gate_rank=3,
+            use_ttc=True, offload_history=False, skip_dead_warmup=skip_dead,
+        )
+        dm = p.get_model_object("diffusion_model")
+        outs = []
+        for step in range(20):
+            s = sigmas[step]
+            t_opts = {
+                **p.model_options["transformer_options"],
+                "sample_sigmas": sigmas,
+                "sigmas": s.reshape(1),
+                "cond_or_uncond": [0],
+                "wrappers": p.wrappers,
+            }
+            outs.append(dm(x_in, torch.tensor([float(s) * 1000.0]), context, transformer_options=t_opts)[0])
+        eng = p.model_options["transformer_options"]["mainodes_liteca_engine"]
+        eng.flush_pending()
+        return outs, eng
+
+    outs_fast, eng_fast = _run(skip_dead=True)
+    outs_full, eng_full = _run(skip_dead=False)
+    assert eng_fast.stats["skipped_warmup_captures"] == 5
+    assert eng_full.stats["skipped_warmup_captures"] == 0
+    for step, (a, b) in enumerate(zip(outs_fast, outs_full)):
+        assert float((a - b).abs().max()) < 1e-5, f"Step {step} diverged with skip_dead_warmup=True"
+
+
+def test_liteca_ref2va_cond_mask_and_continuous_substeps():
+    """Verify Ref2VA/FL2VA cond timelines, partial denoise_mask rows, continuous substeps, and joint CFG TTC."""
+    ha = _h3_accel()
+    patcher = _make_tiny_h3_patcher(use_adaln_curves=False)
+    sigmas = torch.linspace(1.0, 0.0, 13)
+    x_in, context = _make_tiny_h3_inputs()
+
+    # Partial denoise_mask (frame 0 pinned = 0.0, frame 1 generated = 1.0) + Ref2VA image & audio refs!
+    denoise_mask = torch.ones(1, 1, 2, 4, 4, dtype=torch.float32)
+    denoise_mask[:, :, 0] = 0.0
+    ref_img = torch.randn(1, 24, 1, 4, 4, dtype=torch.float32) * 0.1
+    ref_aud = torch.randn(1, 32, 2, 2, dtype=torch.float32) * 0.1
+    payload = {
+        "refs": [
+            {"kind": "image", "latent_h": 4, "latent_w": 4},
+            {"kind": "audio", "ref_audio_t": 2},
+        ],
+        "cond_video_latents": [ref_img],
+        "cond_audio_latents": [ref_aud],
+        "visual_cond_noise_aug": 0.999,
+        "audio_cond_noise_aug": 0.999,
+    }
+
+    p = ha.apply_h3_liteca(
+        patcher, warmup_steps=4, refresh_interval=3, max_order=1, gate_rank=3,
+        use_ttc=True, offload_history=False,
+    )
+    dm = p.get_model_object("diffusion_model")
+    eng = p.model_options["transformer_options"]["mainodes_liteca_engine"]
+
+    for step in range(12):
+        s = sigmas[step]
+        for branch in (0, 1):
+            ctx = context if branch == 0 else context * -0.5
+            t_opts = {
+                **p.model_options["transformer_options"],
+                "sample_sigmas": sigmas,
+                "sigmas": s.reshape(1),
+                "cond_or_uncond": [branch],
+                "wrappers": p.wrappers,
+            }
+            out = dm(
+                x_in, torch.tensor([float(s) * 1000.0]), ctx,
+                transformer_options=t_opts, minimax_payload=payload, denoise_mask=denoise_mask,
+            )
+            assert torch.isfinite(out[0]).all() and torch.isfinite(out[1]).all()
+        eng.flush_pending()
+
+    # Joint CFG TTC: both branches must share the exact same fitted coefficient vector!
+    assert eng._branches[(0,)].coefficients == eng._branches[(1,)].coefficients
+    # Basis key must contain separate video_cond, audio_cond & video_mask timelines (not just raw 3 tags)
+    classes = eng._basis_cache_key[1]
+    timelines = {tl for tl, _ in classes}
+    assert "video_cond" in timelines, f"Missing video_cond timeline in {timelines}"
+    assert "audio_cond" in timelines, f"Missing audio_cond timeline in {timelines}"
+    assert any(isinstance(tl, tuple) and tl[0] == "video_mask" for tl in timelines), f"Missing video_mask in {timelines}"
+
+    # Continuous position interpolation between knots (e.g. midpoint Heun/SDE step)
+    mid_sigma = float(0.5 * (sigmas[5] + sigmas[6]))
+    pos, fl_step, n_st = ha._resolve_continuous_position(sigmas, mid_sigma)
+    assert n_st == 12 and fl_step == 5 and pos == pytest.approx(5.5, abs=1e-5)
+    a_mid = eng.alpha_at(5.5)
+    a_avg = 0.5 * (eng._coordinates[5] + eng._coordinates[6])
+    assert float((a_mid - a_avg).abs().max()) < 1e-6
+
+
+def test_liteca_final_layer_jvp_matches_finite_diff_and_pdd():
+    """_final_layer_jvp via final_layer.forward must match central finite difference on pdd=1 and pdd=4."""
+    import comfy.ldm.minimax.model as mm_core
+    import comfy.ops
+
+    ha = _h3_accel()
+    patcher = _make_tiny_h3_patcher(use_adaln_curves=False)
+    dm = patcher.get_model_object("diffusion_model")
+
+    for pdd_steps in (1, 4):
+        torch.manual_seed(42 + pdd_steps)
+        fl = mm_core.FinalLayer(
+            hidden=64, t_dim=64, video_dim=96, audio_dim=32, eps=1e-6,
+            pdd_steps=pdd_steps, dtype=torch.float32, device=torch.device("cpu"),
+            operations=comfy.ops.manual_cast,
+        )
+        with torch.no_grad():
+            for name, param in fl.named_parameters():
+                if "norm" in name:
+                    param.fill_(1.0)
+                elif param.ndim >= 2:
+                    torch.nn.init.normal_(param, std=0.1)
+                else:
+                    torch.nn.init.normal_(param, std=0.05)
+        dm.final_layer = fl
+
+        layout = SimpleNamespace(segments=[(0, 6, "text"), (6, 14, "audio"), (14, 30, "video")])
+        mod_segments = [(0, 6, 1), (6, 14, 5), (14, 30, 0)]
+        t_emb = torch.randn(2, 64, dtype=torch.float32)
+        h = torch.randn(30, 64, dtype=torch.float32)
+        v = torch.randn(30, 64, dtype=torch.float32) * 0.2
+        sigmas = torch.linspace(1.0, 0.0, 9)
+        sigma_v = float(sigmas[2])
+
+        jvp = ha._final_layer_jvp(
+            dm, t_emb, mod_segments, layout, h, v,
+            sigma_v=sigma_v, sample_sigmas=sigmas, shift_v=12.0, shift_a=3.0,
+        )
+        assert jvp is not None and torch.isfinite(jvp).all()
+
+        # Central finite difference reference
+        eps_fd = 1e-3
+        grids = (mm_core.pdd_grid(pdd_steps, 12.0), mm_core.pdd_grid(pdd_steps, 3.0))
+        with torch.no_grad():
+            out_p = fl(h + eps_fd * v, t_emb, (14, 30, 0), (6, 14, 1), sigma_v, sigmas, grids)
+            out_m = fl(h - eps_fd * v, t_emb, (14, 30, 0), (6, 14, 1), sigma_v, sigmas, grids)
+            fd = torch.cat([((p - m) / (2.0 * eps_fd)).flatten() for p, m in zip(out_p, out_m)])
+        rel_err = float((jvp - fd).norm() / fd.norm().clamp_min(1e-8))
+        assert rel_err < 1e-3, f"pdd_steps={pdd_steps}: JVP rel_err={rel_err}"
+
+
+def test_liteca_oom_spill_and_integrity_check(caplog):
+    """Verify auto-OOM CPU spill moves history cleanly and step-0 integrity check passes without false alarms."""
+    import logging
+
+    ha = _h3_accel()
+    patcher = _make_tiny_h3_patcher(use_adaln_curves=True)
+    sigmas = torch.linspace(1.0, 0.0, 13)
+    x_in, context = _make_tiny_h3_inputs()
+
+    p = ha.apply_h3_liteca(
+        patcher, warmup_steps=4, refresh_interval=3, max_order=1, gate_rank=3,
+        use_ttc=True, offload_history=False,
+    )
+    dm = p.get_model_object("diffusion_model")
+    eng = p.model_options["transformer_options"]["mainodes_liteca_engine"]
+
+    with caplog.at_level(logging.WARNING, logger="MAINodes.H3Accel"):
+        for step in range(8):
+            s = sigmas[step]
+            t_opts = {
+                **p.model_options["transformer_options"],
+                "sample_sigmas": sigmas,
+                "sigmas": s.reshape(1),
+                "cond_or_uncond": [0],
+                "wrappers": p.wrappers,
+            }
+            out = dm(x_in, torch.tensor([float(s) * 1000.0]), context, transformer_options=t_opts)
+            assert torch.isfinite(out[0]).all()
+            eng.flush_pending()
+
+    assert eng._integrity_checked is True
+    assert not any("residual mismatch" in rec.message for rec in caplog.records)
+    assert eng.offload_history is False
+
+    # Trigger auto-OOM spill path directly and ensure subsequent cached + anchor steps keep working
+    eng._spill_history_to_cpu()
+    assert eng.offload_history is True
+    for br in eng._branches.values():
+        for node in br.history:
+            assert node.residual.device.type == "cpu"
+    for step in range(8, 12):
+        s = sigmas[step]
+        t_opts = {
+            **p.model_options["transformer_options"],
+            "sample_sigmas": sigmas,
+            "sigmas": s.reshape(1),
+            "cond_or_uncond": [0],
+            "wrappers": p.wrappers,
+        }
+        out = dm(x_in, torch.tensor([float(s) * 1000.0]), context, transformer_options=t_opts)
+        assert torch.isfinite(out[0]).all()
+        eng.flush_pending()
 
 
 def test_liteca_chunked_mlp_parity_and_cfg_dual_branch_and_offload():
