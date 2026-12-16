@@ -12,6 +12,10 @@
    "name": "MiniMax H3",
    "names": "minimax|pika|(^|_)h3(_|$)",
    "variants": ["ref2v", "fl2v"]
+  },
+  {
+   "name": "Ideogram 4.6",
+   "names": "ideogram|(^|_)ig4"
   }
  ],
  "files": [
@@ -1826,6 +1830,28 @@
    "notes": "Keeps long chained clips from burning in (colour, grit) on clips 2+; Geiru's protection node defaults to downloading it when it isn't in loras/ (scout/longclip_methods).",
    "role": "core",
    "core": "fix"
+  },
+  {
+   "file": "ideogram_4.6_bf16.safetensors",
+   "folder": "diffusion_models",
+   "family": "Ideogram 4.6",
+   "kind": "base",
+   "rating": "pg",
+   "trained_on": null,
+   "turbo": null,
+   "deband": "none",
+   "recommended": {
+    "steps": 12,
+    "cfg": 1,
+    "sampler": "euler"
+   },
+   "stacks_with": null,
+   "do_not_stack_with": null,
+   "source_url": null,
+   "size_gb": 18.6,
+   "quant_format": "none (BF16)",
+   "loads_in_core": true,
+   "notes": "Ideogram 4.6 Dev BF16 (9.3B zero-shift NextDiT). Concept dials use llm_cond_proj post seam (useful ±1.5..±4, overcook ~±8) on both 12-step Native and 5-step Native Graft."
   }
  ]
 }

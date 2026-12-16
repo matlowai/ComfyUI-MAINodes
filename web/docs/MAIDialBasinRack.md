@@ -1,6 +1,6 @@
 # Basin Dial Rack
 
-Steers Step-1 residual-stream **basins** (orthogonal composition, framing, and lighting local minima) on **MOSS-Image**, **MiniMax H3**, and **Krea 2** using a compact `.basin.safetensors` file (~50–500 KB), with zero teacher runs at inference.
+Steers Step-1 residual-stream **basins** (orthogonal composition, framing, and lighting local minima) across 8 DiT families — **MOSS-Image**, **MiniMax H3 / H3-Image / HyperFlow**, **Krea 2**, **Ideogram 4.6**, **Z-Image**, **Qwen-Image 2.1**, **LTX-2.5 AV**, and **FLUX.2-Klein-9B** — using a compact `.basin.safetensors` file, with zero teacher runs at inference.
 
 ## Basin files
 Place compiled `.basin.safetensors` files in `models/loras/dials/basins/` (or anywhere in `models/loras/dials/` ending in `.basin.safetensors`). Basin files can be compiled either from counterfactual Base-vs-Turbo rollouts or from zero-base-rollout Cross-Turbo PCA across community Turbo LoRAs.

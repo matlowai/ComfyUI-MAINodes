@@ -70,7 +70,7 @@ class DialRack(io.ComfyNode):
             node_id="MAIDialRack",
             display_name="Dial Rack (alpha)",
             category="MAINodes/Dials",
-            description="Stack steering dials on a MiniMax H3, MOSS-Image or Krea 2 model: strength, on/off, solo, and H to hold a post-refiner direction.",
+            description="Stack steering dials on a MiniMax H3, MOSS-Image, Krea 2 or Ideogram 4.6 model: strength, on/off, solo, and H to hold a post-refiner direction.",
             inputs=[
                 io.Model.Input("model"),
                 io.String.Input("rack", default="[]", tooltip="Rack rows as JSON; edited through the rack UI."),
@@ -437,9 +437,9 @@ class TurboUnclamp(io.ComfyNode):
             node_id="MAIDialTurboUnclamp",
             display_name="Turbo Unclamp (alpha)",
             category="MAINodes/Dials",
-            description="Load a MOSS-Image, MiniMax H3, or Krea 2 Turbo LoRA dynamically in FP32 with a single-scalar Step-1 "
+            description="Load a MOSS-Image, MiniMax H3, Krea 2, or Ideogram 4.6 Turbo LoRA dynamically in FP32 with a single-scalar Step-1 "
                         "AdaLN mean clamp (shatters Turbo mode collapse at 0 extra steps), optional on-the-fly "
-                        "Rank-1/block pruning, and optional late-step quality grafting.",
+                        "Rank-1/block pruning, and optional late-step quality grafting (including '(native_base)').",
             inputs=[
                 io.Model.Input("model"),
                 io.Combo.Input("lora_name", options=loras if loras else ["none"],

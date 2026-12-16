@@ -61,8 +61,9 @@ Two kinds of dial file:
 | MiniMax H3 (video, and the H3 image model) | `token_refiner` output | `condition_proj` bias |
 | MOSS-Image | `text_embedder` output (after its two text blocks) | `text_embedder.proj` bias |
 | Krea 2 | `txtmlp` output | none: `txtfusion` has no biased projection up front |
+| Ideogram 4.6 | `llm_cond_proj` output | none: `llm_cond_norm` has no bias; post dial equals a `llm_cond_proj.bias` diff |
 
-Make Dial, Dial Rack, Combine Dials, holds and step envelopes work on all three. Make Dial from Pictures / Videos and
+Make Dial, Dial Rack, Combine Dials, holds and step envelopes work on all four. Make Dial from Pictures / Videos and
 the rack's probe-bank wheel are H3 only, and say so on other models. Each dial file records its family
 (`model_family` metadata), and a dial made for one family fails on another with a short error. Files without the field
 are H3 dials. MiniMax's H3 image model (MiniMax-H3-Image, needs ComfyUI 0.45 or newer) counts as the H3 family, so H3
@@ -70,7 +71,9 @@ dials load on it. One check so far (2026-11-12: the day-night video dial, one pr
 it steers, at about 3 times the video strength. +1 barely moved the light, +3 gave a night street, +6 a darker one.
 Time curves are refused there (one frame, no audio). Strength ranges differ by family. On MOSS-Image (SFT DeBand, cfg 3), text dials need about ±4
 for a clear effect and overcook near ±8. On Krea 2 (Raw, cfg 4), the post seam is not clean: only the "toward A"
-side of day/night and weather worked (to about −4), and colour grades saturate and break.
+side of day/night and weather worked (to about −4), and colour grades saturate and break. On Ideogram 4.6 (Dev BF16,
+12-step Native and 5-step Native Graft), text dials steer cleanly and symmetrically on both − and +: ±1.5 to ±4 gives a
+strong scene-preserving shift (keeping sign lettering readable) and overcooks near ±8.
 
 **Rack presets:** use **Save preset** / **Load preset** in the rack bar. Presets live in
 `models/loras/dials/presets/<name>.json`, with format `MAIDialRack preset`, version `1`, and ordered rows containing

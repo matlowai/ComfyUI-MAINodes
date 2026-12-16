@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Dials on MOSS-Image and Krea 2: the TEXT_PATHS adapters, family checks and envelopes.
+"""Dials on MOSS-Image, Krea 2 and Ideogram 4.6: the TEXT_PATHS adapters, family checks and envelopes.
 
   python tests/test_dial_models.py      (uses the ComfyUI checkout two levels up, or $COMFYUI_ROOT)
 
-CPU only, no model files: tiny instances of the real MOSSImage and SingleStreamDiT classes in a ModelPatcher.
-  1. each adapter's refine runs the model's own text path (MOSS: TextEmbedder after proj; Krea: txtfusion + txtmlp), and
+CPU only, no model files: tiny instances of the real MOSSImage, SingleStreamDiT and Ideogram4Transformer2DModel classes in a ModelPatcher.
+  1. each adapter's refine runs the model's own text path (MOSS: TextEmbedder after proj; Krea: txtfusion + txtmlp; Ideogram 4.6: llm_cond_norm + llm_cond_proj), and
      Make Dial's post dial is the pair mean of post-seam token means;
   2. a post dial shifts the post module's output by strength * vec and reaches the DiT; on Krea it equals a txtmlp.3 bias
-     diff, the reason Krea has no separate pre seam (Make Dial refuses pre there); a MOSS pre dial biases text_embedder.proj;
+     diff and on Ideogram 4.6 it equals a llm_cond_proj.bias diff (and keeps text_mask padding zeroed), the reason neither has a separate pre seam (Make Dial refuses pre there); a MOSS pre dial biases text_embedder.proj;
      a clone on another copy of the weights (multi-GPU deepclone, non-dynamic delegate) shifts its own post module;
   3. dial files record their family; the rack and Combine Dials refuse another family's dial, and old files count as H3;
      picture dials and the probe bank say clearly that they are H3 only;
@@ -23,6 +23,7 @@ import zlib
 from test_dial_rack import comfy, core, folder_paths, nodes, torch
 import comfy.model_management
 import comfy.ops
+from comfy.ldm.ideogram4.model import Ideogram4Transformer2DModel
 from comfy.ldm.krea2.model import SingleStreamDiT
 from comfy.ldm.moss_image.model import MOSSImage
 from comfy.patcher_extension import WrapperExecutor, WrappersMP, copy_nested_dicts, get_all_wrappers
@@ -48,6 +49,9 @@ FAMILIES = {
     "MOSS-Image": (lambda: tiny(MOSSImage, dim=32, ffn_dim=64, num_heads=2, num_layers=1, text_dim=24, latent_channels=4), 24),
     "Krea 2": (lambda: tiny(SingleStreamDiT, features=32, tdim=16, txtdim=16, heads=2, kvheads=2, multiplier=2, layers=1,
                             channels=4, txtlayers=3, txtheads=2, txtkvheads=2), 48),
+    "Ideogram 4.6": (lambda: tiny(Ideogram4Transformer2DModel, in_channels=4, num_layers=1, num_attention_heads=2,
+                                  attention_head_dim=16, intermediate_size=64, adaln_dim=16, llm_features_dim=24,
+                                  mrope_section=(4, 2, 2)), 24),
 }
 
 
@@ -81,6 +85,8 @@ def post_tokens(dm, ctx):
     """The post seam as the model computes it in its own forward."""
     if isinstance(dm, MOSSImage):
         return dm.text_embedder(ctx[None], dm.rope(0, 0, ctx.shape[0], ctx.device))[0]
+    if isinstance(dm, Ideogram4Transformer2DModel):
+        return dm.llm_cond_proj(dm.llm_cond_norm(ctx[None]))[0]
     return dm.txtmlp(dm.txtfusion(dm._unpack_context(ctx[None])))[0]
 
 
@@ -95,7 +101,15 @@ def patched(m, fn):
 
 def forward(dm, transformer_options={}):
     x = torch.randn(1, 4, 4, 4, generator=torch.Generator().manual_seed(9))
-    ctx = FakeClip(24 if isinstance(dm, MOSSImage) else 48).encode_from_tokens_scheduled("a dog at night")[0][0]
+    dim = 48 if isinstance(dm, SingleStreamDiT) else 24
+    ctx = FakeClip(dim).encode_from_tokens_scheduled("a dog at night")[0][0]
+    if isinstance(dm, Ideogram4Transformer2DModel):
+        # Include a masked-out padding token to verify PostShift preserves text_mask zeroing
+        pad = torch.zeros_like(ctx[:, :1])
+        ctx = torch.cat((ctx, pad), dim=1)
+        mask = torch.ones((1, ctx.shape[1]), dtype=torch.long)
+        mask[:, -1] = 0
+        return dm(x, torch.tensor([0.5]), ctx, attention_mask=mask, transformer_options=transformer_options)
     return dm(x, torch.tensor([0.5]), ctx, transformer_options=transformer_options)
 
 
@@ -171,9 +185,10 @@ def check_family(family):
 
     if path.pre is None:
         fails(lambda: core.make_dial(clip, m, PAIRS, SUBJECTS, "x", "pre"), f"{family} has no pre_refiner seam")
+        bias_key = "diffusion_model.llm_cond_proj.bias" if family == "Ideogram 4.6" else "diffusion_model.txtmlp.3.bias"
         as_bias = m.clone()
-        as_bias.add_patches({"diffusion_model.txtmlp.3.bias": ("diff", (dial["vec"],))}, 1.5)
-        assert torch.allclose(patched(as_bias, forward), run(steered), atol=1e-5), "post dial != txtmlp.3 bias diff"
+        as_bias.add_patches({bias_key: ("diff", (dial["vec"],))}, 1.5)
+        assert torch.allclose(patched(as_bias, forward), run(steered), atol=1e-5), f"post dial != {bias_key} diff"
     else:
         pre_dial, report = core.make_dial(clip, m, PAIRS, SUBJECTS, "x", "pre")
         assert pre_dial["target"] == path.pre and "calibrated" in report
@@ -225,28 +240,39 @@ def check_clone(family, dial):
 
 
 def check_files(models):
-    (moss, moss_dial), (krea, krea_dial) = models
+    (moss, moss_dial), (krea, krea_dial), (ig46, ig46_dial) = models
     with tempfile.TemporaryDirectory(prefix="models_dials_") as tmp:
         folder_paths.add_model_folder_path("loras", tmp, is_default=True)
         core.save_dial(moss_dial, "moss_night")
         core.save_dial(krea_dial, "krea_night")
+        core.save_dial(ig46_dial, "ig46_night")
         old = {"vec": torch.ones(32), "target": "token_refiner", "mode": "post", "meta": {"name": "old_h3"}}
         core.save_dial(old, "old_h3")
         loaded = core.load_dial("dials/moss_night.safetensors")
+        loaded_ig = core.load_dial("dials/ig46_night.safetensors")
         assert core.dial_family(loaded) == "MOSS-Image" and core.dial_family(core.load_dial("dials/old_h3.safetensors")) == "MiniMax H3"
+        assert core.dial_family(loaded_ig) == "Ideogram 4.6"
         steered = rack(moss, [{"dial": "dials/moss_night.safetensors", "strength": 1}], None)
         assert not steered.object_patches and not steered.patches
         assert [type(w) for w in steered.get_wrappers(WrappersMP.DIFFUSION_MODEL, core.POST_KEY)] == [core.PostShift]
+        steered_ig = rack(ig46, [{"dial": "dials/ig46_night.safetensors", "strength": 1}], None)
+        assert [type(w) for w in steered_ig.get_wrappers(WrappersMP.DIFFUSION_MODEL, core.POST_KEY)] == [core.PostShift]
         fails(lambda: rack(krea, [{"dial": "dials/moss_night.safetensors", "strength": 1}], None), "dial night was made for MOSS-Image; this model is Krea 2")
+        fails(lambda: rack(ig46, [{"dial": "dials/moss_night.safetensors", "strength": 1}], None), "dial night was made for MOSS-Image; this model is Ideogram 4.6")
+        fails(lambda: rack(moss, [{"dial": "dials/ig46_night.safetensors", "strength": 1}], None), "dial night was made for Ideogram 4.6; this model is MOSS-Image")
         fails(lambda: rack(moss, [{"dial": "dials/old_h3.safetensors", "strength": 1}], None), "was made for MiniMax H3; this model is MOSS-Image")
         fails(lambda: rack(moss, [{"dial": "dials/moss_night.safetensors", "strength": 1}, {"dial": "dials/old_h3.safetensors", "hold": True}], None),
               "was made for MiniMax H3")
         assert rack(krea, [{"dial": "dials/moss_night.safetensors", "strength": 0}], None) is krea, "an inactive row was checked"
         fails(lambda: analysis.dial_profile("dials/krea_night.safetensors"),
               "no probe bank for Krea 2 yet")
+        fails(lambda: analysis.dial_profile("dials/ig46_night.safetensors"),
+              "no probe bank for Ideogram 4.6 yet")
         combine = lambda a, b: nodes.CombineDials.execute(a=a, b=b, weight_a=1., weight_b=.5, orthogonalize=False, name="").result[0]
         fails(lambda: combine(loaded, core.load_dial("dials/old_h3.safetensors")), "dial a was made for MOSS-Image, dial b for MiniMax H3")
+        fails(lambda: combine(loaded_ig, loaded), "dial a was made for Ideogram 4.6, dial b for MOSS-Image")
         assert core.dial_family(combine(loaded, moss_dial)) == "MOSS-Image"
+        assert core.dial_family(combine(loaded_ig, ig46_dial)) == "Ideogram 4.6"
 
 
 def main():

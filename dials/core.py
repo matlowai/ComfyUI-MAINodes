@@ -1,5 +1,5 @@
-"""Dials: training-free steering directions for MiniMax H3, MOSS-Image and Krea 2, built from prompt pairs (ported from
-ComfyUI-Dials). TEXT_PATHS says where each model family's seams are; a dial file records its family.
+"""Dials: training-free steering directions for MiniMax H3, MOSS-Image, Krea 2 and Ideogram 4.6, built from prompt pairs
+(ported from ComfyUI-Dials). TEXT_PATHS says where each model family's seams are; a dial file records its family.
 
 A dial is one vector added to every prompt token, at one of two seams (H3 names; TEXT_PATHS has the others):
   post  after H3's token_refiner, exactly where the DiT reads the prompt ("hook"). Applied by a diffusion-model wrapper
@@ -53,6 +53,10 @@ def _moss_refine(dm, x):  # TextEmbedder.forward after its proj; text rope posit
     return x[0]
 
 
+def _ig46_refine(dm, x):  # Ideogram 4 / 4.6: RMSNorm + linear projection directly into the DiT stream (no refiner blocks)
+    return dm.llm_cond_proj(dm.llm_cond_norm(x))
+
+
 # diffusion model class -> its prompt path
 H3_PATH = TextPath("MiniMax H3", "condition_proj", "token_refiner", lambda dm, x: dm.token_refiner(x), True, "minimax")
 TEXT_PATHS = {
@@ -67,6 +71,8 @@ TEXT_PATHS = {
     "MOSSImage": TextPath("MOSS-Image", "text_embedder.proj", "text_embedder", _moss_refine, False, "moss_image"),
     # txtfusion has no biased projection up front; txtmlp ends in a Linear, so a post dial equals a txtmlp.3 bias diff
     "SingleStreamDiT": TextPath("Krea 2", None, "txtmlp", lambda dm, x: dm.txtmlp(dm.txtfusion(dm._unpack_context(x[None])))[0], False, "krea2"),
+    # llm_cond_norm has no bias and llm_cond_proj is the final biased Linear before text_mask, so a post dial equals a llm_cond_proj.bias diff
+    "Ideogram4Transformer2DModel": TextPath("Ideogram 4.6", None, "llm_cond_proj", _ig46_refine, False, "ideogram4"),
 }
 DEFAULT_FAMILY = "MiniMax H3"  # dial files from before families were recorded
 NUISANCE_PAIRS = [

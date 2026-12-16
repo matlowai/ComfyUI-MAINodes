@@ -36,7 +36,7 @@
         "1",
         0
       ],
-      "lora_name": "ig4/minimal_r1/ideogram_4_turbotime_r4_all_bf16.safetensors",
+      "lora_name": "ig4/minimal_r1/ideogram_4_6_turbotime_transfer_r4_all_bf16.safetensors",
       "strength": 1.0,
       "mean_clamp": 1.0,
       "max_rank": 4,
