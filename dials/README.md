@@ -1,6 +1,6 @@
 # Dials (alpha)
 
-Training-free steering for MiniMax H3 (also MOSS-Image and Krea 2), made from prompt pairs. Write two prompts that differ in one quality
+Training-free steering for MiniMax H3 (also MOSS-Image, Krea 2 and Ideogram 4.6), made from prompt pairs. Write two prompts that differ in one quality
 (*"stands perfectly still"* vs *"runs across the scene"*); Make Dial turns the difference into a ~14 KB file that
 works like a strength slider. Negative strength moves every generation toward the first prompt, positive toward the
 second. Ported from [ComfyUI-Dials](https://github.com/matlowai/ComfyUI-Dials); this is where new Dials work happens.
@@ -23,7 +23,7 @@ the Jacobian lens. Clips: [Dials Lab](https://matlowai.github.io/ComfyUI-Dials/l
 | **Render Preset** | The Simple front door's render recipe in one node, switched together by named presets: model, LoRA and strength, flow shifts (video / audio), FL2V or Ref2V, sampler, the stage-1 schedule (a manual sigma list or a scheduler) and steps, de-rope steps, cfg. Built in: *Pika H3 Flex*, *Pika + reference pictures*, *DMAD speed LoRA*; **Save as** stores yours in `models/loras/dials/presets/render/`. |
 | **H3 De-rope Sigmas** | The de-rope pass's schedule from the active preset's: starts where a fraction `inject` of the denoise is left (continuous, on the model's shift), then the stage-1 sigmas below it; `steps` > 0 resamples that tail. |
 | **Make Dial from Videos** | Matched clips (up to 12 per side) and one shared prompt to a post-refiner dial; clips are sampled at 2 fps and cut to equal length. Experimental. |
-| **Turbo Unclamp** | Loads a MOSS-Image or MiniMax H3 Turbo LoRA dynamically in FP32 (safe on `int8_convrot`) with a single Step-1 AdaLN `mean_clamp` slider that shatters few-step mode collapse at 0 extra steps, optional on-the-fly Rank-1/block pruning, and optional late-step quality grafting. |
+| **Turbo Unclamp** | Loads a MOSS-Image, MiniMax H3, Krea 2 or Ideogram 4.6 Turbo LoRA dynamically in FP32 (safe on `int8_convrot`) with a single Step-1 AdaLN `mean_clamp` slider that shatters few-step mode collapse at 0 extra steps, optional on-the-fly Rank-1/block pruning, and optional late-step quality grafting (including `(native_base)`). |
 | **Basin Dial Rack** | Steers Step-1 residual-stream basins from a compact `.basin.safetensors` file (Counterfactual or Cross-Turbo PCA) with 6 orthogonal sliders, deterministic `2^3` corner permutation (`0..7`), and seed-keyed Auto-Spread with zero teacher passes. |
 
 **Strength:** +0.5 to +1 is the everyday range. Past about 1.5 side effects appear (the scene restages, characters
@@ -64,7 +64,9 @@ Two kinds of dial file:
 | Ideogram 4.6 | `llm_cond_proj` output | none: `llm_cond_norm` has no bias; post dial equals a `llm_cond_proj.bias` diff |
 
 Make Dial, Dial Rack, Combine Dials, holds and step envelopes work on all four. Make Dial from Pictures / Videos and
-the rack's probe-bank wheel are H3 only, and say so on other models. Each dial file records its family
+the rack's probe-bank wheel / Dial Editor are H3 only for now, and say so on other models. The H3 probe bank
+(`dials/_probes/h3-probes-v1.json` and its 14 `h3p_*.safetensors` axes) is bundled with the node pack so the editor
+and wheel work out of the box; placing a bank under `models/loras/dials/_probes/` overrides the bundled copy. Each dial file records its family
 (`model_family` metadata), and a dial made for one family fails on another with a short error. Files without the field
 are H3 dials. MiniMax's H3 image model (MiniMax-H3-Image, needs ComfyUI 0.45 or newer) counts as the H3 family, so H3
 dials load on it. One check so far (2026-11-12: the day-night video dial, one prompt, one seed, 6 steps at 2048x2048):
@@ -200,6 +202,8 @@ the de-roped clip before it is saved. Same layout as ComfyUI-Dials' `dials_pika_
 | Two pictures | [dials_two_pictures_pika_derope.json](../examples/dials/dials_two_pictures_pika_derope.json) | [api](../examples/dials/dials_two_pictures_pika_derope_api.json) | One matched pair in two core Load Image nodes (A lizard, B squirrel; drop in your own) to Make Dial from Pictures, into the rack at −4. No extra node packs |
 | Picture groups | [dials_picture_groups_pika_derope.json](../examples/dials/dials_picture_groups_pika_derope.json) | [api](../examples/dials/dials_picture_groups_pika_derope_api.json) | Three pictures per group on the `group_a` / `group_b` sockets (connect more and new sockets appear), into the rack at −4. No extra node packs |
 | Prompt set | [dials_prompt_set_pika_derope.json](../examples/dials/dials_prompt_set_pika_derope.json) | [api](../examples/dials/dials_prompt_set_pika_derope_api.json) | Make Dial with weighted `+`/`-` prompt lines (night rain, neon, mist vs bright midday) wired into the rack at +1 |
+| Ideogram 4.6 Concept Rack | [dials_ig46_concept_rack.json](../examples/dials/dials_ig46_concept_rack.json) | [api](../examples/dials/dials_ig46_concept_rack_api.json) | Ideogram 4.6 5-step Native Graft (`MAIDialTurboUnclamp`) + `MAIDialRack` with `dials/ig46_sinister.safetensors` (+2.5); bypass Turbo Unclamp for 12-step Native |
+| Ideogram 4.6 Basins | [dials_ig46_native_graft_5s_basins.json](../examples/dials/dials_ig46_native_graft_5s_basins.json) | [api](../examples/dials/dials_ig46_native_graft_5s_basins_api.json) | Ideogram 4.6 5-step Native Graft + Early Spatial and Late Style `MAIDialBasinRack` nodes |
 
 Model filenames are the plain names ComfyUI-Dials uses; pick your local files in the loaders. The picture example's
 folder loader is KJNodes' Load Images From Folder; put your own matched A and B pictures in two folders.

@@ -1,7 +1,7 @@
 # Dial Rack
 
 Stacks **dials** (steering sliders made by Make Dial, Make Dial from Pictures or Combine Dials) on a MiniMax H3,
-MOSS-Image or Krea 2 model. Each row is one dial file from `models/loras/dials/`; a dial wired into a `dial_` socket
+MOSS-Image, Krea 2 or Ideogram 4.6 model. Each row is one dial file from `models/loras/dials/`; a dial wired into a `dial_` socket
 gets its own row.
 
 ## A row
@@ -65,7 +65,7 @@ The amber steps are what the model actually gets: one value per latent frame, ab
 
 ## Dial editor (✎)
 Opens a dial to see it in the vector space and nudge it into a new dial. It works on post-refiner dials of a model that
-has a probe bank (MiniMax H3 so far); otherwise it says why not.
+has a probe bank (MiniMax H3 so far; bundled inside `dials/_probes/` and overridable in `models/loras/dials/_probes/`); otherwise it says why not.
 
 - **probe bars**: how much of each probe direction (still↔moving, warm↔cold, calm↔intense, …) the dial contains. The
   dashed outline is the original, the filled bar the edited dial. **fit** is the same switch as the wheel: `direct`

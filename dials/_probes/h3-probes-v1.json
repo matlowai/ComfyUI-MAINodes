@@ -1,0 +1,166 @@
+{
+ "id": "h3-probes-v1",
+ "version": 1,
+ "space": "post token_refiner",
+ "status": "hypothesis probes, uncalibrated: labels are not output evidence",
+ "built": "2026-10-31",
+ "builder": "MAINodes Make Dial, post_refiner, debias on, nuisance_dims 3, 18 pairs each",
+ "encoder": "h3/qwen3vl_32b_minimax_h3_nvfp4_awq + h3/minimax_h3_fl2va_pruned_int8_convrot",
+ "ridge_lambda": 0.1,
+ "axes": [
+  {
+   "id": "motion",
+   "negative": "still",
+   "positive": "moving",
+   "file": "dials/_probes/h3p_motion.safetensors",
+   "sha256": "c193ac4a39bdaac66bf1d3b5b7bda72ba1d72c03dd9b6378059c5ed3cce71ca9",
+   "agreement": 0.771,
+   "heldout_cosine": 0.7191
+  },
+  {
+   "id": "camera_distance",
+   "negative": "close",
+   "positive": "wide",
+   "file": "dials/_probes/h3p_camera_distance.safetensors",
+   "sha256": "584ea591b1036d297d3bc98d9c2b6e4e521ae39c0fc8beb96eec8fed91756500",
+   "agreement": 0.794,
+   "heldout_cosine": 0.7713
+  },
+  {
+   "id": "light_contrast",
+   "negative": "flat",
+   "positive": "dramatic",
+   "file": "dials/_probes/h3p_light_contrast.safetensors",
+   "sha256": "1d511d89a0d22d116bc9e9d0f97ee587f6b2086b142a393e82701a68d07390c6",
+   "agreement": 0.794,
+   "heldout_cosine": 0.8364
+  },
+  {
+   "id": "colour_temp",
+   "negative": "warm",
+   "positive": "cold",
+   "file": "dials/_probes/h3p_colour_temp.safetensors",
+   "sha256": "4d4b3a6daf094c377e6f3541e8ca171438f86d05e96149d21b456ab87050e21d",
+   "agreement": 0.865,
+   "heldout_cosine": 0.899
+  },
+  {
+   "id": "time_of_day",
+   "negative": "day",
+   "positive": "night",
+   "file": "dials/_probes/h3p_time_of_day.safetensors",
+   "sha256": "26811c28ed4db4801dbe59ef6d65607ea883e436cab961adb92f6130824715b4",
+   "agreement": 0.808,
+   "heldout_cosine": 0.8551
+  },
+  {
+   "id": "weather",
+   "negative": "dry",
+   "positive": "wet",
+   "file": "dials/_probes/h3p_weather.safetensors",
+   "sha256": "230d127fe32d41b06559c292bf9f46301ca97d8513db26fdaa38673c5fd22705",
+   "agreement": 0.792,
+   "heldout_cosine": 0.7717
+  },
+  {
+   "id": "texture",
+   "negative": "smooth",
+   "positive": "rough",
+   "file": "dials/_probes/h3p_texture.safetensors",
+   "sha256": "7ebd3c37f3eada80bff9f9c27be6133d342a3e75826316d9831825073bf0f817",
+   "agreement": 0.808,
+   "heldout_cosine": 0.8455
+  },
+  {
+   "id": "style",
+   "negative": "photoreal",
+   "positive": "stylized",
+   "file": "dials/_probes/h3p_style.safetensors",
+   "sha256": "ffd9cd44588666a20e6525e0370b363faecbf49a99bf77e1ade6fcddba043384",
+   "agreement": 0.809,
+   "heldout_cosine": 0.8052
+  },
+  {
+   "id": "expression",
+   "negative": "calm",
+   "positive": "intense",
+   "file": "dials/_probes/h3p_expression.safetensors",
+   "sha256": "0779d0df73a3dfce0cb9d5a7486d2083fc52c354cd674df91e6be19cd070e504",
+   "agreement": 0.904,
+   "heldout_cosine": 0.925
+  },
+  {
+   "id": "mood",
+   "negative": "gentle",
+   "positive": "menacing",
+   "file": "dials/_probes/h3p_mood.safetensors",
+   "sha256": "f4893ab67314d2bd477cd16226d799778e582f76b66e411dbd4d96d1bcbf1334",
+   "agreement": 0.864,
+   "heldout_cosine": 0.8948
+  },
+  {
+   "id": "crowd",
+   "negative": "empty",
+   "positive": "crowded",
+   "file": "dials/_probes/h3p_crowd.safetensors",
+   "sha256": "7fb1fdddaf97b0c47ab4ce7f54f69649e7f8e8fa1708d8f9ee9e65b823bc20c0",
+   "agreement": 0.816,
+   "heldout_cosine": 0.7927
+  },
+  {
+   "id": "scale",
+   "negative": "tiny",
+   "positive": "huge",
+   "file": "dials/_probes/h3p_scale.safetensors",
+   "sha256": "84fafe7a8b8543f280da8b4a93867d95ea5ad47e000d6937ab6b662f24cddf30",
+   "agreement": 0.834,
+   "heldout_cosine": 0.8215
+  },
+  {
+   "id": "world_age",
+   "negative": "new",
+   "positive": "worn",
+   "file": "dials/_probes/h3p_world_age.safetensors",
+   "sha256": "e57b72c351fbd34600d5513f89a00a8686e6da843f2037885c88a9ca2544aab6",
+   "agreement": 0.8,
+   "heldout_cosine": 0.8328
+  },
+  {
+   "id": "voice",
+   "negative": "quiet",
+   "positive": "loud",
+   "file": "dials/_probes/h3p_voice.safetensors",
+   "sha256": "d6068cc23d531735e8054c283e4b20ae877cf25228ebf170aa8fb06a86ea672d",
+   "agreement": 0.814,
+   "heldout_cosine": 0.8586
+  }
+ ],
+ "dropped": [],
+ "correlated": [
+  [
+   "motion",
+   "crowd",
+   0.5757
+  ],
+  [
+   "light_contrast",
+   "expression",
+   0.5936
+  ],
+  [
+   "light_contrast",
+   "mood",
+   0.5557
+  ],
+  [
+   "expression",
+   "mood",
+   0.5857
+  ],
+  [
+   "scale",
+   "voice",
+   0.5217
+  ]
+ ]
+}

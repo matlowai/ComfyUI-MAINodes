@@ -347,20 +347,25 @@ def dial_parent(dial):
     return out
 
 
-def load_dial(dial_name):
-    path = folder_paths.get_full_path_or_raise("loras", dial_name)  # resolves inside the loras folders only
+def _load_dial_file(path, dial_name=None):
+    label = dial_name or path
     with safe_open(path, "pt") as f:
         keys = list(f.keys())
         if len(keys) != 1 or not keys[0].startswith("diffusion_model."):
-            raise ValueError(f"{dial_name} is not a dial file (expected one diffusion_model.<layer>.<diff_b|dials_shift> key)")
+            raise ValueError(f"{label} is not a dial file (expected one diffusion_model.<layer>.<diff_b|dials_shift> key)")
         vec = f.get_tensor(keys[0]).float()
         meta = dict(f.metadata() or {})
     target, suffix = keys[0][len("diffusion_model."):].rsplit(".", 1)
     mode = {v: k for k, v in KEY_SUFFIX.items()}.get(suffix)
     if mode is None:
-        raise ValueError(f"{dial_name}: unknown dial key suffix '{suffix}'")
-    meta.setdefault("name", os.path.splitext(os.path.basename(dial_name))[0])
+        raise ValueError(f"{label}: unknown dial key suffix '{suffix}'")
+    meta.setdefault("name", os.path.splitext(os.path.basename(label))[0])
     return {"vec": vec, "target": target, "mode": mode, "meta": meta}
+
+
+def load_dial(dial_name):
+    path = folder_paths.get_full_path_or_raise("loras", dial_name)  # resolves inside the loras folders only
+    return _load_dial_file(path, dial_name)
 
 
 INFO_DEFAULTS = {"version": 2}  # every strength unknown, no evidence

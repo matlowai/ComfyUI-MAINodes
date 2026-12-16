@@ -3,9 +3,11 @@
 direct  (v.p)/(p.p) per probe, in probe units (1 = one probe's worth). Easy to read; correlated probes share credit.
 joint   ridge fit v ~ P beta on unit-norm probes with lambda relative to a unit probe, beta converted back to probe units.
         unexplained = |v - P beta| / |v|. This is a linear approximation of the vector, not a partition of its meaning.
-The bank is a JSON manifest in the loras folder listing the probe dial files; probes and dial must share one space.
+The bank is a JSON manifest listing the probe dial files (resolved in models/loras/ first, falling back to the bundled
+dials/_probes/ directory shipped with the node pack); probes and dial must share one space.
 """
 import json
+import os
 
 import torch
 
@@ -14,6 +16,22 @@ import folder_paths
 from . import core
 
 BANKS = {"MiniMax H3": "dials/_probes/h3-probes-v1.json"}  # model family -> probe bank manifest
+BUNDLED_PROBES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_probes")
+PROBES_PREFIX = "dials/_probes/"
+
+
+def _resolve_probe_path(rel_path):
+    """Resolve a probe bank manifest or probe vector: models/loras/ override first, then bundled dials/_probes/."""
+    path = folder_paths.get_full_path("loras", rel_path)
+    if path is not None and os.path.isfile(path):
+        return path
+    norm = rel_path.replace("\\", "/")
+    if norm.startswith(PROBES_PREFIX):
+        rel = norm[len(PROBES_PREFIX):]
+        candidate = os.path.normpath(os.path.join(BUNDLED_PROBES, rel))
+        if candidate.startswith(BUNDLED_PROBES + os.sep) and os.path.isfile(candidate):
+            return candidate
+    return folder_paths.get_full_path_or_raise("loras", rel_path)
 
 
 def direct_coefficients(v, probes):
@@ -39,13 +57,13 @@ def gram_condition(probes):
 
 
 def read_bank(manifest):
-    with open(folder_paths.get_full_path_or_raise("loras", manifest), encoding="utf-8") as f:
+    with open(_resolve_probe_path(manifest), encoding="utf-8") as f:
         return json.load(f)
 
 
 def probe_vectors(dial, bank):
     """[n, d] float64 probe vectors of the bank; refuses a bank in another space than the dial."""
-    probes = [core.load_dial(a["file"]) for a in bank["axes"]]
+    probes = [core._load_dial_file(_resolve_probe_path(a["file"]), a["file"]) for a in bank["axes"]]
     space = {(d["mode"], d["target"]) for d in probes}
     if space != {(dial["mode"], dial["target"])}:
         raise ValueError(f"different space: the probe bank is {', '.join(f'{m} {t}' for m, t in sorted(space))}, "

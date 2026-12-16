@@ -74,43 +74,94 @@ def math_checks():
 
 
 def bank_checks():
-    with tempfile.TemporaryDirectory(prefix="P3_profile_") as scratch:
-        root = Path(scratch)
-        folder_paths.add_model_folder_path("loras", str(root), is_default=True)
-        (root / "dials" / "_probes").mkdir(parents=True)
-        axes = []
-        for i, (axis, neg, pos) in enumerate((("motion", "still", "moving"), ("light", "flat", "dramatic"))):
-            save_file({POST: e(i, 2.0).to(torch.bfloat16)}, str(root / "dials" / "_probes" / f"{axis}.safetensors"))
-            axes.append({"id": axis, "negative": neg, "positive": pos, "file": f"dials/_probes/{axis}.safetensors"})
-        manifest = root / "dials" / "_probes" / "bank.json"
-        manifest.write_text(json.dumps({"id": "test-bank", "version": 1, "ridge_lambda": 0.01, "axes": axes}))
-        analysis.BANKS["MiniMax H3"] = "dials/_probes/bank.json"
+    saved_banks = dict(analysis.BANKS)
+    saved_loras = folder_paths.folder_names_and_paths["loras"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="P3_profile_") as scratch:
+            root = Path(scratch)
+            folder_paths.folder_names_and_paths["loras"] = ([str(root)], folder_paths.supported_pt_extensions)
+            folder_paths.filename_list_cache.clear()
+            (root / "dials" / "_probes").mkdir(parents=True)
+            axes = []
+            for i, (axis, neg, pos) in enumerate((("motion", "still", "moving"), ("light", "flat", "dramatic"))):
+                save_file({POST: e(i, 2.0).to(torch.bfloat16)}, str(root / "dials" / "_probes" / f"{axis}.safetensors"))
+                axes.append({"id": axis, "negative": neg, "positive": pos, "file": f"dials/_probes/{axis}.safetensors"})
+            manifest = root / "dials" / "_probes" / "bank.json"
+            manifest.write_text(json.dumps({"id": "test-bank", "version": 1, "ridge_lambda": 0.01, "axes": axes}))
+            analysis.BANKS["MiniMax H3"] = "dials/_probes/bank.json"
 
-        save_file({POST: (e(0, 4.0) + e(9)).to(torch.bfloat16)}, str(root / "dials" / "mix.safetensors"))
-        p = analysis.dial_profile("dials/mix.safetensors")
-        assert p["axes"] == ["motion", "light"] and p["positive"] == ["moving", "dramatic"] and close(p["direct"], [2.0, 0.0])
-        assert 0.2 < p["unexplained"] < 0.3 and p["bank"] == "test-bank" and p["version"] == 1, p
-        assert p["correlated"] == [], "a bank without correlated pairs lists none"
-        assert json.dumps(p, allow_nan=False)
+            save_file({POST: (e(0, 4.0) + e(9)).to(torch.bfloat16)}, str(root / "dials" / "mix.safetensors"))
+            p = analysis.dial_profile("dials/mix.safetensors")
+            assert p["axes"] == ["motion", "light"] and p["positive"] == ["moving", "dramatic"] and close(p["direct"], [2.0, 0.0])
+            assert 0.2 < p["unexplained"] < 0.3 and p["bank"] == "test-bank" and p["version"] == 1, p
+            assert p["correlated"] == [], "a bank without correlated pairs lists none"
+            assert json.dumps(p, allow_nan=False)
 
-        # a changed vector or bank shows at once
-        save_file({POST: e(1, 2.0).to(torch.bfloat16)}, str(root / "dials" / "mix.safetensors"))
-        changed = analysis.dial_profile("dials/mix.safetensors")
-        assert close(changed["direct"], [0.0, 1.0]) and changed["unexplained"] < 0.2, changed
-        manifest.write_text(json.dumps({"id": "test-bank", "version": 2, "ridge_lambda": 0.01, "axes": axes[::-1]}))
-        assert analysis.dial_profile("dials/mix.safetensors")["axes"] == ["light", "motion"]
+            # a changed vector or bank shows at once
+            save_file({POST: e(1, 2.0).to(torch.bfloat16)}, str(root / "dials" / "mix.safetensors"))
+            changed = analysis.dial_profile("dials/mix.safetensors")
+            assert close(changed["direct"], [0.0, 1.0]) and changed["unexplained"] < 0.2, changed
+            manifest.write_text(json.dumps({"id": "test-bank", "version": 2, "ridge_lambda": 0.01, "axes": axes[::-1]}))
+            assert analysis.dial_profile("dials/mix.safetensors")["axes"] == ["light", "motion"]
 
-        # a pre-refiner dial is a different space: refused, not projected
-        save_file({"diffusion_model.condition_proj.diff_b": e(0).to(torch.bfloat16)}, str(root / "dials" / "pre.safetensors"))
-        try:
-            analysis.dial_profile("dials/pre.safetensors")
-        except ValueError as err:
-            assert "different space" in str(err)
-        else:
-            raise AssertionError("a pre-refiner dial was profiled against a post-refiner bank")
+            # a pre-refiner dial is a different space: refused, not projected
+            save_file({"diffusion_model.condition_proj.diff_b": e(0).to(torch.bfloat16)}, str(root / "dials" / "pre.safetensors"))
+            try:
+                analysis.dial_profile("dials/pre.safetensors")
+            except ValueError as err:
+                assert "different space" in str(err)
+            else:
+                raise AssertionError("a pre-refiner dial was profiled against a post-refiner bank")
+    finally:
+        analysis.BANKS.clear()
+        analysis.BANKS.update(saved_banks)
+        folder_paths.folder_names_and_paths["loras"] = saved_loras
+        folder_paths.filename_list_cache.clear()
+
+
+def bundled_fallback_checks():
+    """Fresh install without models/loras/dials/_probes/ falls back to the bundled probe bank; local loras/ still overrides."""
+    saved_loras = folder_paths.folder_names_and_paths["loras"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="P3_bundled_") as scratch:
+            root = Path(scratch)
+            folder_paths.folder_names_and_paths["loras"] = ([str(root)], folder_paths.supported_pt_extensions)
+            folder_paths.filename_list_cache.clear()
+            (root / "dials").mkdir(parents=True)
+            assert not (root / "dials" / "_probes").exists()
+
+            # Profile an H3 post-refiner dial (5376-dim) against the bundled h3-probes-v1 bank
+            vec = torch.zeros(5376, dtype=torch.bfloat16)
+            vec[0] = 1.0
+            save_file({POST: vec}, str(root / "dials" / "sample_h3.safetensors"), metadata={"name": "sample_h3"})
+            p = analysis.dial_profile("dials/sample_h3.safetensors")
+            assert p["bank"] == "h3-probes-v1" and len(p["axes"]) == 14, p
+            assert json.dumps(p, allow_nan=False)
+
+            # Traversal outside bundled _probes is rejected
+            try:
+                analysis._resolve_probe_path("dials/_probes/../analysis.py")
+            except FileNotFoundError:
+                pass
+            else:
+                raise AssertionError("path traversal escaped bundled _probes directory")
+
+            # A local models/loras/dials/_probes/ override wins over the bundled copy
+            (root / "dials" / "_probes").mkdir(parents=True)
+            save_file({POST: vec}, str(root / "dials" / "_probes" / "custom_axis.safetensors"))
+            (root / "dials" / "_probes" / "h3-probes-v1.json").write_text(json.dumps({
+                "id": "local-override", "version": 99, "ridge_lambda": 0.1,
+                "axes": [{"id": "custom", "negative": "a", "positive": "b", "file": "dials/_probes/custom_axis.safetensors"}],
+            }))
+            overridden = analysis.dial_profile("dials/sample_h3.safetensors")
+            assert overridden["bank"] == "local-override" and overridden["axes"] == ["custom"], overridden
+    finally:
+        folder_paths.folder_names_and_paths["loras"] = saved_loras
+        folder_paths.filename_list_cache.clear()
 
 
 if __name__ == "__main__":
     math_checks()
     bank_checks()
+    bundled_fallback_checks()
     print("test_dial_profile: PASS")

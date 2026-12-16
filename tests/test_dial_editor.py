@@ -233,7 +233,32 @@ def zero_checks():
         assert all(n["cos"] == 0 for n in out["neighbours"]), out["neighbours"]
 
 
+def bundled_editor_checks():
+    """Dial editor opens on a fresh ComfyUI without models/loras/dials/_probes/ using the bundled H3 probe bank."""
+    saved_banks = dict(analysis.BANKS)
+    saved_loras = folder_paths.folder_names_and_paths["loras"]
+    try:
+        analysis.BANKS["MiniMax H3"] = "dials/_probes/h3-probes-v1.json"
+        with tempfile.TemporaryDirectory(prefix="editor_bundled_") as scratch:
+            root = Path(scratch)
+            folder_paths.folder_names_and_paths["loras"] = ([str(root)], folder_paths.supported_pt_extensions)
+            folder_paths.filename_list_cache.clear()
+            (root / "dials").mkdir(parents=True)
+            v = torch.zeros(5376, dtype=torch.float64)
+            v[0] = 1.0
+            write(root, "h3_sample", v)
+            state = editor.editor_state("dials/h3_sample.safetensors")
+            assert state["bank"]["bank"] == "h3-probes-v1" and len(state["bank"]["axes"]) == 14, state["bank"]
+            assert json.dumps(state, allow_nan=False)
+    finally:
+        analysis.BANKS.clear()
+        analysis.BANKS.update(saved_banks)
+        folder_paths.folder_names_and_paths["loras"] = saved_loras
+        folder_paths.filename_list_cache.clear()
+
+
 if __name__ == "__main__":
+    bundled_editor_checks()
     edit_math()
     pca_checks()
     export_checks()

@@ -1,0 +1,338 @@
+{
+  "id": "b7c24601-4602-5c3a-8e46-1de046055a22",
+  "revision": 0,
+  "last_node_id": 15,
+  "last_link_id": 14,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "title": "Load Ideogram 4.6 Dev (BF16)",
+      "pos": [0, 0],
+      "size": [340, 110],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [1]}],
+      "properties": {"Node name for S&R": "UNETLoader"},
+      "widgets_values": ["ig4/ideogram_4.6_bf16.safetensors", "default"],
+      "widgets_values_named": {
+        "unet_name": "ig4/ideogram_4.6_bf16.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "title": "Load Qwen3-VL-8B (Ideogram 4)",
+      "pos": [0, 180],
+      "size": [340, 136],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "CLIP", "type": "CLIP", "links": [3]}],
+      "properties": {"Node name for S&R": "CLIPLoader"},
+      "widgets_values": ["ig4/qwen3vl_8b_bf16.safetensors", "ideogram4", "default"],
+      "widgets_values_named": {
+        "clip_name": "ig4/qwen3vl_8b_bf16.safetensors",
+        "type": "ideogram4",
+        "device": "default"
+      }
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "title": "Load Flux2 VAE",
+      "pos": [0, 380],
+      "size": [340, 110],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "VAE", "type": "VAE", "links": [13]}],
+      "properties": {"Node name for S&R": "VAELoader"},
+      "widgets_values": ["flux2-vae.safetensors"],
+      "widgets_values_named": {"vae_name": "flux2-vae.safetensors"}
+    },
+    {
+      "id": 4,
+      "type": "MAIDialTurboUnclamp",
+      "title": "Ideogram 4.6 5-Step Native Graft (optional: bypass for 12-step Native)",
+      "pos": [400, 0],
+      "size": [360, 520],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [{"name": "model", "type": "MODEL", "link": 1}],
+      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [2]}],
+      "properties": {"Node name for S&R": "MAIDialTurboUnclamp"},
+      "widgets_values": [
+        "ig4/minimal_r1/ideogram_4_6_turbotime_transfer_r4_all_bf16.safetensors",
+        1.0,
+        1.0,
+        4,
+        0,
+        -1,
+        "all",
+        "adaln_projs",
+        1.0,
+        1,
+        1.0,
+        1.0,
+        1.0,
+        "(native_base)",
+        1.0,
+        2,
+        4,
+        0
+      ],
+      "widgets_values_named": {
+        "lora_name": "ig4/minimal_r1/ideogram_4_6_turbotime_transfer_r4_all_bf16.safetensors",
+        "strength": 1.0,
+        "mean_clamp": 1.0,
+        "max_rank": 4,
+        "min_block": 0,
+        "max_block": -1,
+        "proj_mode": "all",
+        "clamp_mode": "adaln_projs",
+        "step1_scale": 1.0,
+        "gate_steps": 1,
+        "s_shift": 1.0,
+        "s_dev": 1.0,
+        "s_other": 1.0,
+        "graft_lora_name": "(native_base)",
+        "graft_strength": 1.0,
+        "graft_start_step": 2,
+        "graft_max_rank": 4,
+        "graft_min_block": 0
+      }
+    },
+    {
+      "id": 5,
+      "type": "MAIDialRack",
+      "title": "Ideogram 4.6 Concept Dial Rack",
+      "pos": [820, 0],
+      "size": [650, 220],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 2},
+        {"name": "dials.dial_0", "shape": 7, "type": "DIAL", "link": null}
+      ],
+      "outputs": [{"name": "MODEL", "type": "MODEL", "links": [4]}],
+      "properties": {"Node name for S&R": "MAIDialRack"},
+      "widgets_values": [
+        "[{\"dial\": \"dials/ig46_sinister.safetensors\", \"strength\": 2.5, \"on\": true, \"solo\": false}]",
+        ""
+      ],
+      "widgets_values_named": {
+        "rack": "[{\"dial\": \"dials/ig46_sinister.safetensors\", \"strength\": 2.5, \"on\": true, \"solo\": false}]",
+        "dial_rack_ui": ""
+      }
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "title": "Positive Prompt",
+      "pos": [820, 280],
+      "size": [650, 180],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [{"name": "clip", "type": "CLIP", "link": 3}],
+      "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [5]}],
+      "properties": {"Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": [
+        "A sunlit Parisian corner cafe window at golden hour with an ornate dark green wooden chalkboard sign in the foreground reading 'OPEN 24H' in crisp chalk lettering above 'FLAT WHITE $4.50', warm pastries on brass trays visible inside, cobblestone reflections outside, 35mm film photograph."
+      ],
+      "widgets_values_named": {
+        "text": "A sunlit Parisian corner cafe window at golden hour with an ornate dark green wooden chalkboard sign in the foreground reading 'OPEN 24H' in crisp chalk lettering above 'FLAT WHITE $4.50', warm pastries on brass trays visible inside, cobblestone reflections outside, 35mm film photograph."
+      }
+    },
+    {
+      "id": 7,
+      "type": "EmptyFlux2LatentImage",
+      "title": "Empty Latent (1024x1024)",
+      "pos": [820, 520],
+      "size": [320, 136],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "LATENT", "type": "LATENT", "links": [11]}],
+      "properties": {"Node name for S&R": "EmptyFlux2LatentImage"},
+      "widgets_values": [1024, 1024, 1],
+      "widgets_values_named": {"width": 1024, "height": 1024, "batch_size": 1}
+    },
+    {
+      "id": 8,
+      "type": "Ideogram4Scheduler",
+      "title": "Ideogram 4.6 5-Step Schedule",
+      "pos": [1170, 520],
+      "size": [300, 210],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "SIGMAS", "type": "SIGMAS", "links": [10]}],
+      "properties": {"Node name for S&R": "Ideogram4Scheduler"},
+      "widgets_values": [5, 1024, 1024, 1.25, 2.25, 0.25],
+      "widgets_values_named": {
+        "steps": 5,
+        "width": 1024,
+        "height": 1024,
+        "mu": 1.25,
+        "std": 2.25,
+        "alpha": 0.25
+      }
+    },
+    {
+      "id": 9,
+      "type": "KSamplerSelect",
+      "title": "Euler Sampler",
+      "pos": [1540, 260],
+      "size": [320, 110],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "SAMPLER", "type": "SAMPLER", "links": [9]}],
+      "properties": {"Node name for S&R": "KSamplerSelect"},
+      "widgets_values": ["euler"],
+      "widgets_values_named": {"sampler_name": "euler"}
+    },
+    {
+      "id": 10,
+      "type": "RandomNoise",
+      "title": "Seed",
+      "pos": [1540, 420],
+      "size": [320, 110],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "NOISE", "type": "NOISE", "links": [7]}],
+      "properties": {"Node name for S&R": "RandomNoise"},
+      "widgets_values": [5001, "fixed"],
+      "widgets_values_named": {"noise_seed": 5001}
+    },
+    {
+      "id": 11,
+      "type": "BasicGuider",
+      "title": "Basic Guider (CFG 1.0)",
+      "pos": [1540, 80],
+      "size": [320, 110],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 4},
+        {"name": "conditioning", "type": "CONDITIONING", "link": 5}
+      ],
+      "outputs": [{"name": "GUIDER", "type": "GUIDER", "links": [8]}],
+      "properties": {"Node name for S&R": "BasicGuider"},
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 12,
+      "type": "SamplerCustomAdvanced",
+      "title": "SamplerCustomAdvanced",
+      "pos": [1920, 180],
+      "size": [340, 188],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {"name": "noise", "type": "NOISE", "link": 7},
+        {"name": "guider", "type": "GUIDER", "link": 8},
+        {"name": "sampler", "type": "SAMPLER", "link": 9},
+        {"name": "sigmas", "type": "SIGMAS", "link": 10},
+        {"name": "latent_image", "type": "LATENT", "link": 11}
+      ],
+      "outputs": [
+        {"name": "LATENT", "type": "LATENT", "links": [12]},
+        {"name": "denoised_output", "type": "LATENT", "links": []}
+      ],
+      "properties": {"Node name for S&R": "SamplerCustomAdvanced"},
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 13,
+      "type": "VAEDecode",
+      "title": "VAE Decode",
+      "pos": [2320, 220],
+      "size": [260, 110],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 12},
+        {"name": "vae", "type": "VAE", "link": 13}
+      ],
+      "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [14]}],
+      "properties": {"Node name for S&R": "VAEDecode"},
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 14,
+      "type": "SaveImage",
+      "title": "Save Image",
+      "pos": [2640, 220],
+      "size": [340, 110],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 14}],
+      "outputs": [],
+      "properties": {"Node name for S&R": "SaveImage"},
+      "widgets_values": ["dials_ig46_concept_rack"],
+      "widgets_values_named": {"filename_prefix": "dials_ig46_concept_rack"}
+    },
+    {
+      "id": 15,
+      "type": "Note",
+      "title": "Ideogram 4.6 Concept Dials",
+      "pos": [0, 540],
+      "size": [760, 200],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "Ideogram 4.6 prompt-pair concept dials steer llm_cond_proj symmetrically on both negative and positive strength.\n\n1. Copy dials/ig46_sinister.safetensors into ComfyUI/models/loras/dials/ (or wire a MAIDialMake node into dial_0 to mint your own 14 KB concept dials from prompt pairs).\n2. Useful range: -4.0 (wholesome/bright) to +4.0 (sinister/ominous); overcooks near +/-8.0. Keeps scene layout and text signs readable.\n3. Works on both 5-step Native Graft (via MAIDialTurboUnclamp) and plain 12-step Native (bypass node 4 and set scheduler steps to 12). Stacks cleanly with MAIDialBasinRack."
+      ],
+      "widgets_values_named": {
+        "text": "Ideogram 4.6 prompt-pair concept dials steer llm_cond_proj symmetrically on both negative and positive strength.\n\n1. Copy dials/ig46_sinister.safetensors into ComfyUI/models/loras/dials/ (or wire a MAIDialMake node into dial_0 to mint your own 14 KB concept dials from prompt pairs).\n2. Useful range: -4.0 (wholesome/bright) to +4.0 (sinister/ominous); overcooks near +/-8.0. Keeps scene layout and text signs readable.\n3. Works on both 5-step Native Graft (via MAIDialTurboUnclamp) and plain 12-step Native (bypass node 4 and set scheduler steps to 12). Stacks cleanly with MAIDialBasinRack."
+      },
+      "color": "#432",
+      "bgcolor": "#653"
+    }
+  ],
+  "links": [
+    [1, 1, 0, 4, 0, "MODEL"],
+    [2, 4, 0, 5, 0, "MODEL"],
+    [3, 2, 0, 6, 0, "CLIP"],
+    [4, 5, 0, 11, 0, "MODEL"],
+    [5, 6, 0, 11, 1, "CONDITIONING"],
+    [7, 10, 0, 12, 0, "NOISE"],
+    [8, 11, 0, 12, 1, "GUIDER"],
+    [9, 9, 0, 12, 2, "SAMPLER"],
+    [10, 8, 0, 12, 3, "SIGMAS"],
+    [11, 7, 0, 12, 4, "LATENT"],
+    [12, 12, 0, 13, 0, "LATENT"],
+    [13, 3, 0, 13, 1, "VAE"],
+    [14, 13, 0, 14, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {"ds": {"scale": 0.75, "offset": [80, 100]}},
+  "version": 0.4
+}

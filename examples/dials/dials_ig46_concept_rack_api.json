@@ -1,0 +1,204 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "ig4/ideogram_4.6_bf16.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load Ideogram 4.6 Dev (BF16)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "ig4/qwen3vl_8b_bf16.safetensors",
+      "type": "ideogram4",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-8B (Ideogram 4)"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    },
+    "_meta": {
+      "title": "Load Flux2 VAE"
+    }
+  },
+  "4": {
+    "class_type": "MAIDialTurboUnclamp",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "lora_name": "ig4/minimal_r1/ideogram_4_6_turbotime_transfer_r4_all_bf16.safetensors",
+      "strength": 1.0,
+      "mean_clamp": 1.0,
+      "max_rank": 4,
+      "min_block": 0,
+      "max_block": -1,
+      "proj_mode": "all",
+      "clamp_mode": "adaln_projs",
+      "step1_scale": 1.0,
+      "gate_steps": 1,
+      "s_shift": 1.0,
+      "s_dev": 1.0,
+      "s_other": 1.0,
+      "graft_lora_name": "(native_base)",
+      "graft_strength": 1.0,
+      "graft_start_step": 2,
+      "graft_max_rank": 4,
+      "graft_min_block": 0
+    },
+    "_meta": {
+      "title": "Ideogram 4.6 5-Step Native Graft (optional: bypass for 12-step Native)"
+    }
+  },
+  "5": {
+    "class_type": "MAIDialRack",
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "rack": "[{\"dial\": \"dials/ig46_sinister.safetensors\", \"strength\": 2.5, \"on\": true, \"solo\": false}]"
+    },
+    "_meta": {
+      "title": "Ideogram 4.6 Concept Dial Rack"
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "A sunlit Parisian corner cafe window at golden hour with an ornate dark green wooden chalkboard sign in the foreground reading 'OPEN 24H' in crisp chalk lettering above 'FLAT WHITE $4.50', warm pastries on brass trays visible inside, cobblestone reflections outside, 35mm film photograph.",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Positive Prompt"
+    }
+  },
+  "7": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Empty Latent (1024x1024)"
+    }
+  },
+  "8": {
+    "class_type": "Ideogram4Scheduler",
+    "inputs": {
+      "steps": 5,
+      "width": 1024,
+      "height": 1024,
+      "mu": 1.25,
+      "std": 2.25,
+      "alpha": 0.25
+    },
+    "_meta": {
+      "title": "Ideogram 4.6 5-Step Schedule"
+    }
+  },
+  "9": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Euler Sampler"
+    }
+  },
+  "10": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 5001
+    },
+    "_meta": {
+      "title": "Seed"
+    }
+  },
+  "11": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "5",
+        0
+      ],
+      "conditioning": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Basic Guider (CFG 1.0)"
+    }
+  },
+  "12": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "10",
+        0
+      ],
+      "guider": [
+        "11",
+        0
+      ],
+      "sampler": [
+        "9",
+        0
+      ],
+      "sigmas": [
+        "8",
+        0
+      ],
+      "latent_image": [
+        "7",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "SamplerCustomAdvanced"
+    }
+  },
+  "13": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "12",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "14": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "13",
+        0
+      ],
+      "filename_prefix": "dials_ig46_concept_rack"
+    },
+    "_meta": {
+      "title": "Save Image"
+    }
+  }
+}
