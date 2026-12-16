@@ -461,12 +461,112 @@ def dial_catalog():
     return {"dials": sorted(out, key=lambda d: d["dial"]), "families": {p.clip_type: p.family for p in TEXT_PATHS.values()}}
 
 
+def _json_meta(meta, key):
+    raw = meta.get(key)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return None
+
+
+def _format_pairs_text(meta):
+    """Format stored prompt pairs and hold pairs back into Make Dial text ('A ||| B', '! A ||| B', '+w / -w')."""
+    if meta.get("source") in ("pictures", "videos"):
+        return ""
+    lines = []
+    pairs = _json_meta(meta, "pairs")
+    weights = _json_meta(meta, "pair_weights")
+    if isinstance(pairs, list):
+        for i, item in enumerate(pairs):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            a, b = item
+            if isinstance(a, str) and isinstance(b, str):
+                w = weights[i] if isinstance(weights, list) and i < len(weights) else 1
+                suffix = f" :: {float(w):g}" if w is not None and float(w) != 1.0 else ""
+                lines.append(f"{a} ||| {b}{suffix}")
+            elif isinstance(a, list) or isinstance(b, list):
+                neg = a if isinstance(a, list) else [[a, 1]]
+                pos = b if isinstance(b, list) else [[b, 1]]
+                for text, wt in neg:
+                    lines.append(f"-{float(wt):g} {text}" if float(wt) != 1.0 else f"- {text}")
+                for text, wt in pos:
+                    lines.append(f"+{float(wt):g} {text}" if float(wt) != 1.0 else f"+ {text}")
+    hold_groups = _json_meta(meta, "hold_groups")
+    if isinstance(hold_groups, dict):
+        for group, items in hold_groups.items():
+            prefix = f"![{group}] " if group else "! "
+            for a, b in (items or []):
+                if isinstance(a, str) and isinstance(b, str):
+                    lines.append(f"{prefix}{a} ||| {b}")
+    else:
+        holds = _json_meta(meta, "holds")
+        if isinstance(holds, list):
+            for item in holds:
+                if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str) and isinstance(item[1], str):
+                    lines.append(f"! {item[0]} ||| {item[1]}")
+    return "\n".join(lines)
+
+
+def dial_recipe(meta, target=None, mode=None):
+    """Read-only creation recipe parsed from a dial file's safetensors metadata (works for all model families)."""
+    composition = _json_meta(meta, "composition")
+    word_dial = _json_meta(meta, "word_dial")
+    pairs_text = _format_pairs_text(meta)
+    raw_source = meta.get("source")
+    if raw_source in ("pictures", "videos"):
+        source = raw_source
+    elif isinstance(composition, dict) and composition.get("kind"):
+        source = str(composition["kind"])
+    elif isinstance(word_dial, dict):
+        source = "word_dial"
+    elif pairs_text:
+        source = "prompt_pairs"
+    else:
+        source = "unknown"
+    try:
+        n_pairs = int(meta["n_pairs"]) if "n_pairs" in meta and meta["n_pairs"] not in (None, "") else None
+    except (ValueError, TypeError):
+        n_pairs = None
+    out = {
+        "family": meta.get("model_family", DEFAULT_FAMILY),
+        "mode": mode,
+        "target": target,
+        "inject": meta.get("inject") or (f"{mode}_refiner" if mode else None),
+        "source": source,
+        "n_pairs": n_pairs,
+        "agreement": meta.get("pair_agreement_cos"),
+        "debias_removed": meta.get("debias_removed"),
+        "hold_removed": meta.get("hold_removed"),
+        "pairs_text": pairs_text,
+    }
+    if raw_source in ("pictures", "videos"):
+        out["prompt"] = meta.get("prompt", "")
+        out["n_a"] = _json_meta(meta, f"n_{raw_source}_a")
+        out["n_b"] = _json_meta(meta, f"n_{raw_source}_b")
+        out["paired_by_index"] = _json_meta(meta, "paired_by_index")
+    if isinstance(composition, dict):
+        out["composition"] = composition
+    if isinstance(word_dial, dict):
+        out["word_dial"] = word_dial
+    return out
+
+
 def dial_file(dial_name):
-    """A dial file's path, the hash of its tensors (unchanged by info edits) and its info."""
+    """A dial file's path, the hash of its tensors (unchanged by info edits), its info and creation recipe metadata."""
     path = folder_paths.get_full_path_or_raise("loras", dial_name)
     with safe_open(path, "pt") as f:
-        sha = tensors_sha256({k: f.get_tensor(k) for k in f.keys()})
-    return {"dial": dial_name, "path": path, "tensors_sha256": sha, "info": dial_info(dial_name)}
+        keys = list(f.keys())
+        sha = tensors_sha256({k: f.get_tensor(k) for k in keys})
+        meta = dict(f.metadata() or {})
+    target, mode = None, None
+    if len(keys) == 1 and keys[0].startswith("diffusion_model."):
+        target, suffix = keys[0][len("diffusion_model."):].rsplit(".", 1)
+        mode = {v: k for k, v in KEY_SUFFIX.items()}.get(suffix)
+    return {"dial": dial_name, "path": path, "tensors_sha256": sha, "info": dial_info(dial_name),
+            "recipe": dial_recipe(meta, target, mode)}
 
 
 def save_dial_info(dial_name, info):

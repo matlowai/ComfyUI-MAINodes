@@ -11,9 +11,9 @@ gets its own row.
 - **clip**: strength over the clip's time. The little curve shows it (a flat line = the whole clip at the row's
   strength); click it to draw (see below).
 - **⋯**: the rest, on a second line: **blocks** (how much of the dial each model block reads; all ones = the plain dial),
-  **⚙** the dial's info (what − and + give, useful and overcook strengths, evidence), saved into the dial file, **✎** the
-  dial editor (below), **S** solo, **H** hold (removes this direction from the other rows instead of adding it). The ⋯
-  button lights up and names what is set (e.g. `⋯ S`).
+  **⚙** the dial's info & source pairs (view/copy the prompt pairs or recipe it was built from, and edit what − and + give,
+  useful and overcook strengths, evidence, saved into the dial file), **✎** the dial editor / vector nudger (below), **S** solo,
+  **H** hold (removes this direction from the other rows instead of adding it). The ⋯ button lights up and names what is set (e.g. `⋯ S`).
 - **✕**: remove the row.
 
 A dial made by Make Dial (or exported from the editor) shows up in every rack's list as soon as it is saved; **↻**

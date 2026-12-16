@@ -865,7 +865,7 @@ class DialEditor {
   build() {
     const rack = this.rack, el = (...a) => rack.el(...a), s = this.s;
     this.status.remove();
-    el("span", { color: "#ffc145" }, this.head, `Dial editor · ${shortName(this.file)}`);
+    el("span", { color: "#ffc145" }, this.head, `Dial editor (vector nudger) · ${shortName(this.file)}`);
     const pick = (label, options, value, title, cb) => {
       el("span", { color: "#888" }, this.head, label);
       const sel = el("select", { background: "#111", color: "#eee", border: "1px solid #333" }, this.head);
@@ -881,6 +881,8 @@ class DialEditor {
     rack.button(this.head, "Undo", "undo the last edit", () => { this.ops.pop(); this.draw(); }, { padding: "1px 6px" });
     rack.button(this.head, "Reset", "back to the original dial", () => { this.ops = []; this.draw(); }, { padding: "1px 6px" });
     rack.button(this.head, "Close", "close the editor (unsaved edits are dropped)", () => rack.closeEditor(), { padding: "1px 6px", marginLeft: "auto" });
+    el("div", { color: "#9a9ba0", fontSize: "11px" }, this.box,
+      "Shows which reference concepts this dial overlaps with. Drag a bar to nudge a flavour without rebuilding (double-click to strip it to 0), then Export new dial. Click ⚙ on the row to view source prompt pairs.");
     this.axisBar = el("div", { display: "flex", gap: "5px", alignItems: "center", flexWrap: "wrap" }, this.box);
     this.canvas = el("canvas", { display: "block", width: "100%", cursor: "ew-resize", touchAction: "none", borderRadius: "4px" }, this.box);
     this.readout = el("div", { color: "#9a9ba0", fontSize: "11px", whiteSpace: "pre-wrap" }, this.box);
@@ -1250,7 +1252,7 @@ class DialRackUI {
     this.list = this.el("div", { display: "flex", flexDirection: "column", gap: "4px" }, left);
     const bar = this.el("div", { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }, left);
     this.button(bar, "+ Add dial", "add a dial row", () => this.addRow(), { background: "#3b3220", borderColor: "#ffc145", color: "#ffc145" });
-    this.button(bar, "↻", "refresh the list of dial files", async () => { await listDials(true); this.render(); });
+    this.button(bar, "↻", "refresh the list of dial files", async () => { this.info = {}; this.recipes = {}; await listDials(true); this.render(); });
     this.button(bar, "Save preset", "save these rows as a named preset", () => this.savePreset());
     this.button(bar, "Load preset", "replace these rows with a saved preset", () => this.loadPreset());
     this.padButton = this.button(bar, "Map", "move two dials together on a 2D map: the dot is your prompt", () => {
@@ -1263,6 +1265,7 @@ class DialRackUI {
       borderTop: "1px solid #2a2c33", paddingTop: "4px" }, left);
     this.padGeometry = {};
     this.info = {};
+    this.recipes = {};
     this.map = new DialMap(this, this.mapColumn);
     this.wheel = new DialWheel(this, this.map);
     this.matrix = new DialMatrix(this, this.map.box);
@@ -1304,8 +1307,26 @@ class DialRackUI {
     return this.info[file];
   }
 
+  dialRecipe(file) {  // cached creation recipe (source pairs, agreement, debias, composition) from /mainodes/dials/file
+    if (!(file in this.recipes)) {
+      this.recipes[file] = null;
+      api.fetchApi(`/mainodes/dials/file?dial=${encodeURIComponent(file)}`).then(async (r) => {
+        if (r.ok) {
+          const data = await r.json();
+          this.recipes[file] = data.recipe || { source: "unknown", pairs_text: "" };
+          if (data.info) this.info[file] = data.info;
+        } else {
+          this.recipes[file] = { error: "could not read dial metadata" };
+        }
+        this.render();
+      }).catch(() => { this.recipes[file] = { error: "could not read dial metadata" }; this.render(); });
+    }
+    return this.recipes[file];
+  }
+
   infoEditor(file) {
     const info = this.dialInfo(file);
+    const recipe = this.dialRecipe(file);
     const box = this.el("div", { display: "grid", gridTemplateColumns: "auto 1fr auto 1fr", gap: "4px 6px", alignItems: "center",
       padding: "6px", background: "#1b1d23", border: "1px solid #2f323b", borderRadius: "4px" }, this.list);
     const input = (label, value, attrs, span) => {
@@ -1351,6 +1372,57 @@ class DialRackUI {
       } catch (e) { msg.textContent = e.message; b.disabled = false; }
     }, { marginLeft: "auto", background: "#3b3220", borderColor: "#ffc145", color: "#ffc145" });
     this.button(actions, "Cancel", "close without saving", () => { this.editing = null; this.render(); });
+
+    const recBox = this.el("div", { gridColumn: "span 4", borderTop: "1px solid #2a2c33", paddingTop: "6px", marginTop: "2px",
+      display: "flex", flexDirection: "column", gap: "4px" }, box);
+    const recHead = this.el("div", { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }, recBox);
+    this.el("span", { color: "#ffc145", fontSize: "11px" }, recHead, "Source pairs / recipe");
+    if (recipe === null) {
+      this.el("span", { color: "#888", fontSize: "11px" }, recHead, "loading…");
+    } else if (recipe.error) {
+      this.el("span", { color: "#ff8a5c", fontSize: "11px" }, recHead, recipe.error);
+    } else {
+      const metaParts = [recipe.family, recipe.inject];
+      if (recipe.n_pairs != null && recipe.n_pairs > 0) metaParts.push(`${recipe.n_pairs} pairs`);
+      if (recipe.agreement && recipe.agreement !== "n/a") metaParts.push(`agreement ${recipe.agreement}`);
+      if (recipe.debias_removed && recipe.debias_removed !== "off") {
+        const pct = Number(recipe.debias_removed);
+        metaParts.push(`debias ${Number.isFinite(pct) ? (pct * 100).toFixed(1) + "%" : recipe.debias_removed}`);
+      }
+      this.el("span", { color: "#9a9ba0", fontSize: "11px" }, recHead, metaParts.filter(Boolean).join(" · "));
+      let bodyText = "";
+      if (recipe.pairs_text) {
+        bodyText = recipe.pairs_text;
+      } else if (recipe.source === "pictures" || recipe.source === "videos") {
+        bodyText = `Source: ${recipe.source} (A: ${recipe.n_a ?? "?"}, B: ${recipe.n_b ?? "?"})\nPrompt framing:\n${recipe.prompt || "(none)"}`;
+      } else if (recipe.composition) {
+        bodyText = JSON.stringify(recipe.composition, null, 2);
+      } else if (recipe.word_dial) {
+        const w = recipe.word_dial;
+        bodyText = `Word dial: ${(w.words || []).join(", ")}\n${w.method || ""}`.trim();
+      }
+      if (bodyText) {
+        const ta = this.el("textarea", { background: "#111", color: "#cfd3dc", border: "1px solid #333", width: "100%",
+          boxSizing: "border-box", fontFamily: "monospace", fontSize: "11px", whiteSpace: "pre", resize: "vertical" }, recBox);
+        ta.readOnly = true;
+        ta.rows = Math.min(8, Math.max(3, bodyText.split("\n").length));
+        ta.value = bodyText;
+        const copyLabel = recipe.pairs_text ? "Copy pairs" : "Copy recipe";
+        this.button(recHead, copyLabel, recipe.pairs_text ? "copy A ||| B lines to paste into Make Dial" : "copy recipe text", async (b) => {
+          try {
+            if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(bodyText);
+            else { ta.select(); document.execCommand("copy"); }
+            b.textContent = "Copied!";
+            setTimeout(() => { b.textContent = copyLabel; }, 1200);
+          } catch {
+            ta.select();
+            try { document.execCommand("copy"); b.textContent = "Copied!"; setTimeout(() => { b.textContent = copyLabel; }, 1200); } catch {}
+          }
+        }, { marginLeft: "auto", padding: "1px 6px", fontSize: "11px" });
+      } else {
+        this.el("div", { color: "#777", fontSize: "11px" }, recBox, "No creation recipe or prompt pairs stored in this dial file.");
+      }
+    }
   }
 
   blocksEditor(r, name) {
@@ -1995,14 +2067,14 @@ class DialRackUI {
         envelope.title = strip.title = "This row has a time curve, which runs its own early-step schedule.";
       }
       const set = [r.blocks && "blocks", r.solo && "S", r.hold && "H"].filter(Boolean).join(" ");
-      this.button(row, set ? "⋯ " + set : "⋯", "more: block strengths, dial info (⚙), dial editor (✎), solo (S), hold (H)",
+      this.button(row, set ? "⋯ " + set : "⋯", "more: block strengths, info & source pairs (⚙), vector nudger / dial editor (✎), solo (S), hold (H)",
         () => { this.moreOpen = this.moreOpen === i ? null : i; this.render(); },
         Object.assign({ padding: "2px 6px" }, this.moreOpen === i || set ? { background: "#3b3220", borderColor: "#ffc145", color: "#ffc145" } : {}));
       if (!("input" in r)) this.button(row, "✕", "remove row", () => { this.rows.splice(i, 1); this.commit(); this.render(); }, { padding: "2px 6px" });
-      if (!("input" in r)) this.button(more, "⚙", "dial info: description, what − and + give, useful and overcook strengths per side, evidence (saved in the dial file)",
+      if (!("input" in r)) this.button(more, "⚙", "dial info & source pairs: view the prompt pairs / recipe used to make this dial, and edit its description, labels, and useful/overcook strengths",
         () => { this.editing = this.editing === i ? null : i; this.render(); },
         this.editing === i ? { background: "#3b3220", borderColor: "#ffc145", color: "#ffc145", padding: "2px 6px" } : { padding: "2px 6px" });
-      if (!("input" in r)) this.button(more, "✎", "dial editor: see this dial's probe profile and its place among the saved dials, drag to edit, export as a new dial",
+      if (!("input" in r)) this.button(more, "✎", "dial editor (vector nudger): see which reference concepts this dial overlaps with, drag bars to add/remove flavours without rebuilding, and export as a new dial",
         () => { this.dialEditor = this.dialEditor?.r === r ? null : new DialEditor(this, r); this.render(); },
         this.dialEditor?.r === r ? { background: "#3b3220", borderColor: "#ffc145", color: "#ffc145", padding: "2px 6px" } : { padding: "2px 6px" });
       this.button(more, "S", "solo: hear only the soloed rows", () => { r.solo = !r.solo; this.commit(); this.render(); },
@@ -2072,7 +2144,9 @@ app.registerExtension({
     api.addEventListener("executed", async ({ detail }) => {
       if (!(detail?.output?.text || []).some((t) => /^saved .+\.safetensors$/m.test(t))) return;
       await listDials(true);
-      for (const n of app.graph?._nodes || []) n.dialRack?.render();
+      for (const n of app.graph?._nodes || []) {
+        if (n.dialRack) { n.dialRack.info = {}; n.dialRack.recipes = {}; n.dialRack.render(); }
+      }
     });
     api.addEventListener("mai-dial-envelope", ({ detail }) => {
       const rack = app.graph?.getNodeById(detail.node)?.dialRack;

@@ -99,6 +99,38 @@ def main():
             rejects(core.save_dial_info, name, edited)
             assert (root / name).read_bytes() == before, f"{name} was rewritten"
 
+        # dial_file exposes creation recipe metadata (prompt pairs, weights, holds, picture/video, edit composition, word dials)
+        recipe_meta = {
+            "name": "test_recipe", "model_family": "Ideogram 4.6", "inject": "post_refiner",
+            "n_pairs": "2", "pair_agreement_cos": "0.885", "debias_removed": "0.007", "hold_removed": "0.120",
+            "pairs": json.dumps([["warm cafe", "sinister cafe"], ["bright room", "dark room"]]),
+            "pair_weights": json.dumps([1.0, 2.0]),
+            "hold_groups": json.dumps({"": [["still", "moving"]], "voice": [["quiet", "loud"]]}),
+        }
+        save_file({"diffusion_model.llm_cond_proj.dials_shift": torch.ones(8)}, str(root / "dials" / "ig_recipe.safetensors"), metadata=recipe_meta)
+        df = core.dial_file("dials/ig_recipe.safetensors")
+        rec = df["recipe"]
+        assert rec["family"] == "Ideogram 4.6" and rec["mode"] == "post" and rec["target"] == "llm_cond_proj"
+        assert rec["source"] == "prompt_pairs" and rec["n_pairs"] == 2 and rec["agreement"] == "0.885"
+        assert rec["pairs_text"] == "warm cafe ||| sinister cafe\nbright room ||| dark room :: 2\n! still ||| moving\n![voice] quiet ||| loud", rec
+        parsed_pairs, parsed_weights, parsed_holds = core.parse_pairs(rec["pairs_text"], "")
+        assert parsed_pairs == [("warm cafe", "sinister cafe"), ("bright room", "dark room")]
+        assert parsed_weights == [1.0, 2.0] and parsed_holds == {"": [("still", "moving")], "voice": [("quiet", "loud")]}
+
+        pic_meta = {"source": "pictures", "prompt": "A video of <Picture 1>.", "pairs": "[[0, 0]]", "n_pairs": "1",
+                    "n_pictures_a": "3", "n_pictures_b": "3", "paired_by_index": "true"}
+        save_file({"diffusion_model.token_refiner.dials_shift": torch.ones(8)}, str(root / "dials" / "pic_recipe.safetensors"), metadata=pic_meta)
+        pic_rec = core.dial_file("dials/pic_recipe.safetensors")["recipe"]
+        assert pic_rec["source"] == "pictures" and pic_rec["pairs_text"] == "" and pic_rec["n_a"] == 3 and pic_rec["prompt"] == "A video of <Picture 1>."
+
+        edit_meta = {"composition": json.dumps({"kind": "edit", "parent": {"name": "evil"}, "edits": [{"kind": "axis", "axis": "motion", "delta": -0.5}]})}
+        save_file({"diffusion_model.token_refiner.dials_shift": torch.ones(8)}, str(root / "dials" / "edit_recipe.safetensors"), metadata=edit_meta)
+        edit_rec = core.dial_file("dials/edit_recipe.safetensors")["recipe"]
+        assert edit_rec["source"] == "edit" and edit_rec["composition"]["parent"]["name"] == "evil"
+
+        plain_rec = core.dial_file("dials/plain.safetensors")["recipe"]
+        assert plain_rec["source"] == "unknown" and plain_rec["pairs_text"] == "" and json.dumps(df, allow_nan=False)
+
     # Make Dial nodes: the v1 info inputs keep their positions and the v2 ones follow them; inputs added later come after
     # (widget values load by position)
     info_ids = ["description", "negative_label", "positive_label", "useful", "overcook",
