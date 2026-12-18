@@ -1,0 +1,211 @@
+{
+  "10": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "12": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    }
+  },
+  "20": {
+    "class_type": "MAINodes_H3TextBrickCompile",
+    "inputs": {
+      "clip": [
+        "12",
+        0
+      ],
+      "brick_name": "world_kyoto_night",
+      "role": "world",
+      "text": "Rainy Kyoto night, warm paper-lantern glow reflecting on wet cobblestones, 35mm anamorphic film grain, subtle atmospheric mist. ",
+      "kv_dtype": "fp8_e4m3fn",
+      "strip_t0_primer": false,
+      "store_pre_rope": true,
+      "weight": 1.0,
+      "use_ram_cache": true
+    }
+  },
+  "21": {
+    "class_type": "MAINodes_H3TextBrickCompile",
+    "inputs": {
+      "clip": [
+        "12",
+        0
+      ],
+      "brick_name": "cast_protagonist",
+      "role": "cast",
+      "text": "A woman in her late twenties wearing a tailored burgundy wool coat, a worn leather satchel, and carrying a clear vinyl umbrella. ",
+      "kv_dtype": "fp8_e4m3fn",
+      "strip_t0_primer": false,
+      "store_pre_rope": true,
+      "weight": 1.25,
+      "parent_brick": [
+        "20",
+        0
+      ],
+      "use_ram_cache": true
+    }
+  },
+  "22": {
+    "class_type": "MAINodes_H3TextBrickCompile",
+    "inputs": {
+      "clip": [
+        "12",
+        0
+      ],
+      "brick_name": "room_a_study",
+      "role": "location",
+      "text": "Inside a quiet cedar-paneled study with tatami mats, a low lacquer writing desk, brass desk lamp, and rain streaking the shoji window. ",
+      "kv_dtype": "fp8_e4m3fn",
+      "strip_t0_primer": true,
+      "store_pre_rope": true,
+      "weight": 1.0,
+      "use_ram_cache": true
+    }
+  },
+  "23": {
+    "class_type": "MAINodes_H3TextBrickCompile",
+    "inputs": {
+      "clip": [
+        "12",
+        0
+      ],
+      "brick_name": "hallway_b_corridor",
+      "role": "location",
+      "text": "Along a narrow dark-timber wooden corridor lit by recessed amber floor sconces, sliding fusuma doors receding into shadow. ",
+      "kv_dtype": "fp8_e4m3fn",
+      "strip_t0_primer": true,
+      "store_pre_rope": true,
+      "weight": 1.0,
+      "use_ram_cache": true
+    }
+  },
+  "24": {
+    "class_type": "MAINodes_H3TextBrickSaveLoad",
+    "inputs": {
+      "operation": "save",
+      "brick_filename": "room_a_study",
+      "brick": [
+        "22",
+        0
+      ],
+      "cache_dir": "",
+      "target_device": "cpu"
+    }
+  },
+  "30": {
+    "class_type": "MAINodes_H3SceneBankStore",
+    "inputs": {
+      "action": "pin_t0",
+      "slot_name": "world_kyoto_night",
+      "text_brick": [
+        "20",
+        0
+      ],
+      "yoink_inactive_to_ram": true
+    }
+  },
+  "31": {
+    "class_type": "MAINodes_H3SceneBankStore",
+    "inputs": {
+      "action": "pin_t0",
+      "slot_name": "cast_protagonist",
+      "scene_bank": [
+        "30",
+        0
+      ],
+      "text_brick": [
+        "21",
+        0
+      ],
+      "yoink_inactive_to_ram": true
+    }
+  },
+  "32": {
+    "class_type": "MAINodes_H3SceneBankStore",
+    "inputs": {
+      "action": "store_location_t1",
+      "slot_name": "room_a",
+      "scene_bank": [
+        "31",
+        0
+      ],
+      "text_brick": [
+        "24",
+        0
+      ],
+      "ref_metadata_json": "{\"set\": \"Room A Study\", \"lighting\": \"brass desk lamp\"}",
+      "yoink_inactive_to_ram": true
+    }
+  },
+  "33": {
+    "class_type": "MAINodes_H3SceneBankStore",
+    "inputs": {
+      "action": "store_location_t1",
+      "slot_name": "hallway_b",
+      "scene_bank": [
+        "32",
+        0
+      ],
+      "text_brick": [
+        "23",
+        0
+      ],
+      "ref_metadata_json": "{\"set\": \"Hallway B Corridor\", \"lighting\": \"amber floor sconces\"}",
+      "yoink_inactive_to_ram": true
+    }
+  },
+  "34": {
+    "class_type": "MAINodes_H3SceneBankStore",
+    "inputs": {
+      "action": "select_location",
+      "slot_name": "room_a",
+      "scene_bank": [
+        "33",
+        0
+      ],
+      "yoink_inactive_to_ram": true
+    }
+  },
+  "40": {
+    "class_type": "MAINodes_H3TextBrickAssemble",
+    "inputs": {
+      "clip": [
+        "12",
+        0
+      ],
+      "shot_action_text": "She steps back through the sliding door, folds her umbrella, and sets the leather satchel beside the brass desk lamp.",
+      "mode": "mode2b_cacheblend_10pct",
+      "recompute_ratio": 0.1,
+      "emit_dit_spans": true,
+      "scene_bank": [
+        "34",
+        0
+      ],
+      "location_slot": "room_a",
+      "weight_overrides_json": "{}"
+    }
+  },
+  "41": {
+    "class_type": "MAINodes_H3DiTBrickKeystone",
+    "inputs": {
+      "model": [
+        "10",
+        0
+      ],
+      "conditioning": [
+        "40",
+        0
+      ],
+      "strength": 1.0,
+      "blocks": "0-49",
+      "brick_weights_json": "{\"cast_protagonist\": 1.25, \"room_a_study\": 1.1}"
+    }
+  }
+}
