@@ -206,6 +206,7 @@ def test_node_registration_and_init_hook():
         "MAINodes_H3TextBrickSaveLoad",
         "MAINodes_H3DiTBrickKeystone",
         "MAINodes_H3PromptCardPatcher",
+        "MAINodes_H3RetconShear",
     }
     assert set(ktb.NODE_CLASS_MAPPINGS.keys()) == expected_nodes
     assert set(ktb.NODE_DISPLAY_NAME_MAPPINGS.keys()) == expected_nodes
@@ -217,6 +218,11 @@ def test_node_registration_and_init_hook():
         assert hasattr(cls, "FUNCTION") and hasattr(cls, cls.FUNCTION)
         assert cls.CATEGORY == "MAINodes/KVDeck Text Bricks"
         assert ktb.NODE_DISPLAY_NAME_MAPPINGS[node_id]
+
+    dit_req = ktb.MAINodes_H3DiTBrickKeystone.INPUT_TYPES()["required"]
+    assert dit_req["block_mode"][1]["default"] == "top8_strided"
+    assert dit_req["blocks"][1]["default"] == "16,20,24,28,32,36,40,44"
+    assert set(dit_req["block_mode"][0]) == {"top8_strided", "top16_strided", "all_50", "custom"}
 
     init_src = (REPO_ROOT / "__init__.py").read_text(encoding="utf-8")
     assert '"kvdeck_text_bricks"' in init_src
@@ -647,7 +653,374 @@ def test_dual_keystone_pie_preserving_math_and_dit_patch():
 
     # Without minimax_h3_layout, must fall through cleanly to Geiru's previous forward!
     _ = patched.object_patches["diffusion_model.blocks.0.attn.forward"](x_in, rope_freqs=None, transformer_options={})
-    assert len(geiru_calls) == 1
+    assert len(geiru_calls) == 2  # called once during chained composition + once on layout-absent fallback!
+
+
+def test_dit_brick_keystone_top8_block_modes():
+    top8 = ktb.resolve_dit_keystone_blocks("top8_strided", max_blocks=50)
+    assert top8 == [16, 20, 24, 28, 32, 36, 40, 44]
+    assert len(top8) == 8
+
+    # Verify Top-8 leaves 9/13 of GeiruKeystoneAttention's lighting blocks untouched
+    ka_lighting_blocks = {31, 32, 33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 47}
+    assert len(ka_lighting_blocks - set(top8)) == 9
+    assert sorted(ka_lighting_blocks & set(top8)) == [32, 36, 40, 44]
+
+    top16 = ktb.resolve_dit_keystone_blocks("top16_strided", max_blocks=50)
+    assert top16 == [14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44]
+    assert len(top16) == 16
+
+    all50 = ktb.resolve_dit_keystone_blocks("all_50", max_blocks=50)
+    assert all50 == list(range(50))
+
+    custom = ktb.resolve_dit_keystone_blocks("custom", blocks="10-12, 47", max_blocks=50)
+    assert custom == [10, 11, 12, 47]
+
+    with pytest.raises(ValueError, match="Unsupported block_mode"):
+        ktb.resolve_dit_keystone_blocks("invalid_mode", max_blocks=50)
+
+
+@pytest.mark.parametrize("out_proj_bias", [False, True])
+def test_dit_brick_keystone_chains_safely_with_geiru_ka20_exact_joint_oracle(out_proj_bias: bool):
+    """Prove GeiruKeystoneAttention (KA=20) + MAINodes_H3DiTBrickKeystone compose with <1e-5 error."""
+    gen = torch.Generator().manual_seed(20261218)
+    heads, head_dim = 4, 16
+    dim = heads * head_dim
+
+    class RealMathH3Attn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.heads = heads
+            self.head_dim = head_dim
+            self.qkv_proj = nn.Linear(dim, dim * 3, bias=False)
+            self.q_norm = _SimpleRMSNorm(head_dim)
+            self.k_norm = _SimpleRMSNorm(head_dim)
+            self.out_proj = nn.Linear(dim, dim, bias=out_proj_bias)
+            with torch.no_grad():
+                self.qkv_proj.weight.normal_(0.0, 0.2, generator=gen)
+                self.out_proj.weight.normal_(0.0, 0.2, generator=gen)
+                if self.out_proj.bias is not None:
+                    self.out_proj.bias.normal_(0.0, 0.15, generator=gen)
+
+        def forward(self, x, rope_freqs=None, transformer_options=None):
+            xt = x.pop() if isinstance(x, list) else x
+            s_len = xt.shape[0]
+            q, k, v = self.qkv_proj(xt).split(dim, dim=-1)
+            q = self.q_norm(q.view(s_len, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+            k = self.k_norm(k.view(s_len, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+            v = v.view(s_len, heads, head_dim).transpose(0, 1).unsqueeze(0)
+            o = F.scaled_dot_product_attention(q, k, v, scale=head_dim ** -0.5)
+            return self.out_proj(o.transpose(1, 2).reshape(s_len, dim))
+
+    class Stub50BlockModelPatcher:
+        def __init__(self) -> None:
+            self.diffusion_model = types.SimpleNamespace(
+                blocks=[types.SimpleNamespace(attn=RealMathH3Attn()) for _ in range(50)]
+            )
+            self.object_patches: Dict[str, Any] = {}
+            self.wrappers: Dict[str, Any] = {}
+
+        def clone(self):
+            c = Stub50BlockModelPatcher()
+            c.diffusion_model = self.diffusion_model
+            c.object_patches = dict(self.object_patches)
+            c.wrappers = dict(self.wrappers)
+            return c
+
+        def get_model_object(self, name: str):
+            return self.diffusion_model if name == "diffusion_model" else None
+
+        def add_wrapper_with_key(self, _wtype, key, fn):
+            self.wrappers[key] = fn
+
+        def add_object_patch(self, key, fn):
+            self.object_patches[key] = fn
+
+    patcher = Stub50BlockModelPatcher()
+    # Tokens [0..10) = text (brick A=[0..4), brick B=[4..10)), [10..20) = video (key=[10..13), ctx=[13..18), new=[18..20))
+    ki = torch.arange(10, 13, dtype=torch.long)
+    ci = torch.arange(13, 18, dtype=torch.long)
+    ka_balance = 20.0
+    ka_calls: List[int] = []
+
+    # Simulate GeiruKeystoneAttention (KA=20) already installed on lighting blocks (including block 32)
+    blk32_attn = patcher.diffusion_model.blocks[32].attn
+
+    def geiru_ka20_forward(self_attn, x, rope_freqs=None, transformer_options=None):
+        ka_calls.append(32)
+        xt = x.pop() if isinstance(x, list) else x
+        s_len = xt.shape[0]
+        q, k, v = self_attn.qkv_proj(xt).split(dim, dim=-1)
+        q = self_attn.q_norm(q.view(s_len, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+        k = self_attn.k_norm(k.view(s_len, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+        v = v.view(s_len, heads, head_dim).transpose(0, 1).unsqueeze(0)
+        scale = head_dim ** -0.5
+        ind = v.new_zeros(s_len, 2)
+        ind[ki, 0] = 1.0
+        ind[ci, 1] = 1.0
+        pad = (-(head_dim + 2)) % 8
+        v2 = torch.cat([v, ind.view(1, 1, s_len, 2).expand(1, heads, s_len, 2), v.new_zeros(1, heads, s_len, pad)], dim=-1)
+        full = F.scaled_dot_product_attention(q, k, v2, scale=scale)
+        out = full[..., :head_dim]
+        pK = full[..., head_dim : head_dim + 1].float()
+        pC = full[..., head_dim + 1 : head_dim + 2].float()
+        oK = F.scaled_dot_product_attention(q, k.index_select(2, ki), v.index_select(2, ki), scale=scale)
+        oC = F.scaled_dot_product_attention(q, k.index_select(2, ci), v.index_select(2, ci), scale=scale)
+        sh = pK + pC
+        denom = ka_balance * pK + pC
+        new_pK = torch.where(denom > 1e-12, sh * ka_balance * pK / denom.clamp_min(1e-12), pK)
+        out = (out.float() + (new_pK - pK) * (oK.float() - oC.float())).to(out.dtype)
+        return self_attn.out_proj(out.transpose(1, 2).reshape(s_len, dim))
+
+    ka_bound = types.MethodType(geiru_ka20_forward, blk32_attn)
+    patcher.add_object_patch("diffusion_model.blocks.32.attn.forward", ka_bound)
+
+    w_a, w_b = 2.5, 0.5
+    cond = [[torch.zeros(1, 10, dim), {"kvdeck_brick_spans": [
+        {"name": "cast", "role": "cast", "start": 0, "end": 4, "weight": w_a},
+        {"name": "location", "role": "location", "start": 4, "end": 10, "weight": w_b},
+    ]}]]
+
+    node = ktb.MAINodes_H3DiTBrickKeystone()
+    patched, report = node.patch(patcher, cond, strength=1.0, block_mode="top8_strided")
+    assert "mode=top8_strided" in report
+    assert "patched 8 blocks" in report
+    assert "chained_upstream=[32]" in report
+
+    # Confirm all 8 top8_strided blocks patched and untouched blocks absent
+    for b_idx in [16, 20, 24, 28, 32, 36, 40, 44]:
+        assert f"diffusion_model.blocks.{b_idx}.attn.forward" in patched.object_patches
+    assert "diffusion_model.blocks.31.attn.forward" not in patched.object_patches
+
+    # Execute composed block 32 (both tensor input AND Kijai-style list input!)
+    layout = types.SimpleNamespace(seq_len=20, segments=[(0, 10, "text"), (10, 20, "video")])
+    x_in = torch.randn(20, dim, generator=gen)
+
+    def run_composed(inp):
+        def _exec(x, ts, ctx, topts):
+            return patched.object_patches["diffusion_model.blocks.32.attn.forward"](
+                x, rope_freqs=None, transformer_options=topts
+            )
+
+        return patched.wrappers[ktb.DIT_KEYSTONE_WRAPPER_KEY](
+            _exec, inp, 1.0, None, {"minimax_h3_layout": layout}
+        )
+
+    y_composed = run_composed(x_in)
+    y_composed_list = run_composed([x_in])
+    assert ka_calls == [32, 32], "GeiruKeystoneAttention KA(20) MUST NOT be skipped!"
+    assert torch.allclose(y_composed, y_composed_list, atol=1e-6)
+
+    # Exact joint oracle: simultaneous KA(20) on video [10..18) AND brick weights (2.5, 0.5) on text [0..10)
+    with torch.no_grad():
+        q, k, v = blk32_attn.qkv_proj(x_in).split(dim, dim=-1)
+        q = blk32_attn.q_norm(q.view(20, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+        k = blk32_attn.k_norm(k.view(20, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+        v = v.view(20, heads, head_dim).transpose(0, 1).unsqueeze(0)
+        probs = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * (head_dim ** -0.5), dim=-1)
+
+        idx_a = torch.arange(0, 4)
+        idx_b = torch.arange(4, 10)
+        p_a = probs[..., idx_a].sum(dim=-1, keepdim=True)
+        p_b = probs[..., idx_b].sum(dim=-1, keepdim=True)
+        s_txt = p_a + p_b
+        d_txt = w_a * p_a + w_b * p_b
+
+        p_k = probs[..., ki].sum(dim=-1, keepdim=True)
+        p_c = probs[..., ci].sum(dim=-1, keepdim=True)
+        s_vid = p_k + p_c
+        d_vid = ka_balance * p_k + p_c
+
+        probs_joint = probs.clone()
+        probs_joint[..., idx_a] = probs[..., idx_a] * (w_a * s_txt / d_txt)
+        probs_joint[..., idx_b] = probs[..., idx_b] * (w_b * s_txt / d_txt)
+        probs_joint[..., ki] = probs[..., ki] * (ka_balance * s_vid / d_vid)
+        probs_joint[..., ci] = probs[..., ci] * (1.0 * s_vid / d_vid)
+        y_joint_oracle = blk32_attn.out_proj(torch.matmul(probs_joint, v).transpose(1, 2).reshape(20, dim))
+
+        # Compare against KA-only and text-only to confirm BOTH patches are genuinely active!
+        y_ka_only = ka_bound(x_in, rope_freqs=None, transformer_options={"minimax_h3_layout": layout})
+        probs_txt_only = probs.clone()
+        probs_txt_only[..., idx_a] = probs[..., idx_a] * (w_a * s_txt / d_txt)
+        probs_txt_only[..., idx_b] = probs[..., idx_b] * (w_b * s_txt / d_txt)
+        y_txt_only = blk32_attn.out_proj(torch.matmul(probs_txt_only, v).transpose(1, 2).reshape(20, dim))
+
+    max_err = float((y_composed - y_joint_oracle).abs().max().item())
+    assert max_err < 1e-5, f"Chained KA(20)+DiTBrickKeystone diverged from joint oracle: {max_err}"
+    assert float((y_composed - y_ka_only).abs().max().item()) > 1e-3, "Text brick weights must be active!"
+    assert float((y_composed - y_txt_only).abs().max().item()) > 1e-3, "Geiru KA(20) must NOT be dropped!"
+
+
+# =============================================================================
+# 5.5 RetconShear (B10) — True Omission, ADD -> DELETE, lat_post, Residual & CN Guard
+# =============================================================================
+
+def test_retconshear_true_omission_bidirectional_lifecycle_and_s1_geometry():
+    node = ktb.MAINodes_H3RetconShear()
+    s1_geo = "Through the open cedar doorway, warm lantern light stretches across tatami mats."
+    room_base = (
+        "Inside the cedar study, a low lacquer desk holds a brass desk lamp, "
+        "a red apple, and a porcelain teapot. A glowing green flask sits on the shelf."
+    )
+
+    # 1. Excise red apple + green flask, ADD folded paper crane
+    cleaned_1, exit_lat_1, meta_1_str, ok_1, diag_1 = node.apply_retconshear(
+        room_id="room_a",
+        room_prompt=room_base,
+        retconned_entities="red apple, green flask",
+        added_entities="folded paper crane",
+        exit_frame_index=-1,
+        doorway_geometry=s1_geo,
+    )
+    assert ok_1 is True
+    assert exit_lat_1 is None
+    assert cleaned_1.startswith(s1_geo), "Doorway-Framing Geometry (S1) must be preserved verbatim!"
+    low_1 = cleaned_1.lower()
+    assert "apple" not in low_1
+    assert "flask" not in low_1
+    assert "brass desk lamp" in low_1 and "porcelain teapot" in low_1
+    assert "folded paper crane" in low_1
+    assert ktb.has_pink_elephant_phrasing(cleaned_1, ["red apple", "green flask"]) == []
+    for forbidden in ("no red apple", "no apple", "without", "missing", "removed", "gone"):
+        assert forbidden not in low_1
+    meta_1 = json.loads(meta_1_str)
+    receipt_1 = meta_1["retconshear_receipt"]
+    assert len(receipt_1["sha256"]) == 64
+    assert receipt_1["pink_elephant_free"] is True
+    assert receipt_1["doorway_geometry_preserved"] is True
+    assert "RetconShear (B10)" in diag_1
+
+    # 2. Bidirectional ADD -> DELETE lifecycle: crane was added earlier, now picked up/retconned!
+    cleaned_2, _, meta_2_str, ok_2, diag_2 = node.apply_retconshear(
+        room_id="room_a",
+        room_prompt=cleaned_1,
+        retconned_entities="folded paper crane",
+        added_entities="folded paper crane",
+        exit_frame_index=-1,
+        doorway_geometry=s1_geo,
+    )
+    assert ok_2 is True
+    assert cleaned_2.startswith(s1_geo)
+    assert "paper crane" not in cleaned_2.lower()
+    assert ktb.has_pink_elephant_phrasing(cleaned_2, ["folded paper crane"]) == []
+    meta_2 = json.loads(meta_2_str)
+    assert meta_2["retconshear_receipt"]["added_then_excised"] == ["folded paper crane"]
+    assert meta_2["retconshear_receipt"]["active_added_entities"] == []
+    assert meta_2["retconshear_receipt"]["sha256"] != receipt_1["sha256"]
+    assert "ADD -> DELETE" in diag_2
+
+    # 3. Pre-existing accidental pink-elephant input gets sanitized to pure omission!
+    dirty_input = "Through the cedar doorway, the desk sits empty without the red apple and with no green flask."
+    res_clean = ktb.retcon_excise_entities(dirty_input, "red apple, green flask")
+    assert res_clean["pink_elephant_free"] is True
+    assert "apple" not in res_clean["cleaned_prompt"].lower()
+    assert "flask" not in res_clean["cleaned_prompt"].lower()
+    assert "without" not in res_clean["cleaned_prompt"].lower()
+
+
+def test_retconshear_exit_anchor_zero_residual_and_context_noise_safety():
+    node = ktb.MAINodes_H3RetconShear()
+    clip = StubClip(seed=808)
+    compiler = ktb.MAINodes_H3TextBrickCompile()
+    bank_node = ktb.MAINodes_H3SceneBankStore()
+
+    # Build a 5-frame video latent where frame 0 (pre-pickup) differs sharply from frame 4 (post-pickup lat_post)
+    samples = torch.zeros(1, 24, 5, 8, 8, dtype=torch.float32)
+    samples[:, :, 0] = 0.25   # pre-pickup lat=0 (has apple)
+    samples[:, :, 4] = 0.85   # post-pickup lat_post (apple gone!)
+    # Also attach a high-mask ContextNoise noise_mask (0.65 on held frame 1) to test automatic detection!
+    noise_mask = torch.ones(1, 24, 5, 8, 8, dtype=torch.float32)
+    noise_mask[:, :, 0] = 0.0
+    noise_mask[:, :, 1] = 0.65
+    noise_mask[:, :, 2] = 0.30
+    video_latent = {"samples": samples, "noise_mask": noise_mask}
+
+    # Build synthetic 64x64 reference vs post images for eye-safe connected-component residual check
+    ref_img = torch.full((1, 64, 64, 3), 0.30, dtype=torch.float32)
+    # 1) Eye-safe pass: 2x2 (4 px < 12 px) isolated compression speckle + tiny low-chroma luma shimmer
+    post_clean = ref_img.clone()
+    post_clean[:, 10:12, 10:12, 0] = 0.90  # 4 px speckle (< min_cluster_pixels=12)
+    post_clean[:, 30:40, 30:40, :] += 0.16  # pure grayscale shimmer (chroma_diff=0 < 0.08, luma_diff < 1.5*0.15)
+
+    cleaned, exit_lat, meta_json, ok_clean, diag_clean = node.apply_retconshear(
+        room_id="room_a",
+        room_prompt="A wooden desk with a brass lamp and a red apple.",
+        retconned_entities="red apple",
+        added_entities="",
+        exit_frame_index=-1,
+        video_latent=video_latent,
+        post_image=post_clean,
+        reference_image=ref_img,
+        diff_threshold=0.15,
+        min_cluster_pixels=12,
+        context_noise_strength=0.0,
+        cross_room_return=True,
+    )
+    assert ok_clean is True
+    assert exit_lat is not None
+    assert exit_lat["samples"].shape == (1, 24, 1, 8, 8)
+    assert torch.allclose(exit_lat["samples"], samples[:, :, 4:5])  # selected lat_post, NOT lat=0!
+    assert exit_lat["kvdeck_retconshear_exit_frame_index"] == 4
+    meta = json.loads(meta_json)
+    assert meta["residual_check"]["zero_residual_verified"] is True
+    assert meta["residual_check"]["max_cluster_pixels"] == 4
+    # Auto-detected ContextNoise mask=0.65 >= 0.50 -> warning triggered!
+    assert meta["context_noise_safety"]["warning"] is True
+    assert meta["context_noise_safety"]["severity"] == "high"
+    assert "[WARNING] ContextNoise x KeystoneAttention" in diag_clean
+
+    # Deterministic SHA-256 receipt repeatability
+    _, _, meta_json_repeat, _, _ = node.apply_retconshear(
+        room_id="room_a",
+        room_prompt="A wooden desk with a brass lamp and a red apple.",
+        retconned_entities="red apple",
+        added_entities="",
+        exit_frame_index=-1,
+        video_latent=video_latent,
+        post_image=post_clean,
+        reference_image=ref_img,
+        diff_threshold=0.15,
+        min_cluster_pixels=12,
+        context_noise_strength=0.0,
+        cross_room_return=True,
+    )
+    assert json.loads(meta_json_repeat)["retconshear_receipt"]["sha256"] == meta["retconshear_receipt"]["sha256"]
+
+    # Feed RetconShear outputs directly into Compile + SceneBankStore!
+    b_room_post, _ = compiler.compile(clip, "room_a_post", "location", cleaned, kv_dtype="fp32", strip_t0_primer=True)
+    bank, _, stored_lat, summary = bank_node.update_bank(
+        "store_location_t1", "room_a", text_brick=b_room_post, location_latent=exit_lat, ref_metadata_json=meta_json
+    )
+    assert stored_lat is not None and torch.allclose(stored_lat["samples"], samples[:, :, 4:5])
+    assert f"retcon={meta['retconshear_receipt']['sha256'][:8]}" in summary
+
+    # 2) Residual FAIL: contiguous 5x5 (25 px >= 12 px) colored ghost apple patch triggers gate!
+    post_ghost = ref_img.clone()
+    post_ghost[:, 20:25, 20:25, 0] = 0.95  # bright red 25 px contiguous ghost cluster
+    post_ghost[:, 20:25, 20:25, 1] = 0.10
+    post_ghost[:, 20:25, 20:25, 2] = 0.10
+    _, _, meta_ghost_str, ok_ghost, diag_ghost = node.apply_retconshear(
+        room_id="room_a",
+        room_prompt="A wooden desk with a brass lamp and a red apple.",
+        retconned_entities="red apple",
+        added_entities="",
+        exit_frame_index=0,  # deliberately test naive lat=0 warning too!
+        video_latent={"samples": samples},
+        post_image=post_ghost,
+        reference_image=ref_img,
+        diff_threshold=0.15,
+        min_cluster_pixels=12,
+        context_noise_strength=0.40,  # safe < 0.50 -> no CN warning
+        cross_room_return=True,
+    )
+    assert ok_ghost is False
+    mg = json.loads(meta_ghost_str)
+    assert mg["residual_check"]["zero_residual_verified"] is False
+    assert mg["residual_check"]["max_cluster_pixels"] == 25
+    assert mg["retconshear_receipt"]["is_pre_mutation_zero_risk"] is True
+    assert mg["context_noise_safety"]["warning"] is False
+    assert "[FAIL] Residual ghost cluster" in diag_ghost
+    assert "lat=0" in diag_ghost
 
 
 # =============================================================================
@@ -754,6 +1127,7 @@ def test_prompt_card_patcher_dag_diff_tombstones_and_mock_http():
 # =============================================================================
 
 def test_example_workflow_and_hygiene_leak_audit():
+    # 1. Validate API workflow JSON
     wf_path = REPO_ROOT / "examples" / "h3_kvdeck_text_bricks_storyboard_api.json"
     wf = json.loads(wf_path.read_text(encoding="utf-8"))
     assert isinstance(wf, dict) and len(wf) >= 8
@@ -770,18 +1144,72 @@ def test_example_workflow_and_hygiene_leak_audit():
         "MAINodes_H3TextBrickSaveLoad",
         "MAINodes_H3DiTBrickKeystone",
     }.issubset(seen_mainodes)
+    assert wf["41"]["inputs"]["block_mode"] == "top8_strided"
 
-    # Zero private host-path or unrelated codename leaks across all new files
+    # 2. Validate Drag-and-Drop ComfyUI LiteGraph UI Workflow JSON (RetconShear + Geiru + Top-8)
+    ui_wf_path = REPO_ROOT / "examples" / "kvdeck_retconshear_world_workflow.json"
+    ui_wf = json.loads(ui_wf_path.read_text(encoding="utf-8"))
+    assert isinstance(ui_wf, dict)
+    for req_key in ("id", "nodes", "links", "groups", "version"):
+        assert req_key in ui_wf, f"Missing ComfyUI workflow key {req_key!r}"
+    nodes_by_id = {n["id"]: n for n in ui_wf["nodes"]}
+    assert len(nodes_by_id) == len(ui_wf["nodes"]) and len(nodes_by_id) >= 15
+
+    ui_types = set()
+    for n in ui_wf["nodes"]:
+        ntype = n["type"]
+        ui_types.add(ntype)
+        if ntype.startswith("MAINodes_"):
+            assert ntype in ktb.NODE_CLASS_MAPPINGS, f"Unregistered MAINodes type {ntype!r}"
+    assert {
+        "MAINodes_H3TextBrickCompile",
+        "MAINodes_H3SceneBankStore",
+        "MAINodes_H3TextBrickAssemble",
+        "MAINodes_H3RetconShear",
+        "MAINodes_H3DiTBrickKeystone",
+        "H3ClownKeyframe",
+        "GeiruKeystoneAttention",
+    }.issubset(ui_types)
+
+    # Validate every link points to real node/slot indices and matching socket types
+    link_ids = set()
+    ka_node_id = next(n["id"] for n in ui_wf["nodes"] if n["type"] == "GeiruKeystoneAttention")
+    dit_node_id = next(n["id"] for n in ui_wf["nodes"] if n["type"] == "MAINodes_H3DiTBrickKeystone")
+    assert nodes_by_id[dit_node_id]["widgets_values_named"]["block_mode"] == "top8_strided"
+    assert nodes_by_id[dit_node_id]["widgets_values_named"]["blocks"] == "16,20,24,28,32,36,40,44"
+    ka_to_dit_linked = False
+    for link in ui_wf["links"]:
+        lid, src_id, src_slot, dst_id, dst_slot, ltype = link
+        assert lid not in link_ids
+        link_ids.add(lid)
+        src_node = nodes_by_id[src_id]
+        dst_node = nodes_by_id[dst_id]
+        assert src_node["outputs"][src_slot]["type"] == ltype
+        assert lid in src_node["outputs"][src_slot]["links"]
+        assert dst_node["inputs"][dst_slot]["type"] == ltype
+        assert dst_node["inputs"][dst_slot]["link"] == lid
+        if src_id == ka_node_id and dst_id == dit_node_id and ltype == "MODEL":
+            ka_to_dit_linked = True
+    assert ka_to_dit_linked, "MAINodes_H3DiTBrickKeystone must wire AFTER GeiruKeystoneAttention!"
+
+    # 3. Zero private host-path, unrelated codename, or internal Table-NN jargon leaks
     forbidden_tokens = [
         "ban" + "tam",
         "/mnt/" + "weights",
         "/home/" + "user",
         "/" + "mnt/" + "work",
+        "table 81",
+        "table 82",
+        "table 90",
+        "table 91",
+        "table 92",
+        "table 95",
     ]
     files_to_scan = [
         REPO_ROOT / "kvdeck_text_bricks.py",
         REPO_ROOT / "docs" / "KVDECK_TEXT_BRICKS.md",
         REPO_ROOT / "examples" / "h3_kvdeck_text_bricks_storyboard_api.json",
+        REPO_ROOT / "examples" / "kvdeck_retconshear_world_workflow.json",
     ]
     for fpath in files_to_scan:
         low = fpath.read_text(encoding="utf-8").lower()

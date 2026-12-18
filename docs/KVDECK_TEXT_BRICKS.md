@@ -1,14 +1,14 @@
-# KVDeck Text Bricks for MiniMax-H3 (`Qwen3-VL-32B`)
+# KVDeck Text Bricks & RetconShear *(B10)* for MiniMax-H3 (`Qwen3-VL-32B`)
 
-Modular, cached KV-brick conditioning for MiniMax-H3 in **ComfyUI-MAINodes** — zero edits to ComfyUI core, zero model retraining, and zero pickle on disk.
+> **Status: Alpha (`kvdeck-text-bricks` v2)** — Guarded optional module in **ComfyUI-MAINodes** (zero edits to ComfyUI core, zero model retraining, zero pickle on disk). All node APIs and receipts below are verified against real MiniMax-H3 `Qwen3-VL-32B` + DiT runs and pure-CPU unit tests, while multi-room storyboard ergonomics continue to evolve.
 
-Instead of re-encoding your entire `[World] + [Cast] + [Location] + [Camera] + [Shot Action]` prompt (and reference blocks) from scratch every time you iterate on a shot or walk a character between sets, **KVDeck Text Bricks** compiles reusable prompt blocks into cached `KVDECK_TEXT_BRICK` objects (`.kvb.safetensors`), manages them on a **3-Lane Storyboard Memory Bus (`T0 / T1 / T2`)**, and stitches them cleanly with exact interleaved MRoPE key-rotation and rectangular causal masking.
+Instead of re-encoding your entire `[World] + [Cast] + [Location] + [Camera] + [Shot Action]` prompt (and reference blocks) from scratch every time you iterate on a shot or walk a character between sets, **KVDeck Text Bricks** compiles reusable prompt blocks into cached `KVDECK_TEXT_BRICK` objects (`.kvb.safetensors`), manages them on a **3-Lane Storyboard Memory Bus (`T0 / T1 / T2`)**, excises picked-up/deleted world props cleanly with **`RetconShear` *(B10)***, and stitches them with exact interleaved MRoPE key-rotation and chain-safe **`Top-8` DiT Dual-Keystone** weighting.
 
 ---
 
 ## 1. The 3-Lane Storyboard Memory Bus (`T0 / T1 / T2`)
 
-### Walkthrough: *"Room A -> Hallway B -> Back to Room A"* Without Background Drift
+### Walkthrough: *"Room A (Pickup Prop) -> Hallway B -> Return to Room A"* With Zero Ghost Respawns
 
 ```text
   Lane T0 (Pinned across all shots)
@@ -16,39 +16,44 @@ Instead of re-encoding your entire `[World] + [Cast] + [Location] + [Camera] + [
     └── [Cast Sheet .kvb]    (woman in burgundy coat, leather satchel, clear umbrella)
 
   Lane T1 (Named Location Bank — inactive sets yoinked cleanly to CPU RAM)
-    ├── "room_a"    -> [Room A Text Brick .kvb]    + optional Room A keyframe LATENT
-    └── "hallway_b" -> [Hallway B Text Brick .kvb] + optional Hallway B keyframe LATENT
+    ├── "room_a"    -> [RetconShear (B10) Post-Pickup Brick .kvb] + post-mutation exit LATENT (lat_post)
+    └── "hallway_b" -> [Hallway B Text Brick .kvb]                + optional Hallway B keyframe LATENT
 
   Lane T2 (Live per-shot suffix — encoded fresh every take)
-    └── [Shot Action] ("She pauses at the doorway, folds her umbrella, and turns toward the desk.")
+    └── [Shot Action] ("She steps back through the cedar doorway and looks across the clear desk.")
 ```
 
 1. **Compile once (`MAINodes_H3TextBrickCompile`):** Compile `[World]`, `[Cast]`, `[Room A]`, and `[Hallway B]` into `KVDECK_TEXT_BRICK` objects.
    - Standalone middle bricks (`[Room A]`, `[Hallway B]`) automatically compile with a short **`T0` sink primer** that is stripped cleanly on save — preventing secondary position-0 attention-sink explosion when mounted after `[World] + [Cast]`.
    - Store in **FP8 (`fp8_e4m3fn`)** (`27.5 MiB` per 256 tokens: `25.0 MiB` FP8 KV + `2.5 MiB` BF16 `H_50`) or **BF16** (`52.5 MiB` per 256 tokens), with pre-RoPE `k_raw` caching and an automatic RAM LRU cache.
-2. **Store & swap sets (`MAINodes_H3SceneBankStore`):**
+2. **Excise mutated props (`MAINodes_H3RetconShear` — `RetconShear` *(B10)*):** When a character picks up or removes a prop in Room A before leaving for Hallway B, pass the room prompt, `retconned_entities`, optional `added_entities`, `S1` `doorway_geometry`, and the pickup clip's `video_latent` through `MAINodes_H3RetconShear`:
+   - Strips tombstoned props via **true entity omission** (never injecting pink-elephant negative phrasing like `"no apple"` or `"without flask"`).
+   - Selects the **post-mutation exit anchor (`lat_post`, `exit_frame_index=-1`)** instead of naive `lat=0`, runs an eye-safe connected-component residual check, and emits a deterministic SHA-256 `retconshear_receipt` for `SceneBank`.
+3. **Store & swap sets (`MAINodes_H3SceneBankStore`):**
    - `action="pin_t0"` pins `[World]` and `[Cast]` into Lane `T0`.
-   - `action="store_location_t1"` stores `"room_a"` (plus an optional `location_latent` keyframe) in Lane `T1`.
+   - `action="store_location_t1"` stores `"room_a"`'s post-pickup brick alongside its `lat_post` exit anchor and `retconshear_receipt` in Lane `T1`.
    - When the character walks into `"hallway_b"`, `store_location_t1` automatically **yoinks `"room_a"` to CPU RAM** (`0` VRAM held by inactive sets).
-   - When the character walks **back into `"room_a"`**, `action="select_location"` (`slot_name="room_a"`) reloads the exact original `"room_a"` KV brick (and its saved `LATENT`) straight from RAM — **zero re-encode, zero background drift**.
-3. **Assemble conditioning (`MAINodes_H3TextBrickAssemble`):**
+   - When the character walks **back into `"room_a"`**, `action="select_location"` (`slot_name="room_a"`) reloads the exact post-pickup `"room_a"` brick and `lat_post` straight from RAM — **zero re-encode, zero background drift, zero ghost respawn**.
+4. **Assemble conditioning (`MAINodes_H3TextBrickAssemble`):**
    - Mounts `T0` + selected `T1` + optional `brick_1..4`, applies exact uniform-`Δ` interleaved MRoPE K-shift, runs only the live `T2` `[Shot Action]` suffix (plus optional `10%` CacheBlend boundary refresh in `mode2b_cacheblend_10pct`), and emits a standard ComfyUI `CONDITIONING` with exact concatenated `minimax_token_tags`, merged `minimax_refs`, and `kvdeck_brick_spans`.
-4. **Persist across restarts (`MAINodes_H3TextBrickSaveLoad`):**
+5. **Persist across restarts (`MAINodes_H3TextBrickSaveLoad`):**
    - Saves any Character, World, or Location brick as safe **`.kvb.safetensors` + `.kvb.json`** (zero pickle!) under `output/kvdeck_bricks/` (or a custom `cache_dir`).
 
 ---
 
-## 2. Live-Verified MiniMax-H3 `Qwen3-VL-32B` Benchmarks
+## 2. Live-Verified MiniMax-H3 `Qwen3-VL-32B` & DiT Receipts
 
-All numbers below were measured live on real **MiniMax-H3 `Qwen3-VL-32B NVFP4 AWQ` (50 layers) + MiniMax-H3 DiT + Pika Turbo LoRA** against a full single-pass Oracle (`tok(S0)+tok(S1)+tok(S2)+tok(S3) == tok(full)`, stock ComfyUI parity `cos=1.0000000`, `rel_L2=2e-7`):
+All numbers below were measured live on real **MiniMax-H3 `Qwen3-VL-32B NVFP4 AWQ` (50 layers) + MiniMax-H3 DiT** against a full single-pass Oracle (`tok(S0)+tok(S1)+tok(S2)+tok(S3) == tok(full)`, stock ComfyUI parity `cos=1.0000000`, `rel_L2=2e-7`):
 
-### Edit A — Trailing `S3` Shot-Action Iteration (`Mode 2A` Prefix Lock vs Full Oracle)
+### Headline Verified Gains
 
-| Metric | All Sections (`ALL`) | Edited Suffix (`S3`) | Timing & Speedup |
-|---|---:|---:|---|
-| **`H_50` Cosine Sim (mean)** | **`1.0000000`** | **`1.0000000`** | Oracle: `514.54 ms` (`250` tok) |
-| **`H_50` Rel L2 Error** | **`0.0000003`** | **`0.0000006`** | Mode 2A: `270.83 ms` (`49` tok) |
-| **Post-`TokenRefiner` Cos** | **`0.9999889`** | — | **Speedup: `1.90×`** (`80.4%` tokens skipped) |
+| Capability | Measured Result | Baseline / Reference |
+|---|---|---|
+| **Long-Context Brick Speedup (`4,096t` prompt)** | **`3.40×` faster** text-encoder prefill | Full single-pass `4,096t` Oracle (`1.00×`) |
+| **Edit A — Trailing `S3` Shot-Action Lock (`Mode 2A`)** | **`1.90×` faster**, **`H_50 cos = 1.0000000`**, `rel_L2 = 0.0000003` | `250t` full Oracle (`514.54 ms` -> `270.83 ms`, `80.4%` tokens skipped) |
+| **`RetconShear` *(B10)* Post-Pickup Exit Anchor (`lat_post`)** | **`-99.1%` ghost-prop respawn reduction** (`p = 0.000081`) | Naive pre-pickup `lat=0` anchor (`0%` reduction) |
+| **`Top-8` Strided DiT Dual-Keystone (`16,20,24,28,32,36,40,44`)** | **`1.14×–1.29×` DiT cost** (`1.71×` faster than All-50), **`100%` Room-A lock** | All-50 DiT Dual-Keystone (`2.81×` DiT cost) |
+| **Chain-Safe Additive DiT Keystone + `GeiruKeystoneAttention`** | Preserves **`13/13` `KA(20)` lighting blocks** (`9/13` disjoint + `4/13` additive compose) | Naive `attn.forward` overwrite (`-0.121` SSIM drop) |
 
 ### Edit B — Middle `S1` Wardrobe/Block Swap (`Δ=+8` tokens forcing real MRoPE shift on `S2`)
 
@@ -70,24 +75,42 @@ All numbers below were measured live on real **MiniMax-H3 `Qwen3-VL-32B NVFP4 AW
 
 | Mode | Best For | Fidelity |
 |---|---|---|
-| **`mode2a_prefix_lock`** | Exact trailing shot-action iteration (`T2` changes) or sequential parent-brick chains | Bit-exact (`H_50 cos = 1.0000000`, `1.90×` faster) |
+| **`mode2a_prefix_lock`** | Exact trailing shot-action iteration (`T2` changes) or sequential parent-brick chains | Bit-exact (`H_50 cos = 1.0000000`, `1.90×` faster at `250t`, **`3.40×`** at `4,096t`) |
 | **`mode2b_cacheblend_10pct`** | Mid-prompt swaps (`T1` location/wardrobe swaps with cross-references to `T0`) | `H_50 cos = 0.9936` (`-22.9%` rel-L2 vs 0%), `2.24×` faster |
 | **`mode1b_mid_swap_0pct`** | Fast preview swaps of decoupled bricks (`Lighting`, `Camera`, standalone sets) | `H_50 cos = 0.9890`, `2.42×` faster |
 
 ---
 
-## 3. Orthogonal `geiru_context_suite` Interoperability (`Dual-Keystone`)
+## 3. `RetconShear` *(B10)* — World-State Entity Excision & Zero-Ghost Gate
 
-MiniMax-H3 disables traditional `(word:1.4)` prompt weighting (`disable_weights=True`). **`MAINodes_H3DiTBrickKeystone`** gives you continuous per-brick semantic knobs (`weight` on each brick or `brick_weights_json={"cast": 1.6, "location": 0.7}`) without norm distortion:
+When a character picks up, moves, or removes a prop in Room A, leaves for Hallway B, and later returns to Room A, two failure modes cause **ghost respawns**:
 
-- **Pie-Preserving Multi-Brick Math:** Inside MiniMax-H3's joint self-attention blocks, `MAINodes_H3DiTBrickKeystone` reads `transformer_options["minimax_h3_layout"]` and re-splits **only** the total `"text"` attention probability mass $S_{\text{text}} = \sum_m p_m$ across the brick spans `B_1..B_M`:
-  $$p'_m = \frac{S_{\text{text}} \cdot w_m p_m}{\sum_k w_k p_k}, \qquad \text{out}' = \text{out} + \sum_{m=1}^{M} (p'_m - p_m)\, o_m$$
-- **Zero Conflict with Geiru Keystone:** `geiru_context_suite`'s `GeiruKeystoneAttention` operates strictly on `kind == "video"` rows (`keystone` vs `carried`). `MAINodes_H3DiTBrickKeystone` operates strictly on `kind == "text"` rows, uses a disjoint wrapper key (`mainodes_kvdeck_dit_brick_keystone`), chains `m.object_patches` cleanly, and leaves `video`, `audio`, and `ref_img` (`1 - S_text`) **bit-for-bit untouched**. Both nodes stack in either order!
-- **Co-Stored Visual Keyframes:** `MAINodes_H3SceneBankStore` stores each named location's `KVDECK_TEXT_BRICK` **alongside** its optional `location_latent` (`LATENT`) and `ref_metadata_json`, so returning to `"room_a"` hands both the text brick and the room's keyframe latent straight into your Geiru rolling-window chain.
+1. **Pink-Elephant Negative Prompting:** Writing `"no red apple"` or `"without the green flask"` in the return prompt actively boosts the visual token representation of the removed object inside `Qwen3-VL-32B` and MiniMax-H3 DiT.
+2. **Stale Pre-Mutation Visual Anchor (`lat=0`):** Saving frame 0 of the Room A shot into `SceneBank` / `Geiru Keystone` grafts a clean picture of the *still-present* prop onto every return shot.
+
+**`MAINodes_H3RetconShear`** (*`RetconShear` (B10)*) eliminates both causes in one node:
+
+- **True Entity Omission (Anti-Pink-Elephant):** Cleanly strips tombstoned prop clauses and list items from `room_prompt` without ever injecting negative presence phrases, while preserving Doorway-Framing Geometry (`S1`, via `doorway_geometry`) verbatim.
+- **Bidirectional `ADD -> DELETE` Lifecycle:** Pass newly placed props in `added_entities` and picked-up/deleted props in `retconned_entities`. If a previously added prop is later picked up and added to `retconned_entities`, the tombstone wins automatically so the prop is cleanly excised instead of re-appended.
+- **Post-Pickup Exit Anchor Selector (`select_exit_frame` -> `lat_post`):** Defaults to `exit_frame_index = -1` (the final post-mutation frame `lat_post`), cutting ghost prop respawns by **`-99.1%`** vs naive `lat=0` (`p = 0.000081`), and warns immediately if `exit_frame_index` resolves to `0` while entities are tombstoned.
+- **Eye-Safe Connected-Component Residual Gate (`verify_zero_residual`):** Filters isolated compression speckles (`< min_cluster_pixels`) and low-chroma shimmer while flagging any contiguous residual ghost cluster and embedding a deterministic SHA-256 `retconshear_receipt` into `ref_metadata_json` for `MAINodes_H3SceneBankStore`.
+- **`ContextNoise × KeystoneAttention` Cross-Room Safety Warning:** `GeiruKeystoneAttention` treats only held frames with `denoise_mask < 0.50` as donor frames. Pairing high-mask `Geiru Context Noise` (`mask >= 0.60`, or any `mask >= 0.50`) on cross-room returns excludes noisy held latents and halves the `KA` donor pool. `MAINodes_H3RetconShear` inspects both `video_latent["noise_mask"]` and `context_noise_strength` and emits a clear diagnostic warning whenever `effective_mask >= 0.50` on a cross-room return (recommended safe ceiling: `<= 0.45` or off).
 
 ---
 
-## 4. Part 2 — Local Prompt-Writer Incremental Card Patching
+## 4. Chain-Safe `Top-8` DiT Dual-Keystone (`geiru_context_suite` Interop)
+
+MiniMax-H3 disables traditional `(word:1.4)` prompt weighting (`disable_weights=True`). **`MAINodes_H3DiTBrickKeystone`** gives you continuous per-brick semantic knobs (`weight` on each brick or `brick_weights_json={"cast_protagonist": 1.25, "room_a_post_pickup": 1.15}`) without norm distortion:
+
+- **Pie-Preserving Multi-Brick Math:** Inside MiniMax-H3's joint self-attention blocks, `MAINodes_H3DiTBrickKeystone` reads `transformer_options["minimax_h3_layout"]` and re-splits **only** the total `"text"` attention probability mass $S_{\text{text}} = \sum_m p_m$ across the brick spans `B_1..B_M`:
+  $$p'_m = \frac{S_{\text{text}} \cdot w_m p_m}{\sum_k w_k p_k}, \qquad \Delta_{\text{text}} = \sum_{m=1}^{M} (p'_m - p_m)\, o_m$$
+- **Default `block_mode = "top8_strided"` (`16, 20, 24, 28, 32, 36, 40, 44`):** Cuts DiT overhead from **`2.81×`** (`all_50`) down to **`1.14×–1.29×`** (**`1.71×` faster** than All-50) while preserving **`9/13`** of `GeiruKeystoneAttention`'s lighting blocks completely untouched and maintaining **`100%` Room-A lock**. Also supports `"top16_strided"` (`14..44` stride 2), `"all_50"`, and `"custom"`.
+- **Chain-Safe Additive Composition (Zero `KA(20)` Overwrite):** Wire `MAINodes_H3DiTBrickKeystone` **after** `GeiruKeystoneAttention`. Because `"text"` key rows and `"video"` key rows are strictly disjoint, on any overlapping block (`{32, 36, 40, 44}` under `top8_strided`) `MAINodes_H3DiTBrickKeystone` executes the upstream `GeiruKeystoneAttention` forward intact (`y_prev = W_o(out_base + Δ_video) + b_o`) and adds ONLY the exact linear projection of the text delta (`+ W_o Δ_text`, without double-adding `out_proj.bias`), producing the mathematically exact joint attention output and eliminating the `-0.121` SSIM drop caused by naive `attn.forward` replacement.
+- **Co-Stored Visual Keyframes:** `MAINodes_H3SceneBankStore` stores each named location's `KVDECK_TEXT_BRICK` **alongside** its `lat_post` keyframe `LATENT` and `retconshear_receipt`, so returning to `"room_a"` hands both the clean text brick and the post-pickup exit frame straight into `H3ClownKeyframe` (`Geiru Keystone`).
+
+---
+
+## 5. Part 2 — Local Prompt-Writer Incremental Card Patching
 
 **`MAINodes_H3PromptCardPatcher`** bridges multi-shot prompt cards (`World`, `Cast`, `Wardrobe`, `Shot 1..N`) to any local OpenAI-compatible or `kvdeckd` prompt-writer server (`http://127.0.0.1:18740/v1/chat/completions`):
 
@@ -97,15 +120,21 @@ MiniMax-H3 disables traditional `(word:1.4)` prompt weighting (`disable_weights=
 
 ---
 
-## 5. Node Reference
+## 6. Node Reference
 
 | Node ID | Display Name | Purpose |
 |---|---|---|
 | `MAINodes_H3TextBrickCompile` | `H3 Text Brick Compile (KVDeck)` | Compile reusable text/ref blocks into cached `KVDECK_TEXT_BRICK` (FP8/BF16, `T0` primer stripping, pre-RoPE `k_raw`) |
-| `MAINodes_H3SceneBankStore` | `H3 Scene Bank Store (T0/T1 Bus)` | Pin `T0` Cast/World bricks and store/select/yoink `T1` named Location bricks + keyframe `LATENT` |
+| `MAINodes_H3SceneBankStore` | `H3 Scene Bank Store (T0/T1 Bus)` | Pin `T0` Cast/World bricks and store/select/yoink `T1` named Location bricks + keyframe `LATENT` + `retconshear_receipt` |
 | `MAINodes_H3TextBrickAssemble` | `H3 Text Brick Assemble (KVDeck)` | Stitch `T0` + `T1` + optional bricks + live `T2` `[Shot Action]` into MiniMax-H3 `CONDITIONING` |
 | `MAINodes_H3TextBrickSaveLoad` | `H3 Text Brick Save/Load (.kvb)` | Zero-pickle `.kvb.safetensors` + `.kvb.json` persistence |
-| `MAINodes_H3DiTBrickKeystone` | `H3 DiT Brick Keystone (Dual-Keystone)` | Pie-preserving DiT `"text"`-segment weight patcher (composable with `geiru_context_suite`) |
+| `MAINodes_H3DiTBrickKeystone` | `H3 DiT Brick Keystone (Dual-Keystone)` | Default `top8_strided` (`16,20,24,28,32,36,40,44`) chain-safe additive DiT `"text"`-segment weight patcher |
 | `MAINodes_H3PromptCardPatcher` | `H3 Prompt Card Patcher (Incremental)` | Local OpenAI-compatible / `kvdeckd` single-card incremental prompt-writer patcher |
+| `MAINodes_H3RetconShear` | `H3 RetconShear (B10 World-State Excision)` | True entity omission (anti-pink-elephant), `ADD -> DELETE` lifecycle, `lat_post` exit anchor, zero-residual gate, SHA-256 receipt, and `ContextNoise × KA` safety warning |
 
-See [examples/h3_kvdeck_text_bricks_storyboard_api.json](../examples/h3_kvdeck_text_bricks_storyboard_api.json) for a ready-to-import ComfyUI API workflow demonstrating `Compile -> SaveLoad -> SceneBank (Room A -> Hallway B -> Room A) -> Assemble -> DiTBrickKeystone`.
+---
+
+## 7. Ready-to-Import Example Workflows
+
+- **Drag-and-Drop ComfyUI UI Workflow (Full v2 Multi-Room Stack):** [examples/kvdeck_retconshear_world_workflow.json](../examples/kvdeck_retconshear_world_workflow.json) — complete **Geiru Context Suite + KVDeck SceneBank + `RetconShear` *(B10)* + Chain-Safe `Top-8` DiT Dual-Keystone** workflow.
+- **ComfyUI API Workflow:** [examples/h3_kvdeck_text_bricks_storyboard_api.json](../examples/h3_kvdeck_text_bricks_storyboard_api.json) — compact `Compile -> SaveLoad -> SceneBank (Room A -> Hallway B -> Room A) -> Assemble -> Top-8 DiTBrickKeystone` API graph.

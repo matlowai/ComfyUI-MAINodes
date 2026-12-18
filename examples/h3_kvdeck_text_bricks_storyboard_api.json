@@ -204,7 +204,8 @@
         0
       ],
       "strength": 1.0,
-      "blocks": "0-49",
+      "block_mode": "top8_strided",
+      "blocks": "16,20,24,28,32,36,40,44",
       "brick_weights_json": "{\"cast_protagonist\": 1.25, \"room_a_study\": 1.1}"
     }
   }

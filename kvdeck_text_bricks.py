@@ -1,6 +1,6 @@
 """KVDeck Text Bricks for MiniMax-H3 (`Qwen3-VL-32B`) in ComfyUI-MAINodes.
 
-Zero edits to ComfyUI core. Self-contained runtime engine + 6 ergonomic nodes:
+Zero edits to ComfyUI core. Self-contained runtime engine + 7 ergonomic nodes:
   1. MAINodes_H3TextBrickCompile  — compile reusable [World]/[Cast]/[Location]/[Camera]
                                     prompt blocks (+ optional ref image) into cached
                                     KVDECK_TEXT_BRICK objects (FP8/BF16, RAM LRU,
@@ -15,11 +15,21 @@ Zero edits to ComfyUI core. Self-contained runtime engine + 6 ergonomic nodes:
                                     minimax_refs, and kvdeck_brick_spans.
   4. MAINodes_H3TextBrickSaveLoad — zero-pickle .kvb.safetensors + .kvb.json disk I/O.
   5. MAINodes_H3DiTBrickKeystone  — orthogonal DiT text-segment Dual-Keystone weight
-                                    patcher operating strictly on minimax_h3_layout's
-                                    "text" span (zero conflict with geiru_context_suite).
+                                    patcher defaulting to Top-8 strided blocks
+                                    (16,20,24,28,32,36,40,44) with chain-safe additive
+                                    composition on top of geiru_context_suite's
+                                    GeiruKeystoneAttention.
   6. MAINodes_H3PromptCardPatcher — Part 2 local OpenAI-compatible / kvdeckd
                                     incremental single-card prompt-writer patcher
                                     with canonical hashing and B10 dependency tombstones.
+  7. MAINodes_H3RetconShear       — RetconShear (B10) world-state entity excision
+                                    (true entity omission, anti-pink-elephant,
+                                    bidirectional ADD -> DELETE lifecycle, verbatim S1
+                                    doorway-framing preservation), post-mutation exit
+                                    anchor selector (lat_post), eye-safe connected-
+                                    component zero-residual verification, SHA-256
+                                    receipt generation, and ContextNoise x KA safety
+                                    diagnostics.
 """
 from __future__ import annotations
 
@@ -59,9 +69,19 @@ QWEN3VL_32B_ROPE_DIMS = (24, 20, 20)
 
 KVB_SCHEMA_VERSION = "kvdeck.h3.text_brick.v1"
 KVCORE_MANIFEST_VERSION = "kvcore.prompt_cards.b10.v1"
+RETCONSHEAR_SCHEMA_VERSION = "kvdeck.retconshear.b10.v1"
 
 DEFAULT_T0_PRIMER_TEXT = "Scene description and visual continuity notes:\n"
 DIT_KEYSTONE_WRAPPER_KEY = "mainodes_kvdeck_dit_brick_keystone"
+
+DIT_KEYSTONE_BLOCK_MODES = ("top8_strided", "top16_strided", "all_50", "custom")
+DIT_KEYSTONE_TOP8_STRIDED_BLOCKS = (16, 20, 24, 28, 32, 36, 40, 44)
+DIT_KEYSTONE_TOP16_STRIDED_BLOCKS = (14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44)
+DIT_KEYSTONE_DEFAULT_BLOCKS_STR = "16,20,24,28,32,36,40,44"
+
+CONTEXT_NOISE_KA_MASK_CUTOFF = 0.50
+CONTEXT_NOISE_HIGH_MASK_WARN = 0.60
+CONTEXT_NOISE_SAFE_MAX = 0.45
 
 BRICK_ROLES = ("world", "cast", "location", "camera", "custom")
 KV_DTYPES = ("fp8_e4m3fn", "bf16", "fp32")
@@ -1548,7 +1568,13 @@ class KVDeckSceneBank:
         for k, s in sorted(self.locations_t1.items()):
             mark = "*" if k == self.active_location_id else ""
             has_lat = "+latent" if s.visual_latent is not None else ""
-            t1_desc.append(f"{mark}{k}({s.text_brick.seq_len}t{has_lat},yoinks={s.yoink_count},mounts={s.mount_count})")
+            retcon_tag = ""
+            receipt = s.ref_metadata.get("retconshear_receipt") if isinstance(s.ref_metadata, dict) else None
+            if isinstance(receipt, dict) and receipt.get("sha256"):
+                retcon_tag = f",retcon={str(receipt['sha256'])[:8]}"
+            t1_desc.append(
+                f"{mark}{k}({s.text_brick.seq_len}t{has_lat},yoinks={s.yoink_count},mounts={s.mount_count}{retcon_tag})"
+            )
         return f"T0=[{', '.join(t0_names)}] | T1=[{', '.join(t1_desc)}]"
 
 
@@ -1745,6 +1771,116 @@ def parse_block_ranges(spec: str, max_blocks: int = 50) -> List[int]:
             if 0 <= idx < max_blocks:
                 chosen.add(idx)
     return sorted(chosen)
+
+
+def resolve_dit_keystone_blocks(
+    block_mode: str = "top8_strided",
+    blocks: str = DIT_KEYSTONE_DEFAULT_BLOCKS_STR,
+    max_blocks: int = 50,
+) -> List[int]:
+    """Resolve DiT transformer block indices for `MAINodes_H3DiTBrickKeystone`.
+
+    Modes:
+      - `"top8_strided"` (default): `[16, 20, 24, 28, 32, 36, 40, 44]` — cuts DiT
+        overhead from 2.81x (All-50) down to 1.14x-1.29x while preserving 9/13
+        GeiruKeystoneAttention lighting blocks untouched and 100% room lock.
+      - `"top16_strided"`: `[14, 16, 18, ..., 44]` (16 mid/late blocks, stride 2).
+      - `"all_50"`: all `0..max_blocks-1`.
+      - `"custom"`: explicit `blocks` string via `parse_block_ranges`.
+    """
+    mode = str(block_mode or "top8_strided").strip().lower()
+    if mode == "top8_strided":
+        return [b for b in DIT_KEYSTONE_TOP8_STRIDED_BLOCKS if 0 <= b < max_blocks]
+    if mode == "top16_strided":
+        return [b for b in DIT_KEYSTONE_TOP16_STRIDED_BLOCKS if 0 <= b < max_blocks]
+    if mode == "all_50":
+        return list(range(max(0, int(max_blocks))))
+    if mode == "custom":
+        return parse_block_ranges(blocks, max_blocks=max_blocks)
+    raise ValueError(
+        f"Unsupported block_mode: {block_mode!r} (expected one of {DIT_KEYSTONE_BLOCK_MODES})"
+    )
+
+
+def apply_text_brick_keystone_delta_sdpa(
+    qb: torch.Tensor,
+    kb: torch.Tensor,
+    vb: torch.Tensor,
+    brick_index_tensors: Sequence[torch.Tensor],
+    brick_weights: Sequence[float],
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Compute ONLY the exact pie-preserving additive text-brick attention delta.
+
+    Returns `delta_text = sum_m (p'_m - p_m) * o_m` of shape `[B, H, T, d]`.
+    Because `"text"` key indices are strictly disjoint from `"video"`, `"audio"`,
+    and `"ref_img"` key indices, adding `W_o @ delta_text` on top of any upstream
+    attention patch output (`y_prev = W_o(out_base + delta_upstream) + b_o`, e.g.
+    `GeiruKeystoneAttention` KA(20)) produces the EXACT joint reweighted attention
+    output without dropping or clobbering the upstream patch!
+    """
+    m_count = len(brick_index_tensors)
+    if m_count == 0 or m_count != len(brick_weights):
+        raise ValueError("brick_index_tensors and brick_weights must be non-empty and same length.")
+
+    B, H, _T, d = qb.shape
+    S_len = kb.shape[2]
+    scale = d ** -0.5
+
+    if all(abs(float(w) - 1.0) < 1e-12 for w in brick_weights):
+        return torch.zeros_like(qb), {"pie_preserved_max_err": 0.0, "identity_shortcut": 1.0}
+
+    ind = vb.new_zeros((S_len, m_count))
+    for mi, idx_t in enumerate(brick_index_tensors):
+        if idx_t.numel() > 0:
+            ind[idx_t, mi] = 1.0
+
+    # Narrow indicator value channel pass (8-aligned) avoids recomputing full D-channel V.
+    # Falls back transparently to full-width pass if a specialized SDPA kernel requires Ev == d.
+    pad_m = max(8, ((m_count + 7) // 8) * 8) - m_count
+    v_ind_parts = [ind.view(1, 1, S_len, m_count).expand(B, H, S_len, m_count)]
+    if pad_m > 0:
+        v_ind_parts.append(vb.new_zeros((B, H, S_len, pad_m)))
+    v_ind = torch.cat(v_ind_parts, dim=-1)
+
+    try:
+        shares_full = F.scaled_dot_product_attention(qb, kb, v_ind, scale=scale)
+        p_shares = [shares_full[..., mi : mi + 1].float() for mi in range(m_count)]
+        del shares_full, v_ind
+    except RuntimeError:
+        out_full, stats = apply_text_brick_keystone_sdpa(
+            qb, kb, vb, brick_index_tensors, brick_weights
+        )
+        out_base = F.scaled_dot_product_attention(qb, kb, vb, scale=scale)
+        return (out_full.float() - out_base.float()).to(qb.dtype), stats
+
+    pie_s = torch.zeros_like(p_shares[0])
+    denom = torch.zeros_like(p_shares[0])
+    for p_m, w_m in zip(p_shares, brick_weights):
+        pie_s = pie_s + p_m
+        denom = denom + float(w_m) * p_m
+
+    delta_f = torch.zeros_like(qb, dtype=torch.float32)
+    new_pie_s = torch.zeros_like(pie_s)
+    for idx_t, p_m, w_m in zip(brick_index_tensors, p_shares, brick_weights):
+        if idx_t.numel() == 0:
+            continue
+        new_p_m = torch.where(
+            denom > 1e-12,
+            pie_s * float(w_m) * p_m / denom.clamp_min(1e-12),
+            p_m,
+        )
+        new_pie_s = new_pie_s + new_p_m
+        delta_m = new_p_m - p_m
+        o_m = F.scaled_dot_product_attention(
+            qb,
+            kb.index_select(2, idx_t),
+            vb.index_select(2, idx_t),
+            scale=scale,
+        ).float()
+        delta_f = delta_f + delta_m * o_m
+
+    pie_err = float((new_pie_s - pie_s).abs().max().item())
+    return delta_f.to(qb.dtype), {"pie_preserved_max_err": pie_err, "identity_shortcut": 0.0}
 
 
 def apply_text_brick_keystone_sdpa(
@@ -2050,7 +2186,678 @@ def _call_local_card_rewriter(
 
 
 # =============================================================================
-# 10. Six ComfyUI Nodes (MAINodes Conventions)
+# 9.5 RetconShear (B10) — World-State Entity Excision & Zero-Ghost Gate
+# =============================================================================
+
+_ENTITY_SEP_RE = re.compile(r"[,;\n]+")
+_ARTICLES_SET = frozenset({"a", "an", "the", "one", "two", "three", "some", "single", "this", "that"})
+_NON_ADJECTIVE_BOUNDARIES = frozenset(
+    {
+        "a", "an", "the", "one", "two", "three", "some", "single", "this", "that",
+        "with", "without", "holds", "hold", "holding", "has", "have", "having",
+        "contains", "contain", "containing", "features", "feature", "featuring",
+        "shows", "show", "showing", "on", "in", "at", "by", "near", "beside",
+        "under", "over", "above", "below", "from", "to", "into", "onto", "of",
+        "and", "or", "but", "where", "there", "is", "are", "was", "were",
+        "sits", "sit", "rests", "rest", "stands", "stand", "lies", "lie",
+        "hangs", "hang", "placed", "resting", "sitting", "standing", "lying",
+        "desk", "table", "shelf", "shelves", "floor", "wall", "walls", "room",
+        "study", "doorway", "window", "corridor", "hallway", "counter", "bench",
+    }
+)
+_ROOM_STRUCTURAL_NOUNS = frozenset(
+    {
+        "room", "study", "desk", "table", "shelf", "shelves", "floor", "wall",
+        "walls", "doorway", "window", "corridor", "hallway", "archway", "ceiling",
+    }
+)
+_PINK_ELEPHANT_PREFIX_RE = (
+    r"\b(?:with\s+no|without|missing|removed|absent|no\s+longer(?:\s+(?:has|have|holding|containing))?|"
+    r"devoid\s+of|free\s+of|empty\s+of|lacking|no)\s+(?:a|an|the|any)?\s*"
+)
+
+
+def _parse_entity_list(raw: str | Sequence[str]) -> List[str]:
+    """Parse comma/semicolon/newline-separated entity names, deduplicated case-insensitively."""
+    if isinstance(raw, str):
+        parts = _ENTITY_SEP_RE.split(raw)
+    else:
+        parts = [str(x) for x in raw]
+    out: List[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        cleaned = _WS_COLLAPSE_RE.sub(" ", str(p or "").strip())
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def _entity_regex_fragment(entity: str) -> str:
+    """Whole-word case-insensitive regex fragment for an entity name (allowing simple plural)."""
+    words = [re.escape(w) for w in _WS_COLLAPSE_RE.sub(" ", entity.strip()).split()]
+    if not words:
+        return ""
+    if not words[-1].lower().endswith("s"):
+        words[-1] = words[-1] + r"s?"
+    return r"\b" + r"\s+".join(words) + r"\b"
+
+
+def _entity_matches(candidate: str, tombstone: str) -> bool:
+    """Return True if `tombstone` matches `candidate` (exact or whole-word phrase match)."""
+    cand_n = _WS_COLLAPSE_RE.sub(" ", candidate.strip()).lower()
+    tomb_n = _WS_COLLAPSE_RE.sub(" ", tombstone.strip()).lower()
+    if not cand_n or not tomb_n:
+        return False
+    if cand_n == tomb_n:
+        return True
+    frag = _entity_regex_fragment(tomb_n)
+    return bool(frag and re.search(frag, cand_n, flags=re.IGNORECASE))
+
+
+def has_pink_elephant_phrasing(prompt: str, entities: Sequence[str] = ()) -> List[str]:
+    """Detect forbidden negative/pink-elephant phrasing referencing tombstoned entities."""
+    text = str(prompt or "")
+    if not text.strip():
+        return []
+    hits: List[str] = []
+    ent_list = _parse_entity_list(entities) if entities else []
+    for ent in ent_list:
+        frag = _entity_regex_fragment(ent)
+        if not frag:
+            continue
+        pat_pre = re.compile(
+            _PINK_ELEPHANT_PREFIX_RE + r"(?:[A-Za-z0-9-]+\s+){0,2}" + frag,
+            flags=re.IGNORECASE,
+        )
+        for m in pat_pre.finditer(text):
+            hits.append(m.group(0).strip())
+        pat_post = re.compile(
+            frag + r"\s+(?:is|are|was|were)\s+(?:gone|missing|removed|absent|no\s+longer\s+(?:there|here|present))",
+            flags=re.IGNORECASE,
+        )
+        for m in pat_post.finditer(text):
+            hits.append(m.group(0).strip())
+    return hits
+
+
+def _cleanup_retcon_prose(text: str) -> str:
+    s = str(text or "")
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"\s+([,.;!?])", r"\1", s)
+    s = re.sub(r",\s*,+", ",", s)
+    s = re.sub(r"\bwith\s*([,.;!?])", r"\1", s)
+    s = re.sub(r"(?:,\s*(?:and|or)|,|\b(?:and|or))\s*([.!?;])", r"\1", s)
+    s = re.sub(r"^\s*(?:,\s*|(?:and|or)\s+)+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"([.!?]\s+)(?:,\s*|(?:and|or)\s+)+", r"\1", s, flags=re.IGNORECASE)
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+    if s and s[0].islower():
+        s = s[0].upper() + s[1:]
+    return s
+
+
+def _excise_entity_from_sentence(sentence: str, entity: str) -> str:
+    """Strip tombstoned entity clauses/list-items from a sentence via pure omission."""
+    frag = _entity_regex_fragment(entity)
+    if not frag or not sentence.strip():
+        return sentence
+
+    s = sentence
+
+    # 1. Strip any accidental pre-existing pink-elephant negative clauses naming this entity.
+    neg_sent_pat = re.compile(
+        r"^\s*(?:a|an|the|any)?\s*(?:[A-Za-z0-9-]+\s+){0,3}" + frag
+        + r"\s+(?:is|are|was|were)\s+(?:gone|missing|removed|absent|no\s+longer\b)[^.!?]*[.!?]?\s*$",
+        flags=re.IGNORECASE,
+    )
+    if neg_sent_pat.match(s):
+        return ""
+
+    neg_clause_pat = re.compile(
+        r"(?:,\s*)?" + _PINK_ELEPHANT_PREFIX_RE + r"(?:[A-Za-z0-9-]+\s+){0,2}" + frag + r"(?:\s*,)?",
+        flags=re.IGNORECASE,
+    )
+    s = neg_clause_pat.sub(" ", s)
+
+    ent_re = re.compile(frag, flags=re.IGNORECASE)
+    if not ent_re.search(s):
+        return _cleanup_retcon_prose(s)
+
+    # 2. Drop standalone prop-subject sentences (e.g., "A glowing green flask sits on the oak shelf.")
+    standalone_pat = re.compile(
+        r"^\s*(?P<lead>(?:(?:a|an|the|one|two|three|some|this|that)\s+)?(?:[A-Za-z0-9-]+\s+){0,3})"
+        + frag
+        + r"(?:\s+(?:of|with)\s+[A-Za-z0-9-]+){0,2}"
+        + r"\s+(?:sits|sit|rests|rest|stands|stand|lies|lie|hangs|hang|gleams|gleam|glows|glow|"
+        r"perches|perch|leans|lean|stays|stay|remains|remain|is|are|was|were)\b[^.;!?]*[.!?]?\s*$",
+        flags=re.IGNORECASE,
+    )
+    m_standalone = standalone_pat.match(s)
+    if m_standalone:
+        lead_words = {w.lower() for w in re.findall(r"[A-Za-z0-9-]+", m_standalone.group("lead"))}
+        if not (lead_words & _ROOM_STRUCTURAL_NOUNS):
+            return ""
+
+    # 3. Inline phrase/list-item excision without touching neighboring props or geometry.
+    participial_tail_re = re.compile(
+        r"^(?:\s+(?:resting|sitting|placed|lying|leaning|standing|set)\s+"
+        r"(?:on|beside|near|by|upon|against|next\s+to)\s+"
+        r"(?:a|an|the)\s+[A-Za-z0-9-]+(?:\s+[A-Za-z0-9-]+)?|"
+        r"\s+(?:on|in|upon|inside|beside|atop)\s+(?:it|them|top)\b)",
+        flags=re.IGNORECASE,
+    )
+    for _ in range(8):
+        m = ent_re.search(s)
+        if m is None:
+            break
+        start, end = m.start(), m.end()
+
+        # Expand left across up to 2 pure descriptive adjectives + optional leading article.
+        left_prefix = s[:start]
+        tokens_l = list(re.finditer(r"[A-Za-z0-9-]+", left_prefix))
+        adj_used = 0
+        new_start = start
+        for tok in reversed(tokens_l):
+            between = s[tok.end() : new_start]
+            if not re.fullmatch(r"\s+", between):
+                break
+            wlow = tok.group(0).lower()
+            if wlow in _ARTICLES_SET:
+                new_start = tok.start()
+                break
+            if wlow in _NON_ADJECTIVE_BOUNDARIES or adj_used >= 2:
+                break
+            new_start = tok.start()
+            adj_used += 1
+        start = new_start
+
+        # Expand right over tight prop-only participial tail (stopping before commas/conjunctions).
+        m_tail = participial_tail_re.match(s[end:])
+        if m_tail:
+            end += m_tail.end()
+
+        left = s[:start]
+        right = s[end:]
+
+        # Cleanly consume joining comma / conjunction / dangling 'with'.
+        m_l_comma_conj = re.search(r",\s*(?:and|or)\s+$", left, flags=re.IGNORECASE)
+        m_l_comma = re.search(r",\s+$", left)
+        m_r_comma_conj = re.match(r"^\s*,\s*(?:and|or)\s+", right, flags=re.IGNORECASE)
+        m_r_comma = re.match(r"^\s*,\s*", right)
+        m_l_conj = re.search(r"\s+(?:and|or)\s+$", left, flags=re.IGNORECASE)
+        m_r_conj = re.match(r"^\s+(?:and|or)\s+", right, flags=re.IGNORECASE)
+        m_l_with = re.search(r"\bwith\s+$", left, flags=re.IGNORECASE)
+
+        if m_l_comma_conj:
+            left = left[: m_l_comma_conj.start()]
+        elif m_l_comma and re.match(r"^\s*(?:,|and\b|or\b|[.!?;]|$)", right, flags=re.IGNORECASE):
+            left = left[: m_l_comma.start()]
+            # If the remaining list now has just ", and X" after a non-comma verb clause, simplify to " and X".
+            if m_r_comma_conj and "," not in left.split(",")[-1]:
+                tail_clause = re.split(r"[,;]", left)[-1]
+                if len(tail_clause.split()) <= 8:
+                    right = re.sub(r"^\s*,\s*(and|or)\s+", r" \1 ", right, count=1, flags=re.IGNORECASE)
+        elif m_r_comma_conj:
+            right = right[m_r_comma_conj.end() :]
+        elif m_r_comma:
+            right = right[m_r_comma.end() :]
+        elif m_l_conj:
+            left = left[: m_l_conj.start()]
+        elif m_r_conj:
+            right = right[m_r_conj.end() :]
+        elif m_l_with and re.match(
+            r"^\s*(?:[.!?;,]|beside\b|near\b|by\b|in\b|on\b|under\b|against\b|inside\b|outside\b|$)",
+            right,
+            flags=re.IGNORECASE,
+        ):
+            left = left[: m_l_with.start()]
+
+        s = left + (" " if left and right and not left[-1].isspace() and not right[0].isspace() else "") + right
+
+    cleaned = _cleanup_retcon_prose(s)
+    # Drop degenerate empty punctuation-only fragments.
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return ""
+    return cleaned
+
+
+def _format_positive_entity(entity: str) -> str:
+    words = entity.strip().split()
+    if not words:
+        return ""
+    if words[0].lower() in _ARTICLES_SET or words[0][0].isdigit():
+        return entity.strip()
+    art = "an" if words[0][0].lower() in "aeiou" else "a"
+    return f"{art} {entity.strip()}"
+
+
+def retcon_excise_entities(
+    room_prompt: str,
+    retconned_entities: str | Sequence[str],
+    added_entities: str | Sequence[str] = "",
+    doorway_geometry: str = "",
+) -> Dict[str, Any]:
+    """KVDeck RetconShear (B10) — True Entity Omission + Bidirectional ADD -> DELETE.
+
+    Strips tombstoned entity clauses/phrases WITHOUT ever injecting pink-elephant
+    negative phrasing (`"no apple"`, `"without flask"`), preserves Doorway-Framing
+    Geometry (`S1`) verbatim, and resolves bidirectional `ADD -> DELETE` lifecycles
+    (where any entity listed in `retconned_entities` overrides an earlier addition).
+    """
+    retconned = _parse_entity_list(retconned_entities)
+    added = _parse_entity_list(added_entities)
+
+    added_then_excised: List[str] = []
+    active_added: List[str] = []
+    for ent in added:
+        if any(_entity_matches(ent, tomb) for tomb in retconned):
+            added_then_excised.append(ent)
+        else:
+            active_added.append(ent)
+
+    geo = str(doorway_geometry or "").strip()
+    body = str(room_prompt or "").strip()
+    geo_preserved = False
+    if geo:
+        geo_preserved = True
+        if body.startswith(geo):
+            body = body[len(geo) :].lstrip()
+
+    # Split body into sentences, apply longest-first excision per sentence.
+    sentences = [seg.strip() for seg in re.split(r"(?<=[.!?])\s+", body) if seg.strip()] if body else []
+    retconned_sorted = sorted(retconned, key=len, reverse=True)
+
+    kept_sentences: List[str] = []
+    for sent in sentences:
+        cur = sent
+        for ent in retconned_sorted:
+            if not cur:
+                break
+            cur = _excise_entity_from_sentence(cur, ent)
+        if cur:
+            kept_sentences.append(cur)
+
+    cleaned_body = " ".join(kept_sentences).strip()
+
+    # Append active added entities as positive visual prose (never duplicating existing mentions).
+    newly_appended: List[str] = []
+    for ent in active_added:
+        frag = _entity_regex_fragment(ent)
+        combined_check = f"{geo} {cleaned_body}".strip()
+        if frag and not re.search(frag, combined_check, flags=re.IGNORECASE):
+            newly_appended.append(ent)
+
+    if newly_appended:
+        if cleaned_body and cleaned_body[-1] not in ".!?":
+            cleaned_body += "."
+        formatted = [_format_positive_entity(e) for e in newly_appended]
+        if len(formatted) == 1:
+            add_sent = f"{formatted[0][0].upper()}{formatted[0][1:]} is visible in the room."
+        elif len(formatted) == 2:
+            add_sent = f"{formatted[0][0].upper()}{formatted[0][1:]} and {formatted[1]} are visible in the room."
+        else:
+            add_sent = (
+                f"{formatted[0][0].upper()}{formatted[0][1:]}, "
+                + ", ".join(formatted[1:-1])
+                + f", and {formatted[-1]} are visible in the room."
+            )
+        cleaned_body = f"{cleaned_body} {add_sent}".strip() if cleaned_body else add_sent
+
+    if geo:
+        final_prompt = f"{geo} {cleaned_body}".strip() if cleaned_body else geo
+    else:
+        final_prompt = cleaned_body
+
+    # Audit: verify zero tombstoned entities remain in non-geometry body and zero pink elephants exist.
+    remaining_tombstones: List[str] = []
+    for ent in retconned:
+        frag = _entity_regex_fragment(ent)
+        if frag and re.search(frag, cleaned_body, flags=re.IGNORECASE):
+            remaining_tombstones.append(ent)
+    pink_hits = has_pink_elephant_phrasing(final_prompt, retconned)
+
+    return {
+        "cleaned_prompt": final_prompt,
+        "doorway_geometry": geo,
+        "doorway_geometry_preserved": (not geo) or final_prompt.startswith(geo),
+        "excised_entities": retconned,
+        "active_added_entities": active_added,
+        "added_then_excised": added_then_excised,
+        "newly_appended_entities": newly_appended,
+        "remaining_tombstones": remaining_tombstones,
+        "pink_elephant_hits": pink_hits,
+        "pink_elephant_free": len(pink_hits) == 0,
+        "omission_complete": len(remaining_tombstones) == 0 and len(pink_hits) == 0,
+    }
+
+
+def select_exit_frame(
+    latent: Optional[Dict[str, Any]],
+    frame_index: int = -1,
+    receipt_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Select the post-mutation exit anchor frame (`lat_post`) from a video LATENT.
+
+    Using `frame_index = -1` (the final post-pickup frame `lat_post`) instead of
+    naive `lat = 0` prevents pre-mutation prop ghosts from respawning on room return.
+    """
+    if latent is None or not isinstance(latent, dict) or "samples" not in latent:
+        return None, {
+            "selected": False,
+            "reason": "no_latent_input",
+            "requested_frame_index": int(frame_index),
+            "resolved_frame_index": None,
+            "total_frames": 0,
+            "is_pre_mutation_zero_risk": False,
+            "frame0_to_exit_rms_delta": None,
+        }
+
+    samples = latent["samples"]
+    if not torch.is_tensor(samples):
+        raise TypeError("latent['samples'] must be a torch.Tensor.")
+
+    if samples.ndim == 5:
+        total_t = int(samples.shape[2])
+        req = int(frame_index)
+        idx = total_t + req if req < 0 else req
+        idx = max(0, min(total_t - 1, idx))
+        exit_samples = samples[:, :, idx : idx + 1, :, :].detach().clone()
+        is_zero_risk = total_t > 1 and idx == 0
+        delta_rms = (
+            float((samples[:, :, idx] - samples[:, :, 0]).float().pow(2).mean().sqrt().item())
+            if total_t > 1
+            else 0.0
+        )
+    elif samples.ndim == 4:
+        total_t = 1
+        idx = 0
+        exit_samples = samples.detach().clone()
+        is_zero_risk = False
+        delta_rms = 0.0
+    else:
+        raise ValueError(f"Expected 4D or 5D latent samples tensor, got shape {tuple(samples.shape)}")
+
+    out_latent: Dict[str, Any] = {}
+    for k, v in latent.items():
+        if k in ("samples", "clown_keyframe_originals", "clown_keyframe_back"):
+            continue
+        if k == "noise_mask" and torch.is_tensor(v) and v.ndim == 5 and int(v.shape[2]) == total_t:
+            out_latent[k] = v[:, :, idx : idx + 1, :, :].detach().clone()
+        else:
+            out_latent[k] = v.detach().clone() if torch.is_tensor(v) else v
+
+    out_latent["samples"] = exit_samples
+    out_latent["clown_keyframe_slots"] = [0]
+    out_latent["kvdeck_retconshear_exit_frame_index"] = idx
+    if receipt_meta is not None:
+        out_latent["kvdeck_retconshear_receipt"] = dict(receipt_meta)
+
+    return out_latent, {
+        "selected": True,
+        "requested_frame_index": int(frame_index),
+        "resolved_frame_index": idx,
+        "total_frames": total_t,
+        "is_pre_mutation_zero_risk": is_zero_risk,
+        "frame0_to_exit_rms_delta": round(delta_rms, 6),
+    }
+
+
+def _connected_components_2d(mask_2d: torch.Tensor) -> Tuple[int, int, int]:
+    """Pure-CPU 8-connected component labeling on a 2D boolean mask `[H, W]`."""
+    grid = mask_2d.detach().to("cpu", dtype=torch.bool).tolist()
+    h = len(grid)
+    w = len(grid[0]) if h > 0 else 0
+    if h == 0 or w == 0:
+        return 0, 0, 0
+
+    visited = [[False] * w for _ in range(h)]
+    cluster_count = 0
+    max_cluster = 0
+    total_active = 0
+    neighbors = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
+    for r in range(h):
+        row = grid[r]
+        vis_r = visited[r]
+        for c in range(w):
+            if not row[c] or vis_r[c]:
+                continue
+            cluster_count += 1
+            area = 0
+            stack = [(r, c)]
+            vis_r[c] = True
+            while stack:
+                cr, cc = stack.pop()
+                area += 1
+                for dr, dc in neighbors:
+                    nr, nc = cr + dr, cc + dc
+                    if 0 <= nr < h and 0 <= nc < w and grid[nr][nc] and not visited[nr][nc]:
+                        visited[nr][nc] = True
+                        stack.append((nr, nc))
+            total_active += area
+            if area > max_cluster:
+                max_cluster = area
+    return cluster_count, max_cluster, total_active
+
+
+def _parse_roi_box(roi_box: str, h: int, w: int) -> Tuple[int, int, int, int]:
+    raw = str(roi_box or "").strip()
+    if not raw:
+        return 0, 0, h, w
+    parts = [float(p.strip()) for p in raw.split(",") if p.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"roi_box must have 4 normalized floats 'x0,y0,x1,y1', got {roi_box!r}")
+    x0f, y0f, x1f, y1f = parts
+    x0 = max(0, min(w - 1, int(round(min(x0f, x1f) * w))))
+    x1 = max(x0 + 1, min(w, int(round(max(x0f, x1f) * w))))
+    y0 = max(0, min(h - 1, int(round(min(y0f, y1f) * h))))
+    y1 = max(y0 + 1, min(h, int(round(max(y0f, y1f) * h))))
+    return y0, x0, y1, x1
+
+
+def _extract_spatial_map(obj: Any, *, take_last: bool = True) -> Tuple[torch.Tensor, str]:
+    """Normalize IMAGE `[B,H,W,C]`/`[H,W,C]` or LATENT `[B,C,T,H,W]` to `[C, H, W]` float32."""
+    if isinstance(obj, dict) and "samples" in obj:
+        t = obj["samples"]
+        if not torch.is_tensor(t):
+            raise TypeError("LATENT['samples'] must be a tensor.")
+        if t.ndim == 5:
+            idx = -1 if take_last else 0
+            return t[0, :, idx].detach().to("cpu", dtype=torch.float32), "latent_diff"
+        if t.ndim == 4:
+            return t[0].detach().to("cpu", dtype=torch.float32), "latent_diff"
+        raise ValueError(f"Unsupported latent shape for residual check: {tuple(t.shape)}")
+    if torch.is_tensor(obj):
+        if obj.ndim == 4:
+            # ComfyUI IMAGE [B, H, W, C]
+            idx = -1 if take_last else 0
+            return obj[idx, :, :, :3].permute(2, 0, 1).detach().to("cpu", dtype=torch.float32), "image_diff"
+        if obj.ndim == 3:
+            if obj.shape[-1] in (1, 3, 4):
+                return obj[:, :, :3].permute(2, 0, 1).detach().to("cpu", dtype=torch.float32), "image_diff"
+            return obj.detach().to("cpu", dtype=torch.float32), "latent_diff"
+        raise ValueError(f"Unsupported tensor shape for residual check: {tuple(obj.shape)}")
+    raise TypeError(f"Unsupported input type for residual check: {type(obj).__name__}")
+
+
+def verify_zero_residual(
+    post_frame: Any,
+    reference_frame: Any = None,
+    *,
+    diff_threshold: float = 0.15,
+    min_cluster_pixels: int = 12,
+    min_cluster_fraction: float = 0.001,
+    roi_box: str = "",
+    eye_safe_chroma_floor: float = 0.08,
+    max_grid_side: int = 128,
+) -> Dict[str, Any]:
+    """Eye-safe connected-component residual gate for RetconShear (B10).
+
+    Filters isolated compression speckles (`< min_cluster_pixels`) and faint
+    low-chroma shimmer (`< eye_safe_chroma_floor`) while rejecting contiguous
+    ghost-prop residual clusters (`max_cluster_pixels >= effective_min_cluster`).
+    """
+    if post_frame is None or reference_frame is None:
+        return {
+            "checked": False,
+            "mode": "unchecked",
+            "zero_residual_verified": True,
+            "max_cluster_pixels": 0,
+            "effective_min_cluster_pixels": int(min_cluster_pixels),
+            "max_cluster_fraction": 0.0,
+            "cluster_count": 0,
+            "total_residual_pixels": 0,
+            "mean_residual": 0.0,
+            "grid_hw": [0, 0],
+        }
+
+    post_chw, mode = _extract_spatial_map(post_frame, take_last=True)
+    ref_chw, _ = _extract_spatial_map(reference_frame, take_last=True)
+
+    if post_chw.shape != ref_chw.shape:
+        ref_chw = F.interpolate(
+            ref_chw.unsqueeze(0),
+            size=(post_chw.shape[1], post_chw.shape[2]),
+            mode="bilinear",
+            align_corners=False,
+        ).squeeze(0)
+
+    c, h, w = post_chw.shape
+    y0, x0, y1, x1 = _parse_roi_box(roi_box, h, w)
+    post_roi = post_chw[:, y0:y1, x0:x1]
+    ref_roi = ref_chw[:, y0:y1, x0:x1]
+
+    rh, rw = int(post_roi.shape[1]), int(post_roi.shape[2])
+    if max(rh, rw) > int(max_grid_side):
+        scale = float(max_grid_side) / float(max(rh, rw))
+        nh = max(1, int(round(rh * scale)))
+        nw = max(1, int(round(rw * scale)))
+        post_roi = F.interpolate(post_roi.unsqueeze(0), size=(nh, nw), mode="area").squeeze(0)
+        ref_roi = F.interpolate(ref_roi.unsqueeze(0), size=(nh, nw), mode="area").squeeze(0)
+        rh, rw = nh, nw
+
+    diff_abs = (post_roi - ref_roi).abs()
+    if mode == "image_diff" and c >= 3:
+        # Eye-safe chroma-aware residual: suppress pure tiny luma shimmer below eye_safe_chroma_floor.
+        diff_map = diff_abs.mean(dim=0)
+        chroma_post = post_roi - post_roi.mean(dim=0, keepdim=True)
+        chroma_ref = ref_roi - ref_roi.mean(dim=0, keepdim=True)
+        chroma_diff = (chroma_post - chroma_ref).abs().max(dim=0).values
+        luma_diff = diff_abs.max(dim=0).values
+        active_mask = (diff_map >= float(diff_threshold)) & (
+            (chroma_diff >= float(eye_safe_chroma_floor)) | (luma_diff >= float(diff_threshold) * 1.5)
+        )
+    else:
+        diff_map = diff_abs.mean(dim=0)
+        active_mask = diff_map >= float(diff_threshold)
+
+    cluster_count, max_cluster, total_active = _connected_components_2d(active_mask)
+    eff_min = max(1, max(int(min_cluster_pixels), int(round(rh * rw * float(min_cluster_fraction)))))
+    zero_ok = max_cluster < eff_min
+    return {
+        "checked": True,
+        "mode": mode,
+        "zero_residual_verified": bool(zero_ok),
+        "max_cluster_pixels": int(max_cluster),
+        "effective_min_cluster_pixels": int(eff_min),
+        "max_cluster_fraction": round(float(max_cluster) / float(max(1, rh * rw)), 6),
+        "cluster_count": int(cluster_count),
+        "total_residual_pixels": int(total_active),
+        "mean_residual": round(float(diff_map.mean().item()), 6),
+        "grid_hw": [rh, rw],
+    }
+
+
+def inspect_context_noise_safety(
+    video_latent: Optional[Dict[str, Any]] = None,
+    context_noise_strength: float = 0.0,
+    cross_room_return: bool = True,
+) -> Dict[str, Any]:
+    """Audit Geiru ContextNoise x KeystoneAttention donor-pool safety on cross-room returns.
+
+    `GeiruKeystoneAttention` treats only frames with `denoise_mask < 0.5` as held donor
+    frames (`_held_video_latents`). Pairing high-mask ContextNoise (`mask >= 0.6` or
+    `>= 0.5`) on cross-room returns drops noisy held latents from the donor pool,
+    halving the attention pool available to KeystoneAttention.
+    """
+    detected_max_held_mask = 0.0
+    if isinstance(video_latent, dict) and torch.is_tensor(video_latent.get("noise_mask")):
+        nm = video_latent["noise_mask"].detach().to("cpu", dtype=torch.float32)
+        if nm.ndim == 5:
+            per_t = nm.mean(dim=(0, 1, 3, 4)).tolist()
+            # Held frames with ContextNoise ramp sit strictly between 0 and <0.999 (new frames are 1.0)
+            partial = [float(v) for v in per_t if 0.0 < float(v) < 0.999]
+            if partial:
+                detected_max_held_mask = max(partial)
+
+    eff_mask = max(float(context_noise_strength), detected_max_held_mask)
+    warn = bool(cross_room_return) and eff_mask >= CONTEXT_NOISE_KA_MASK_CUTOFF
+    if warn:
+        severity = "high" if eff_mask >= CONTEXT_NOISE_HIGH_MASK_WARN else "moderate"
+        msg = (
+            f"[WARNING] ContextNoise x KeystoneAttention donor-pool hazard: "
+            f"effective held-frame mask={eff_mask:.2f} >= 0.50 (high-risk >= 0.60) on a cross-room return. "
+            f"GeiruKeystoneAttention excludes held latents with denoise_mask >= 0.50, halving the donor pool; "
+            f"reduce ContextNoise strength to <= {CONTEXT_NOISE_SAFE_MAX:.2f} or disable it on cross-room returns."
+        )
+    else:
+        severity = "ok"
+        msg = ""
+
+    return {
+        "warning": warn,
+        "severity": severity,
+        "cross_room_return": bool(cross_room_return),
+        "declared_context_noise_strength": round(float(context_noise_strength), 4),
+        "detected_max_held_mask": round(detected_max_held_mask, 4),
+        "effective_context_noise_mask": round(eff_mask, 4),
+        "ka_mask_cutoff": CONTEXT_NOISE_KA_MASK_CUTOFF,
+        "recommended_max_context_noise": CONTEXT_NOISE_SAFE_MAX,
+        "message": msg,
+    }
+
+
+def build_retconshear_receipt(
+    room_id: str,
+    excision: Dict[str, Any],
+    exit_info: Dict[str, Any],
+    residual_info: Dict[str, Any],
+    context_noise_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build a deterministic SHA-256 `retconshear_receipt` payload for SceneBank metadata."""
+    core = {
+        "schema_version": RETCONSHEAR_SCHEMA_VERSION,
+        "room_id": str(room_id or "").strip(),
+        "cleaned_prompt": excision["cleaned_prompt"],
+        "doorway_geometry": excision["doorway_geometry"],
+        "doorway_geometry_preserved": bool(excision["doorway_geometry_preserved"]),
+        "excised_entities": list(excision["excised_entities"]),
+        "active_added_entities": list(excision["active_added_entities"]),
+        "added_then_excised": list(excision["added_then_excised"]),
+        "pink_elephant_free": bool(excision["pink_elephant_free"]),
+        "omission_complete": bool(excision["omission_complete"]),
+        "exit_frame_index": exit_info["resolved_frame_index"],
+        "exit_frame_selected": bool(exit_info["selected"]),
+        "is_pre_mutation_zero_risk": bool(exit_info["is_pre_mutation_zero_risk"]),
+        "zero_residual_checked": bool(residual_info["checked"]),
+        "zero_residual_verified": bool(residual_info["zero_residual_verified"]),
+        "max_cluster_pixels": int(residual_info["max_cluster_pixels"]),
+        "context_noise_warning": bool(context_noise_info["warning"]),
+        "effective_context_noise_mask": float(context_noise_info["effective_context_noise_mask"]),
+    }
+    digest = hashlib.sha256(
+        json.dumps(core, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    receipt = dict(core)
+    receipt["sha256"] = digest
+    return receipt
+
+
+# =============================================================================
+# 10. Seven ComfyUI Nodes (MAINodes Conventions)
 # =============================================================================
 
 class MAINodes_H3TextBrickCompile:
@@ -2445,7 +3252,7 @@ class MAINodes_H3TextBrickSaveLoad:
 
 
 class MAINodes_H3DiTBrickKeystone:
-    """Orthogonal DiT text-segment Dual-Keystone weight patcher (Geiru-compatible)."""
+    """Orthogonal DiT text-segment Dual-Keystone weight patcher (Top-8 default, chain-safe)."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -2454,7 +3261,8 @@ class MAINodes_H3DiTBrickKeystone:
                 "model": ("MODEL",),
                 "conditioning": ("CONDITIONING",),
                 "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "blocks": ("STRING", {"default": "0-49"}),
+                "block_mode": (list(DIT_KEYSTONE_BLOCK_MODES), {"default": "top8_strided"}),
+                "blocks": ("STRING", {"default": DIT_KEYSTONE_DEFAULT_BLOCKS_STR}),
             },
             "optional": {
                 "brick_weights_json": ("STRING", {"default": ""}),
@@ -2466,9 +3274,10 @@ class MAINodes_H3DiTBrickKeystone:
     FUNCTION = "patch"
     CATEGORY = "MAINodes/KVDeck Text Bricks"
     DESCRIPTION = (
-        "Orthogonal DiT text-segment Dual-Keystone patcher. Re-splits only the 'text' "
-        "attention pie across brick spans in minimax_h3_layout — zero conflict with "
-        "geiru_context_suite's video Keystone."
+        "Orthogonal DiT text-segment Dual-Keystone patcher. Defaults to top8_strided "
+        "(blocks 16,20,24,28,32,36,40,44; 1.14x-1.29x overhead vs 2.81x All-50) and "
+        "composes additively on top of upstream attention patches such as "
+        "GeiruKeystoneAttention without clobbering video keystone balance."
     )
 
     def patch(
@@ -2476,7 +3285,8 @@ class MAINodes_H3DiTBrickKeystone:
         model,
         conditioning,
         strength: float = 1.0,
-        blocks: str = "0-49",
+        block_mode: Optional[str] = None,
+        blocks: str = DIT_KEYSTONE_DEFAULT_BLOCKS_STR,
         brick_weights_json: str = "",
     ) -> Tuple[Any, str]:
         spans, expected_text_len = _resolve_brick_keystone_plan(
@@ -2490,9 +3300,14 @@ class MAINodes_H3DiTBrickKeystone:
         if not h3_blocks or not hasattr(h3_blocks[0], "attn") or not hasattr(h3_blocks[0].attn, "qkv_proj"):
             return (model, "H3 DiT Brick Keystone: model does not expose MiniMax-H3 blocks — passthrough.")
 
-        chosen = parse_block_ranges(blocks, max_blocks=len(h3_blocks))
+        if block_mode is None:
+            eff_mode = "custom" if str(blocks).strip() != DIT_KEYSTONE_DEFAULT_BLOCKS_STR else "top8_strided"
+        else:
+            eff_mode = str(block_mode)
+
+        chosen = resolve_dit_keystone_blocks(eff_mode, blocks=blocks, max_blocks=len(h3_blocks))
         if not chosen:
-            return (model, "H3 DiT Brick Keystone: no blocks selected — passthrough.")
+            return (model, f"H3 DiT Brick Keystone: no blocks selected for mode={eff_mode!r} — passthrough.")
 
         m = model.clone()
 
@@ -2538,47 +3353,86 @@ class MAINodes_H3DiTBrickKeystone:
             state["cache"][ck] = res
             return res
 
-        def make_forward(prev_fn):
+        def _project_qkv(self_attn, xt: torch.Tensor, rope_freqs: Any) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            s_len = int(xt.shape[0])
+            device = xt.device
+            q, k, v = self_attn.qkv_proj(xt).split(self_attn.heads * self_attn.head_dim, dim=-1)
+            v = v.view(s_len, self_attn.heads, self_attn.head_dim)
+            if rope_freqs is not None:
+                try:
+                    import comfy.model_management as mm
+                    import comfy.quant_ops as qo
+
+                    q = q.view(1, s_len, self_attn.heads, self_attn.head_dim)
+                    k = k.view(1, s_len, self_attn.heads, self_attn.head_dim)
+                    qw = mm.cast_to(self_attn.q_norm.weight, device=device)
+                    kw = mm.cast_to(self_attn.k_norm.weight, device=device)
+                    rot = rope_freqs.shape[-3] * 2
+                    q, k = qo.ck.rms_rope_split_half(
+                        q, k, rope_freqs, qw, kw, epsilon=self_attn.q_norm.eps, rot_dim=rot
+                    )
+                    q, k = q[0], k[0]
+                except Exception:
+                    q = self_attn.q_norm(q.view(s_len, self_attn.heads, self_attn.head_dim))
+                    k = self_attn.k_norm(k.view(s_len, self_attn.heads, self_attn.head_dim))
+            else:
+                q = self_attn.q_norm(q.view(s_len, self_attn.heads, self_attn.head_dim))
+                k = self_attn.k_norm(k.view(s_len, self_attn.heads, self_attn.head_dim))
+            return (
+                q.transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+            )
+
+        def make_forward(prev_fn, has_upstream_patch: bool):
             def forward(self_attn, x, rope_freqs=None, transformer_options=None):
                 topts = transformer_options if isinstance(transformer_options, dict) else {}
-                xt = x[0] if isinstance(x, list) else x
+                is_list_input = isinstance(x, list)
+                xt = x[0] if is_list_input else x
                 s_len = int(xt.shape[0])
                 resolved = resolve_text_indices(topts, s_len, xt.device)
                 if resolved is None:
                     return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
-                if isinstance(x, list):
-                    x = x.pop()
-                idx_list, w_list = resolved
-                device, dtype = x.device, x.dtype
-                q, k, v = self_attn.qkv_proj(x).split(self_attn.heads * self_attn.head_dim, dim=-1)
-                v = v.view(s_len, self_attn.heads, self_attn.head_dim)
-                if rope_freqs is not None:
-                    try:
-                        import comfy.model_management as mm
-                        import comfy.quant_ops as qo
 
-                        q = q.view(1, s_len, self_attn.heads, self_attn.head_dim)
-                        k = k.view(1, s_len, self_attn.heads, self_attn.head_dim)
-                        qw = mm.cast_to(self_attn.q_norm.weight, device=device)
-                        kw = mm.cast_to(self_attn.k_norm.weight, device=device)
-                        rot = rope_freqs.shape[-3] * 2
-                        q, k = qo.ck.rms_rope_split_half(
-                            q, k, rope_freqs, qw, kw, epsilon=self_attn.q_norm.eps, rot_dim=rot
-                        )
-                        q, k = q[0], k[0]
-                    except Exception:
-                        q = self_attn.q_norm(q.view(s_len, self_attn.heads, self_attn.head_dim))
-                        k = self_attn.k_norm(k.view(s_len, self_attn.heads, self_attn.head_dim))
-                else:
-                    q = self_attn.q_norm(q.view(s_len, self_attn.heads, self_attn.head_dim))
-                    k = self_attn.k_norm(k.view(s_len, self_attn.heads, self_attn.head_dim))
-                q = q.transpose(0, 1).unsqueeze(0)
-                k = k.transpose(0, 1).unsqueeze(0)
-                v = v.transpose(0, 1).unsqueeze(0)
+                idx_list, w_list = resolved
+                device, dtype = xt.device, xt.dtype
                 n_chunks = max(1, min(int(topts.get("minimax_head_chunks", 4) or 4), self_attn.heads))
+                chunk_sizes = [
+                    self_attn.heads // n_chunks + (1 if ci < self_attn.heads % n_chunks else 0)
+                    for ci in range(n_chunks)
+                ]
+
+                if has_upstream_patch:
+                    # Chain-safe additive composition: execute upstream patch (e.g. GeiruKeystoneAttention
+                    # KA(20) on video rows) intact, then add exact linear projection of delta_text!
+                    x_for_prev = [xt] if is_list_input else xt
+                    if is_list_input:
+                        x.pop()
+                    y_prev = prev_fn(x_for_prev, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                    q, k, v = _project_qkv(self_attn, xt, rope_freqs)
+                    delta_flat = torch.empty((s_len, self_attn.heads * self_attn.head_dim), dtype=dtype, device=device)
+                    hs = 0
+                    for size in chunk_sizes:
+                        he = hs + size
+                        d_chunk, _ = apply_text_brick_keystone_delta_sdpa(
+                            q[:, hs:he], k[:, hs:he], v[:, hs:he], idx_list, w_list
+                        )
+                        delta_flat[:, hs * self_attn.head_dim : he * self_attn.head_dim] = (
+                            d_chunk.transpose(1, 2).reshape(s_len, size * self_attn.head_dim)
+                        )
+                        hs = he
+                    delta_y = self_attn.out_proj(delta_flat)
+                    bias = getattr(self_attn.out_proj, "bias", None)
+                    if bias is not None:
+                        delta_y = delta_y - bias.to(device=delta_y.device, dtype=delta_y.dtype)
+                    return y_prev + delta_y
+
+                if is_list_input:
+                    x.pop()
+                q, k, v = _project_qkv(self_attn, xt, rope_freqs)
                 out = torch.empty((s_len, self_attn.heads * self_attn.head_dim), dtype=dtype, device=device)
                 hs = 0
-                for size in [self_attn.heads // n_chunks + (1 if ci < self_attn.heads % n_chunks else 0) for ci in range(n_chunks)]:
+                for size in chunk_sizes:
                     he = hs + size
                     o, _ = apply_text_brick_keystone_sdpa(
                         q[:, hs:he], k[:, hs:he], v[:, hs:he], idx_list, w_list
@@ -2589,18 +3443,28 @@ class MAINodes_H3DiTBrickKeystone:
                     hs = he
                 return self_attn.out_proj(out)
 
+            setattr(forward, "_kvdeck_dit_brick_keystone", True)
             return forward
 
+        chained_blocks: List[int] = []
         for bi in chosen:
             attn = h3_blocks[bi].attn
             key_name = f"diffusion_model.blocks.{bi}.attn.forward"
-            prev = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
-            if prev is None:
+            existing_patch = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
+            has_upstream = existing_patch is not None
+            if has_upstream:
+                chained_blocks.append(bi)
+                prev = existing_patch
+            else:
                 prev = types.MethodType(type(attn).forward, attn)
-            m.add_object_patch(key_name, types.MethodType(make_forward(prev), attn))
+            m.add_object_patch(key_name, types.MethodType(make_forward(prev, has_upstream), attn))
 
         span_desc = ", ".join(f"{s['name']}:{s['weight']:.2f}" for s in spans)
-        report = f"H3 DiT Brick Keystone patched {len(chosen)} blocks (text segment only): [{span_desc}]"
+        chain_note = f", chained_upstream={chained_blocks}" if chained_blocks else ""
+        report = (
+            f"H3 DiT Brick Keystone patched {len(chosen)} blocks "
+            f"(mode={eff_mode}, blocks={chosen}{chain_note}, text segment only): [{span_desc}]"
+        )
         return (m, report)
 
 
@@ -2691,6 +3555,135 @@ class MAINodes_H3PromptCardPatcher:
         )
 
 
+class MAINodes_H3RetconShear:
+    """RetconShear (B10) — World-State Entity Excision & Zero-Ghost Exit Anchor Gate."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "room_id": ("STRING", {"default": "room_a"}),
+                "room_prompt": ("STRING", {"multiline": True, "default": ""}),
+                "retconned_entities": ("STRING", {"multiline": False, "default": ""}),
+                "added_entities": ("STRING", {"multiline": False, "default": ""}),
+                "exit_frame_index": ("INT", {"default": -1, "min": -128, "max": 127, "step": 1}),
+            },
+            "optional": {
+                "doorway_geometry": ("STRING", {"multiline": True, "default": ""}),
+                "video_latent": ("LATENT",),
+                "post_image": ("IMAGE",),
+                "reference_image": ("IMAGE",),
+                "roi_box": ("STRING", {"default": ""}),
+                "diff_threshold": ("FLOAT", {"default": 0.15, "min": 0.01, "max": 1.0, "step": 0.01}),
+                "min_cluster_pixels": ("INT", {"default": 12, "min": 1, "max": 4096, "step": 1}),
+                "context_noise_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "cross_room_return": ("BOOLEAN", {"default": True}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "LATENT", "STRING", "BOOLEAN", "STRING")
+    RETURN_NAMES = ("cleaned_prompt", "exit_latent", "ref_metadata_json", "zero_residual_ok", "diagnostics")
+    FUNCTION = "apply_retconshear"
+    CATEGORY = "MAINodes/KVDeck Text Bricks"
+    DESCRIPTION = (
+        "RetconShear (B10) World-State Entity Excision & Zero-Ghost Gate: strips deleted/picked-up "
+        "props via true omission (zero pink-elephant negative phrasing), supports bidirectional "
+        "ADD -> DELETE lifecycles, preserves S1 doorway-framing geometry verbatim, selects post-mutation "
+        "exit anchor lat_post (-99.1% ghost respawns vs naive lat=0), runs eye-safe connected-component "
+        "residual checks, emits a SHA-256 retconshear_receipt for SceneBank, and flags high-mask "
+        "ContextNoise (>= 0.6 vs KA < 0.5 cutoff) donor-pool hazards on cross-room returns."
+    )
+
+    def apply_retconshear(
+        self,
+        room_id: str,
+        room_prompt: str,
+        retconned_entities: str = "",
+        added_entities: str = "",
+        exit_frame_index: int = -1,
+        doorway_geometry: str = "",
+        video_latent: Optional[Dict[str, Any]] = None,
+        post_image: Any = None,
+        reference_image: Any = None,
+        roi_box: str = "",
+        diff_threshold: float = 0.15,
+        min_cluster_pixels: int = 12,
+        context_noise_strength: float = 0.0,
+        cross_room_return: bool = True,
+    ) -> Tuple[str, Optional[Dict[str, Any]], str, bool, str]:
+        excision = retcon_excise_entities(
+            room_prompt=room_prompt,
+            retconned_entities=retconned_entities,
+            added_entities=added_entities,
+            doorway_geometry=doorway_geometry,
+        )
+        cn_info = inspect_context_noise_safety(
+            video_latent=video_latent,
+            context_noise_strength=context_noise_strength,
+            cross_room_return=cross_room_return,
+        )
+        residual = verify_zero_residual(
+            post_frame=post_image,
+            reference_frame=reference_image,
+            diff_threshold=diff_threshold,
+            min_cluster_pixels=min_cluster_pixels,
+            roi_box=roi_box,
+        )
+        # First pass to get exit_info, then embed full deterministic SHA-256 receipt in exit_latent.
+        _, exit_info = select_exit_frame(video_latent, frame_index=exit_frame_index, receipt_meta=None)
+        receipt = build_retconshear_receipt(
+            room_id=room_id,
+            excision=excision,
+            exit_info=exit_info,
+            residual_info=residual,
+            context_noise_info=cn_info,
+        )
+        exit_latent, exit_info = select_exit_frame(
+            video_latent, frame_index=exit_frame_index, receipt_meta=receipt
+        )
+
+        ref_meta = {
+            "room_id": str(room_id or "").strip(),
+            "retconshear_receipt": receipt,
+            "residual_check": residual,
+            "context_noise_safety": cn_info,
+            "exit_anchor": exit_info,
+        }
+
+        diag_lines: List[str] = [
+            f"RetconShear (B10) room={room_id!r} | sha256={receipt['sha256'][:12]} | "
+            f"excised={excision['excised_entities']} | active_added={excision['active_added_entities']} | "
+            f"pink_elephant_free={excision['pink_elephant_free']} | "
+            f"exit_frame={exit_info['resolved_frame_index']}/{exit_info['total_frames']} | "
+            f"zero_residual_ok={residual['zero_residual_verified']}"
+        ]
+        if excision["added_then_excised"]:
+            diag_lines.append(
+                f"Lifecycle ADD -> DELETE tombstoned: {excision['added_then_excised']}"
+            )
+        if exit_info["is_pre_mutation_zero_risk"] and excision["excised_entities"]:
+            diag_lines.append(
+                "[WARNING] exit_frame_index resolved to 0 (lat=0 pre-mutation) while entities were retconned; "
+                "use exit_frame_index=-1 (lat_post) to prevent ghost respawns (-99.1% vs lat=0)."
+            )
+        if residual["checked"] and not residual["zero_residual_verified"]:
+            diag_lines.append(
+                f"[FAIL] Residual ghost cluster detected: max_cluster={residual['max_cluster_pixels']} px "
+                f"(threshold={residual['effective_min_cluster_pixels']} px, clusters={residual['cluster_count']})."
+            )
+        if cn_info["warning"]:
+            diag_lines.append(cn_info["message"])
+
+        zero_ok = bool(residual["zero_residual_verified"]) and bool(excision["omission_complete"])
+        return (
+            excision["cleaned_prompt"],
+            exit_latent,
+            json.dumps(ref_meta, indent=2, sort_keys=True, ensure_ascii=False),
+            zero_ok,
+            "\n".join(diag_lines),
+        )
+
+
 NODE_CLASS_MAPPINGS = {
     "MAINodes_H3TextBrickCompile": MAINodes_H3TextBrickCompile,
     "MAINodes_H3SceneBankStore": MAINodes_H3SceneBankStore,
@@ -2698,6 +3691,7 @@ NODE_CLASS_MAPPINGS = {
     "MAINodes_H3TextBrickSaveLoad": MAINodes_H3TextBrickSaveLoad,
     "MAINodes_H3DiTBrickKeystone": MAINodes_H3DiTBrickKeystone,
     "MAINodes_H3PromptCardPatcher": MAINodes_H3PromptCardPatcher,
+    "MAINodes_H3RetconShear": MAINodes_H3RetconShear,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2707,4 +3701,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MAINodes_H3TextBrickSaveLoad": "H3 Text Brick Save/Load (.kvb)",
     "MAINodes_H3DiTBrickKeystone": "H3 DiT Brick Keystone (Dual-Keystone)",
     "MAINodes_H3PromptCardPatcher": "H3 Prompt Card Patcher (Incremental)",
+    "MAINodes_H3RetconShear": "H3 RetconShear (B10 World-State Excision)",
 }

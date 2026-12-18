@@ -1,0 +1,1050 @@
+{
+  "id": "e7c4b912-6d38-4a05-9f1c-82a7d5e41b09",
+  "revision": 0,
+  "last_node_id": 20,
+  "last_link_id": 28,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "title": "Load MiniMax-H3 DiT (int8_convrot)",
+      "pos": [0, 40],
+      "size": [380, 100],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [1]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)",
+      "pos": [0, 175],
+      "size": [380, 125],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [2, 3, 4, 5, 6]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 3,
+      "type": "MAINodes_H3TextBrickCompile",
+      "title": "Compile T0: World Bible",
+      "pos": [440, 40],
+      "size": [360, 290],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [7, 8]
+        },
+        {
+          "name": "info",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "world_kyoto_night",
+        "world",
+        "Rainy Kyoto night, warm paper-lantern glow reflecting on wet cobblestones, 35mm anamorphic film grain, subtle atmospheric mist. ",
+        "fp8_e4m3fn",
+        false,
+        true,
+        1.0,
+        "Scene description and visual continuity notes:\n",
+        true
+      ],
+      "widgets_values_named": {
+        "brick_name": "world_kyoto_night",
+        "role": "world",
+        "text": "Rainy Kyoto night, warm paper-lantern glow reflecting on wet cobblestones, 35mm anamorphic film grain, subtle atmospheric mist. ",
+        "kv_dtype": "fp8_e4m3fn",
+        "strip_t0_primer": false,
+        "store_pre_rope": true,
+        "weight": 1.0,
+        "primer_text": "Scene description and visual continuity notes:\n",
+        "use_ram_cache": true
+      }
+    },
+    {
+      "id": 4,
+      "type": "MAINodes_H3TextBrickCompile",
+      "title": "Compile T0: Cast Protagonist (Chained)",
+      "pos": [440, 365],
+      "size": [360, 290],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "parent_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [9]
+        },
+        {
+          "name": "info",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "cast_protagonist",
+        "cast",
+        "A woman in her late twenties wearing a tailored burgundy wool coat, a worn leather satchel, and carrying a clear vinyl umbrella. ",
+        "fp8_e4m3fn",
+        false,
+        true,
+        1.25,
+        "Scene description and visual continuity notes:\n",
+        true
+      ],
+      "widgets_values_named": {
+        "brick_name": "cast_protagonist",
+        "role": "cast",
+        "text": "A woman in her late twenties wearing a tailored burgundy wool coat, a worn leather satchel, and carrying a clear vinyl umbrella. ",
+        "kv_dtype": "fp8_e4m3fn",
+        "strip_t0_primer": false,
+        "store_pre_rope": true,
+        "weight": 1.25,
+        "primer_text": "Scene description and visual continuity notes:\n",
+        "use_ram_cache": true
+      }
+    },
+    {
+      "id": 5,
+      "type": "MAINodes_H3SceneBankStore",
+      "title": "SceneBank: Pin World (T0)",
+      "pos": [840, 40],
+      "size": [310, 175],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": null
+        },
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [10]
+        },
+        {
+          "name": "active_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": []
+        },
+        {
+          "name": "active_latent",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "pin_t0",
+        "world_kyoto_night",
+        "{}",
+        true
+      ],
+      "widgets_values_named": {
+        "action": "pin_t0",
+        "slot_name": "world_kyoto_night",
+        "ref_metadata_json": "{}",
+        "yoink_inactive_to_ram": true
+      }
+    },
+    {
+      "id": 6,
+      "type": "MAINodes_H3SceneBankStore",
+      "title": "SceneBank: Pin Cast (T0)",
+      "pos": [840, 250],
+      "size": [310, 175],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 10
+        },
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [11]
+        },
+        {
+          "name": "active_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": []
+        },
+        {
+          "name": "active_latent",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "pin_t0",
+        "cast_protagonist",
+        "{}",
+        true
+      ],
+      "widgets_values_named": {
+        "action": "pin_t0",
+        "slot_name": "cast_protagonist",
+        "ref_metadata_json": "{}",
+        "yoink_inactive_to_ram": true
+      }
+    },
+    {
+      "id": 7,
+      "type": "LoadLatent",
+      "title": "Load Room A Pickup Shot Latent",
+      "pos": [0, 410],
+      "size": [380, 75],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [12]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadLatent"
+      },
+      "widgets_values": [
+        "room_a_pickup_clip.latent"
+      ],
+      "widgets_values_named": {
+        "latent": "room_a_pickup_clip.latent"
+      }
+    },
+    {
+      "id": 8,
+      "type": "MAINodes_H3RetconShear",
+      "title": "RetconShear (B10): Excise Prop & Select lat_post",
+      "pos": [0, 520],
+      "size": [380, 420],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video_latent",
+          "type": "LATENT",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cleaned_prompt",
+          "type": "STRING",
+          "links": [13]
+        },
+        {
+          "name": "exit_latent",
+          "type": "LATENT",
+          "links": [14]
+        },
+        {
+          "name": "ref_metadata_json",
+          "type": "STRING",
+          "links": [15]
+        },
+        {
+          "name": "zero_residual_ok",
+          "type": "BOOLEAN",
+          "links": []
+        },
+        {
+          "name": "diagnostics",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3RetconShear"
+      },
+      "widgets_values": [
+        "room_a",
+        "Inside the quiet cedar-paneled study, a low lacquer writing desk holds a brass desk lamp, a red apple, and a stack of linen notebooks beside the shoji window.",
+        "red apple",
+        "folded paper crane",
+        -1,
+        "Through the open cedar doorway, warm tungsten lantern light stretches across tatami mats toward the low lacquer desk.",
+        "",
+        0.15,
+        12,
+        0.0,
+        true
+      ],
+      "widgets_values_named": {
+        "room_id": "room_a",
+        "room_prompt": "Inside the quiet cedar-paneled study, a low lacquer writing desk holds a brass desk lamp, a red apple, and a stack of linen notebooks beside the shoji window.",
+        "retconned_entities": "red apple",
+        "added_entities": "folded paper crane",
+        "exit_frame_index": -1,
+        "doorway_geometry": "Through the open cedar doorway, warm tungsten lantern light stretches across tatami mats toward the low lacquer desk.",
+        "roi_box": "",
+        "diff_threshold": 0.15,
+        "min_cluster_pixels": 12,
+        "context_noise_strength": 0.0,
+        "cross_room_return": true
+      }
+    },
+    {
+      "id": 9,
+      "type": "MAINodes_H3TextBrickCompile",
+      "title": "Compile T1: Room A (Post-Pickup Omission)",
+      "pos": [440, 690],
+      "size": [360, 260],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 4
+        },
+        {
+          "name": "text",
+          "type": "STRING",
+          "link": 13,
+          "widget": {
+            "name": "text"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [16]
+        },
+        {
+          "name": "info",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "room_a_post_pickup",
+        "location",
+        "",
+        "fp8_e4m3fn",
+        true,
+        true,
+        1.15,
+        "Scene description and visual continuity notes:\n",
+        true
+      ],
+      "widgets_values_named": {
+        "brick_name": "room_a_post_pickup",
+        "role": "location",
+        "text": "",
+        "kv_dtype": "fp8_e4m3fn",
+        "strip_t0_primer": true,
+        "store_pre_rope": true,
+        "weight": 1.15,
+        "primer_text": "Scene description and visual continuity notes:\n",
+        "use_ram_cache": true
+      }
+    },
+    {
+      "id": 10,
+      "type": "MAINodes_H3SceneBankStore",
+      "title": "SceneBank: Store Room A (Post-Pickup + lat_post)",
+      "pos": [840, 465],
+      "size": [330, 195],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 11
+        },
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 16
+        },
+        {
+          "name": "location_latent",
+          "type": "LATENT",
+          "link": 14
+        },
+        {
+          "name": "ref_metadata_json",
+          "type": "STRING",
+          "link": 15,
+          "widget": {
+            "name": "ref_metadata_json"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [17]
+        },
+        {
+          "name": "active_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": []
+        },
+        {
+          "name": "active_latent",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "store_location_t1",
+        "room_a",
+        "{}",
+        true
+      ],
+      "widgets_values_named": {
+        "action": "store_location_t1",
+        "slot_name": "room_a",
+        "ref_metadata_json": "{}",
+        "yoink_inactive_to_ram": true
+      }
+    },
+    {
+      "id": 11,
+      "type": "MAINodes_H3TextBrickCompile",
+      "title": "Compile T1: Hallway B Corridor",
+      "pos": [840, 700],
+      "size": [340, 260],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [18]
+        },
+        {
+          "name": "info",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "hallway_b_corridor",
+        "location",
+        "Along a narrow dark-timber wooden corridor lit by recessed amber floor sconces, sliding fusuma doors receding into shadow. ",
+        "fp8_e4m3fn",
+        true,
+        true,
+        1.0,
+        "Scene description and visual continuity notes:\n",
+        true
+      ],
+      "widgets_values_named": {
+        "brick_name": "hallway_b_corridor",
+        "role": "location",
+        "text": "Along a narrow dark-timber wooden corridor lit by recessed amber floor sconces, sliding fusuma doors receding into shadow. ",
+        "kv_dtype": "fp8_e4m3fn",
+        "strip_t0_primer": true,
+        "store_pre_rope": true,
+        "weight": 1.0,
+        "primer_text": "Scene description and visual continuity notes:\n",
+        "use_ram_cache": true
+      }
+    },
+    {
+      "id": 12,
+      "type": "MAINodes_H3SceneBankStore",
+      "title": "SceneBank: Walk -> Hallway B (Yoinks Room A)",
+      "pos": [1220, 380],
+      "size": [330, 175],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 17
+        },
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 18
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [19]
+        },
+        {
+          "name": "active_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": []
+        },
+        {
+          "name": "active_latent",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "store_location_t1",
+        "hallway_b",
+        "{\"set\": \"Hallway B Corridor\"}",
+        true
+      ],
+      "widgets_values_named": {
+        "action": "store_location_t1",
+        "slot_name": "hallway_b",
+        "ref_metadata_json": "{\"set\": \"Hallway B Corridor\"}",
+        "yoink_inactive_to_ram": true
+      }
+    },
+    {
+      "id": 13,
+      "type": "MAINodes_H3SceneBankStore",
+      "title": "SceneBank: Return -> Room A (Zero-Ghost Reload)",
+      "pos": [1220, 595],
+      "size": [330, 175],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [20]
+        },
+        {
+          "name": "active_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": []
+        },
+        {
+          "name": "active_latent",
+          "type": "LATENT",
+          "links": [21]
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "select_location",
+        "room_a",
+        "{}",
+        true
+      ],
+      "widgets_values_named": {
+        "action": "select_location",
+        "slot_name": "room_a",
+        "ref_metadata_json": "{}",
+        "yoink_inactive_to_ram": true
+      }
+    },
+    {
+      "id": 14,
+      "type": "MAINodes_H3TextBrickAssemble",
+      "title": "Assemble T0 + Room A (Post-Pickup) + Live T2",
+      "pos": [1600, 540],
+      "size": [370, 260],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 6
+        },
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 20
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "links": [22, 23]
+        },
+        {
+          "name": "telemetry",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickAssemble"
+      },
+      "widgets_values": [
+        "She steps back through the cedar doorway, folds her umbrella, and looks calmly across the desk toward the rain-streaked shoji window.",
+        "mode2b_cacheblend_10pct",
+        0.1,
+        true,
+        "room_a",
+        "{}"
+      ],
+      "widgets_values_named": {
+        "shot_action_text": "She steps back through the cedar doorway, folds her umbrella, and looks calmly across the desk toward the rain-streaked shoji window.",
+        "mode": "mode2b_cacheblend_10pct",
+        "recompute_ratio": 0.1,
+        "emit_dit_spans": true,
+        "location_slot": "room_a",
+        "weight_overrides_json": "{}"
+      }
+    },
+    {
+      "id": 15,
+      "type": "LoadLatent",
+      "title": "Carried Window AV Latent (From Geiru Context)",
+      "pos": [1220, 40],
+      "size": [330, 75],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [24]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadLatent"
+      },
+      "widgets_values": [
+        "carried_window_return_shot.latent"
+      ],
+      "widgets_values_named": {
+        "latent": "carried_window_return_shot.latent"
+      }
+    },
+    {
+      "id": 16,
+      "type": "H3ClownKeyframe",
+      "title": "Geiru Keystone (Grafts RetconShear lat_post)",
+      "pos": [1600, 40],
+      "size": [360, 210],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": 24
+        },
+        {
+          "name": "keyframe",
+          "type": "LATENT",
+          "link": 21
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "av_latent",
+          "type": "LATENT",
+          "links": [25]
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [26]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3ClownKeyframe"
+      },
+      "widgets_values": [
+        true,
+        "keystone front",
+        1,
+        ""
+      ],
+      "widgets_values_named": {
+        "enabled": true,
+        "placement": "keystone front",
+        "source_clip": 1,
+        "latent_folder": ""
+      }
+    },
+    {
+      "id": 17,
+      "type": "GeiruKeystoneAttention",
+      "title": "Geiru Keystone Attention (KA=20, Lighting Blocks)",
+      "pos": [2010, 40],
+      "size": [360, 195],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 26
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": 25
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [27]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GeiruKeystoneAttention"
+      },
+      "widgets_values": [
+        20.0,
+        "lighting blocks",
+        "31-33, 36-44, 47",
+        true
+      ],
+      "widgets_values_named": {
+        "balance": 20.0,
+        "block_mode": "lighting blocks",
+        "blocks": "31-33, 36-44, 47",
+        "enabled": true
+      }
+    },
+    {
+      "id": 18,
+      "type": "MAINodes_H3DiTBrickKeystone",
+      "title": "H3 DiT Brick Keystone (Top-8 Chain-Safe Dual-Keystone)",
+      "pos": [2010, 275],
+      "size": [380, 210],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 27
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 22
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [28]
+        },
+        {
+          "name": "report",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3DiTBrickKeystone"
+      },
+      "widgets_values": [
+        1.0,
+        "top8_strided",
+        "16,20,24,28,32,36,40,44",
+        "{\"cast_protagonist\": 1.25, \"room_a_post_pickup\": 1.15}"
+      ],
+      "widgets_values_named": {
+        "strength": 1.0,
+        "block_mode": "top8_strided",
+        "blocks": "16,20,24,28,32,36,40,44",
+        "brick_weights_json": "{\"cast_protagonist\": 1.25, \"room_a_post_pickup\": 1.15}"
+      }
+    },
+    {
+      "id": 19,
+      "type": "BasicGuider",
+      "title": "BasicGuider (Connect to SamplerCustomAdvanced)",
+      "pos": [2440, 275],
+      "size": [260, 90],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 28
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 23
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 20,
+      "type": "Note",
+      "title": "KVDeck RetconShear (B10) + Geiru Dual-Keystone Guide",
+      "pos": [2010, 530],
+      "size": [690, 320],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "KVDECK RETCONSHEAR (B10) + GEIRU DUAL-KEYSTONE MULTI-ROOM WORLD WORKFLOW\n\n1. TRUE ENTITY OMISSION (NO PINK ELEPHANTS):\n   Node #8 (MAINodes_H3RetconShear) strips tombstoned props ('red apple') cleanly\n   without injecting negative words ('no apple', 'without apple'), preserves S1\n   doorway-framing geometry verbatim, and supports bidirectional ADD -> DELETE.\n\n2. ZERO-GHOST POST-PICKUP EXIT ANCHOR (lat_post):\n   Keep exit_frame_index = -1 so SceneBank stores the post-mutation exit latent\n   (lat_post) instead of naive lat=0 (-99.1% ghost respawns on room return).\n\n3. CONTEXTNOISE x KEYSTONEATTENTION SAFETY RULE:\n   GeiruKeystoneAttention only treats frames with denoise_mask < 0.50 as held\n   donor frames. On cross-room returns, keep Geiru ContextNoise <= 0.45 (or off);\n   masks >= 0.60 halve the KA donor pool and trigger a diagnostic warning on #8.\n\n4. TOP-8 STRIDED CHAIN-SAFE DUAL-KEYSTONE:\n   Wire MAINodes_H3DiTBrickKeystone (#18) AFTER GeiruKeystoneAttention (#17).\n   Default block_mode='top8_strided' (16,20,24,28,32,36,40,44) cuts DiT overhead\n   from 2.81x (All-50) down to 1.14x-1.29x while composing additively on top of\n   KA(20) on overlapping blocks {32,36,40,44} without dropping video keystone lock."
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 16, 2, "MODEL"],
+    [2, 2, 0, 3, 0, "CLIP"],
+    [3, 2, 0, 4, 0, "CLIP"],
+    [4, 2, 0, 9, 0, "CLIP"],
+    [5, 2, 0, 11, 0, "CLIP"],
+    [6, 2, 0, 14, 0, "CLIP"],
+    [7, 3, 0, 4, 1, "KVDECK_TEXT_BRICK"],
+    [8, 3, 0, 5, 1, "KVDECK_TEXT_BRICK"],
+    [9, 4, 0, 6, 1, "KVDECK_TEXT_BRICK"],
+    [10, 5, 0, 6, 0, "KVDECK_SCENE_BANK"],
+    [11, 6, 0, 10, 0, "KVDECK_SCENE_BANK"],
+    [12, 7, 0, 8, 0, "LATENT"],
+    [13, 8, 0, 9, 1, "STRING"],
+    [14, 8, 1, 10, 2, "LATENT"],
+    [15, 8, 2, 10, 3, "STRING"],
+    [16, 9, 0, 10, 1, "KVDECK_TEXT_BRICK"],
+    [17, 10, 0, 12, 0, "KVDECK_SCENE_BANK"],
+    [18, 11, 0, 12, 1, "KVDECK_TEXT_BRICK"],
+    [19, 12, 0, 13, 0, "KVDECK_SCENE_BANK"],
+    [20, 13, 0, 14, 1, "KVDECK_SCENE_BANK"],
+    [21, 13, 2, 16, 1, "LATENT"],
+    [22, 14, 0, 18, 1, "CONDITIONING"],
+    [23, 14, 0, 19, 1, "CONDITIONING"],
+    [24, 15, 0, 16, 0, "LATENT"],
+    [25, 16, 0, 17, 1, "LATENT"],
+    [26, 16, 1, 17, 0, "MODEL"],
+    [27, 17, 0, 18, 0, "MODEL"],
+    [28, 18, 0, 19, 0, "MODEL"]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "1. Loaders & RetconShear (B10) World-State Excision Gate",
+      "bounding": [-20, -20, 420, 990],
+      "color": "#3f789e",
+      "font_size": 20,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "2. T0 Pinned World/Cast & T1 Post-Pickup Room Compilation",
+      "bounding": [420, -20, 770, 1000],
+      "color": "#2a5d46",
+      "font_size": 20,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "3. Multi-Room Swap (Room A -> Hallway B -> Return Room A) & Assemble",
+      "bounding": [1200, 330, 790, 510],
+      "color": "#5c4a2a",
+      "font_size": 20,
+      "flags": {}
+    },
+    {
+      "id": 4,
+      "title": "4. Geiru Context Suite + Chain-Safe Top-8 DiT Dual-Keystone",
+      "bounding": [1580, -20, 1140, 890],
+      "color": "#6e3d8b",
+      "font_size": 20,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.55,
+      "offset": [40, 60]
+    }
+  },
+  "version": 0.4
+}
