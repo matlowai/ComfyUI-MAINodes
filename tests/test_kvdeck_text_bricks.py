@@ -1752,3 +1752,22 @@ def test_example_workflow_and_hygiene_leak_audit():
             assert tok not in low, f"Forbidden token {tok!r} leaked into {fpath.name}"
         assert "/home/" not in low, f"Machine home path leaked into {fpath.name}"
         assert "/mnt/" not in low, f"Machine mount path leaked into {fpath.name}"
+
+
+def test_salience_handle_summary_reentrant_lock_no_deadlock():
+    """Regression test: H3SalienceHandle.summary() calls memory_bytes() while holding _lock."""
+    handle = ktb.H3SalienceHandle(
+        prompt="Archmage Penguin walks across the moonlit observatory.",
+        entity_keywords=["penguin", "archmage"],
+        entity_match={"matched_keywords": {"penguin": [1], "archmage": [0]}},
+        blocks=(16, 20, 24),
+    )
+    sal = torch.ones((4, 8, 12), dtype=torch.float32)
+    handle.accumulate_cpu(sal, (4, 8, 12), block_idx=16, step_idx=3)
+    # Must NOT deadlock on re-entrant _lock acquisition via summary() -> memory_bytes()
+    s = handle.summary()
+    assert "H3SalienceHandle(" in s
+    assert "count=1" in s
+    assert "cpu_mem=" in s
+    assert handle.memory_bytes() == sal.numel() * sal.element_size()
+

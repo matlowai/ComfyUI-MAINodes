@@ -3451,7 +3451,7 @@ class H3SalienceHandle:
         self.capture_end_frac = float(capture_end_frac)
         self.query_chunk_size = max(1, int(query_chunk_size))
         self.head_chunk_size = max(1, int(head_chunk_size))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._sum_thw: Optional[torch.Tensor] = None
         self._count: int = 0
         self.grid_thw: Optional[Tuple[int, int, int]] = None
