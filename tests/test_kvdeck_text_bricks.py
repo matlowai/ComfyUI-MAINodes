@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
+import math
 import sys
 import types
 from pathlib import Path
@@ -207,6 +208,8 @@ def test_node_registration_and_init_hook():
         "MAINodes_H3DiTBrickKeystone",
         "MAINodes_H3PromptCardPatcher",
         "MAINodes_H3RetconShear",
+        "MAINodes_H3XAttnSalienceTap",
+        "MAINodes_H3DynamicRoomBrick",
     }
     assert set(ktb.NODE_CLASS_MAPPINGS.keys()) == expected_nodes
     assert set(ktb.NODE_DISPLAY_NAME_MAPPINGS.keys()) == expected_nodes
@@ -223,6 +226,36 @@ def test_node_registration_and_init_hook():
     assert dit_req["block_mode"][1]["default"] == "top8_strided"
     assert dit_req["blocks"][1]["default"] == "16,20,24,28,32,36,40,44"
     assert set(dit_req["block_mode"][0]) == {"top8_strided", "top16_strided", "all_50", "custom"}
+
+    # Verify v3 Salience Tap & Dynamic Room Brick display names and winning defaults
+    assert ktb.NODE_DISPLAY_NAME_MAPPINGS["MAINodes_H3XAttnSalienceTap"] == "H3 XAttn Subject Salience Tap (Zero-Mask)"
+    assert ktb.NODE_DISPLAY_NAME_MAPPINGS["MAINodes_H3DynamicRoomBrick"] == "H3 Dynamic Subject Room Brick (Step-0 Auto-Shear)"
+
+    tap_req = ktb.MAINodes_H3XAttnSalienceTap.INPUT_TYPES()["required"]
+    assert tap_req["blocks"][1]["default"] == "16,20,24,28,32,36,40,44"
+    assert tap_req["query_chunk_size"][1]["default"] == 1024
+    assert tap_req["head_chunk_size"][1]["default"] == 4
+    assert "<Subject 1>" in tap_req["entity_keywords"][1]["default"]
+    assert "penguin" in tap_req["entity_keywords"][1]["default"]
+
+    drb_req = ktb.MAINodes_H3DynamicRoomBrick.INPUT_TYPES()["required"]
+    assert drb_req["preset"][0] == [
+        "wide_lock_free_subject",
+        "cinematic_reframe",
+        "loose_story_beat",
+        "static_tripod_lock",
+        "custom",
+    ]
+    assert drb_req["preset"][1]["default"] == "wide_lock_free_subject"
+    assert drb_req["balance"][1]["default"] == 20.0
+    assert drb_req["ka_blocks"][1]["default"] == "16,20,24,28,32,36,40,44"
+    assert drb_req["gate_start_frac"][1]["default"] == 0.0
+    assert drb_req["gate_end_frac"][1]["default"] == 0.85
+    assert drb_req["taper_out_frac"][1]["default"] == 0.05
+    assert drb_req["autoshear_alpha"][1]["default"] == 0.99
+    assert drb_req["autoshear_tau"][1]["default"] == 0.42
+    assert drb_req["autoshear_temp"][1]["default"] == 0.05
+    assert drb_req["shear_all_blocks"][1]["default"] is True
 
     init_src = (REPO_ROOT / "__init__.py").read_text(encoding="utf-8")
     assert '"kvdeck_text_bricks"' in init_src
@@ -1123,6 +1156,507 @@ def test_prompt_card_patcher_dag_diff_tombstones_and_mock_http():
 
 
 # =============================================================================
+# 6.5 Dynamic Subject Room Brick (v3 — XAttn Salience Tap, Step-0 Auto-Shear & Presets)
+# =============================================================================
+
+def _make_stub_50block_h3_patcher(heads: int = 4, head_dim: int = 16, seed: int = 20261218):
+    """Build a lightweight 50-block synthetic MiniMax-H3 DiT ModelPatcher on CPU."""
+    gen = torch.Generator().manual_seed(seed)
+    dim = heads * head_dim
+
+    class _MiniH3Attn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.heads = heads
+            self.head_dim = head_dim
+            self.qkv_proj = nn.Linear(dim, dim * 3, bias=False)
+            self.q_norm = _SimpleRMSNorm(head_dim)
+            self.k_norm = _SimpleRMSNorm(head_dim)
+            self.out_proj = nn.Linear(dim, dim, bias=False)
+            with torch.no_grad():
+                self.qkv_proj.weight.normal_(0.0, 0.20, generator=gen)
+                self.out_proj.weight.normal_(0.0, 0.20, generator=gen)
+
+        def forward(self, x, rope_freqs=None, transformer_options=None):
+            xt = x.pop() if isinstance(x, list) else x
+            s_len = int(xt.shape[0])
+            q, k, v = self.qkv_proj(xt).split(dim, dim=-1)
+            q = self.q_norm(q.view(s_len, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+            k = self.k_norm(k.view(s_len, heads, head_dim)).transpose(0, 1).unsqueeze(0)
+            v = v.view(s_len, heads, head_dim).transpose(0, 1).unsqueeze(0)
+            o = F.scaled_dot_product_attention(q, k, v, scale=head_dim ** -0.5)
+            return self.out_proj(o.transpose(1, 2).reshape(s_len, dim))
+
+    class _Stub50Patcher:
+        def __init__(self, blocks: Optional[List[Any]] = None) -> None:
+            if blocks is None:
+                blocks = [types.SimpleNamespace(attn=_MiniH3Attn()) for _ in range(50)]
+            self.diffusion_model = types.SimpleNamespace(blocks=blocks)
+            self.object_patches: Dict[str, Any] = {}
+            self.wrappers: Dict[str, Any] = {}
+
+        def clone(self):
+            c = _Stub50Patcher(blocks=self.diffusion_model.blocks)
+            c.object_patches = dict(self.object_patches)
+            c.wrappers = dict(self.wrappers)
+            return c
+
+        def get_model_object(self, name: str):
+            return self.diffusion_model if name == "diffusion_model" else None
+
+        def add_wrapper_with_key(self, _wtype, key, fn):
+            self.wrappers[key] = fn
+
+        def add_object_patch(self, key, fn):
+            self.object_patches[key] = fn
+
+    return _Stub50Patcher()
+
+
+def _build_flow_sigmas(steps: int = 20, shift: float = 12.0) -> torch.Tensor:
+    vals = []
+    for i in range(steps):
+        t = 1.0 - (i / float(steps))
+        vals.append((shift * t) / (1.0 + (shift - 1.0) * t))
+    vals.append(0.0)
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def test_dynamic_room_brick_five_presets():
+    # 1. wide_lock_free_subject (default — Step-0 wide lock + log(0.01) all blocks)
+    p1 = ktb.resolve_dynamic_room_brick_preset("wide_lock_free_subject")
+    assert p1 == {
+        "preset": "wide_lock_free_subject",
+        "gate_start_frac": 0.0,
+        "gate_end_frac": 0.85,
+        "ramp_in_frac": 0.0,
+        "taper_out_frac": 0.05,
+        "autoshear_alpha": 0.99,
+        "autoshear_tau": 0.42,
+        "autoshear_temp": 0.05,
+        "balance": 20.0,
+        "shear_all_blocks": True,
+    }
+
+    # 2. cinematic_reframe (10%-85% 2-step push-in breath + log(0.01) all blocks)
+    p2 = ktb.resolve_dynamic_room_brick_preset("cinematic_reframe")
+    assert p2 == {
+        "preset": "cinematic_reframe",
+        "gate_start_frac": 0.10,
+        "gate_end_frac": 0.85,
+        "ramp_in_frac": 0.0,
+        "taper_out_frac": 0.05,
+        "autoshear_alpha": 0.99,
+        "autoshear_tau": 0.42,
+        "autoshear_temp": 0.05,
+        "balance": 20.0,
+        "shear_all_blocks": True,
+    }
+
+    # 3. loose_story_beat (25%-85% + alpha=0.85, tau=0.50, temp=0.06, all blocks)
+    p3 = ktb.resolve_dynamic_room_brick_preset("loose_story_beat")
+    assert p3 == {
+        "preset": "loose_story_beat",
+        "gate_start_frac": 0.25,
+        "gate_end_frac": 0.85,
+        "ramp_in_frac": 0.05,
+        "taper_out_frac": 0.05,
+        "autoshear_alpha": 0.85,
+        "autoshear_tau": 0.50,
+        "autoshear_temp": 0.06,
+        "balance": 20.0,
+        "shear_all_blocks": True,
+    }
+
+    # 4. static_tripod_lock (0%-100%, alpha=0.0, shear_all_blocks=False)
+    p4 = ktb.resolve_dynamic_room_brick_preset("static_tripod_lock")
+    assert p4 == {
+        "preset": "static_tripod_lock",
+        "gate_start_frac": 0.0,
+        "gate_end_frac": 1.0,
+        "ramp_in_frac": 0.0,
+        "taper_out_frac": 0.0,
+        "autoshear_alpha": 0.0,
+        "autoshear_tau": 0.42,
+        "autoshear_temp": 0.05,
+        "balance": 20.0,
+        "shear_all_blocks": False,
+    }
+
+    # 5. custom (reads every raw dial verbatim)
+    p5 = ktb.resolve_dynamic_room_brick_preset(
+        "custom",
+        balance=14.5,
+        gate_start_frac=0.15,
+        gate_end_frac=0.75,
+        ramp_in_frac=0.03,
+        taper_out_frac=0.08,
+        autoshear_alpha=0.77,
+        autoshear_tau=0.38,
+        autoshear_temp=0.09,
+        shear_all_blocks=False,
+    )
+    assert p5 == {
+        "preset": "custom",
+        "balance": 14.5,
+        "gate_start_frac": 0.15,
+        "gate_end_frac": 0.75,
+        "ramp_in_frac": 0.03,
+        "taper_out_frac": 0.08,
+        "autoshear_alpha": 0.77,
+        "autoshear_tau": 0.38,
+        "autoshear_temp": 0.09,
+        "shear_all_blocks": False,
+    }
+
+    # Verify named presets override stray raw dials deterministically
+    p1_override_check = ktb.resolve_dynamic_room_brick_preset(
+        "wide_lock_free_subject", gate_start_frac=0.45, autoshear_alpha=0.10, shear_all_blocks=False
+    )
+    assert p1_override_check == p1
+
+    with pytest.raises(ValueError, match="Unsupported preset"):
+        ktb.resolve_dynamic_room_brick_preset("nonexistent_preset")
+
+    # Verify node-level patching reflects each preset's block count & schedule
+    patcher = _make_stub_50block_h3_patcher(seed=1010)
+    sal_hw = torch.zeros(4, 4, dtype=torch.float32)
+    sal_hw[1:3, 1:3] = 1.0
+    handle = ktb.H3SalienceHandle(salience_hw=sal_hw)
+    latent = {"samples": torch.zeros(1, 24, 4, 8, 8), "clown_keyframe_slots": [0]}
+    node = ktb.MAINodes_H3DynamicRoomBrick()
+
+    m_wide, prev_wide, rep_wide = node.patch(patcher, latent, preset="wide_lock_free_subject", salience_handle=handle)
+    assert len(m_wide.object_patches) == 50
+    assert "preset=wide_lock_free_subject" in rep_wide
+    assert "min_bias=-4.6052" in rep_wide
+    assert prev_wide.ndim == 4 and prev_wide.shape[0] == 1 and prev_wide.shape[-1] == 3
+
+    m_cin, _, rep_cin = node.patch(patcher, latent, preset="cinematic_reframe", salience_handle=handle)
+    assert len(m_cin.object_patches) == 50
+    assert "gate=[0.10..0.85" in rep_cin
+
+    m_loose, _, rep_loose = node.patch(patcher, latent, preset="loose_story_beat", salience_handle=handle)
+    assert len(m_loose.object_patches) == 50
+    assert "gate=[0.25..0.85, ramp=0.05" in rep_loose
+    assert "alpha=0.85" in rep_loose
+
+    m_tripod, _, rep_tripod = node.patch(patcher, latent, preset="static_tripod_lock", salience_handle=handle)
+    assert len(m_tripod.object_patches) == 8  # Top-8 KA only, zero shear-only blocks!
+    assert "autoshear=off" in rep_tripod
+
+    m_custom, _, rep_custom = node.patch(
+        patcher, latent, preset="custom", balance=12.0, gate_start_frac=0.20,
+        autoshear_alpha=0.90, shear_all_blocks=False, salience_handle=handle,
+    )
+    assert len(m_custom.object_patches) == 8
+    assert "KA(12.0)" in rep_custom and "alpha=0.90" in rep_custom
+
+
+def test_xattn_salience_tap_bit_exact_and_sigma_1000_normalization():
+    # 1. Verify _resolve_sigma_from_timestep on MiniMax-H3 timestep=sigma*1000, topts["sigmas"], and raw sigma
+    sigmas = _build_flow_sigmas(steps=20, shift=12.0)
+    s_step5 = float(sigmas[5].item())
+    assert abs(ktb._resolve_sigma_from_timestep(torch.tensor([s_step5 * 1000.0]), sigmas) - s_step5) < 1e-5
+    assert abs(ktb._resolve_sigma_from_timestep(s_step5 * 1000.0, sigmas) - s_step5) < 1e-5
+    assert abs(ktb._resolve_sigma_from_timestep(torch.tensor([999.0]), sigmas, {"sigmas": torch.tensor([s_step5])}) - s_step5) < 1e-5
+    assert abs(ktb._resolve_sigma_from_timestep(s_step5, sigmas) - s_step5) < 1e-6
+
+    # 2. Verify chunked compute_xattn_entity_salience_from_qk parity vs unchunked reference
+    gen = torch.Generator().manual_seed(2026)
+    t_lat, hp, wp = 3, 4, 6
+    n_vid = t_lat * hp * wp
+    l_text = 20
+    q_vid = torch.randn(1, 6, n_vid, 16, generator=gen) * 0.2
+    k_txt = torch.randn(1, 6, l_text, 16, generator=gen) * 0.2
+    ent_vec = torch.randn(1, 6, 1, 16, generator=gen)
+    ent_vec = ent_vec / ent_vec.norm(dim=-1, keepdim=True)
+    ent_idx = [14, 15, 18]
+    k_txt[:, :, ent_idx, :] = ent_vec * 3.0
+    q_grid = q_vid.view(1, 6, t_lat, hp, wp, 16)
+    q_grid[:, :, :, 1:3, 1:3, :] = ent_vec.view(1, 6, 1, 1, 1, 16) * 3.5
+    q_vid = q_grid.reshape(1, 6, n_vid, 16)
+
+    sal_chunked = ktb.compute_xattn_entity_salience_from_qk(
+        q_vid, k_txt, ent_idx, (t_lat, hp, wp), query_chunk_size=13, head_chunk_size=2
+    )
+    sal_unchunked = ktb.compute_xattn_entity_salience_from_qk(
+        q_vid, k_txt, ent_idx, (t_lat, hp, wp), query_chunk_size=n_vid, head_chunk_size=6
+    )
+    assert float((sal_chunked - sal_unchunked).abs().max().item()) < 1e-6
+    assert float(sal_chunked[:, 1:3, 1:3].mean().item()) > float(sal_chunked[:, 0, 5].mean().item()) * 3.0
+
+    # 3. Verify MAINodes_H3XAttnSalienceTap is 100% read-only bit-exact (including Kijai list handoff)
+    patcher = _make_stub_50block_h3_patcher(heads=4, head_dim=16, seed=3030)
+    tap_node = ktb.MAINodes_H3XAttnSalienceTap()
+    prompt = "<Subject 2> penguin stands by the bookshelf while <Subject 1> clown lifts the glowing flask."
+    m_tapped, handle, report = tap_node.attach(
+        model=patcher,
+        prompt=prompt,
+        entity_keywords="<Subject 1>, <Subject 2>, penguin, clown, flask",
+        blocks="16,20,24,28,32,36,40,44",
+        capture_start_frac=0.20,
+        capture_end_frac=0.80,
+        query_chunk_size=16,
+        head_chunk_size=2,
+    )
+    assert "armed on 8 blocks" in report
+    assert len(m_tapped.object_patches) == 8
+    assert ktb.SALIENCE_TAP_WRAPPER_KEY in m_tapped.wrappers
+
+    # Video [1, 24, T=2, H=8, W=8] -> patch grid (2, 4, 4) = 32 tokens; text = 30 tokens (includes Ref2VA prefix offset!)
+    n_txt = 30
+    n_v = 2 * 4 * 4
+    seq_len = n_txt + n_v
+    layout = types.SimpleNamespace(seq_len=seq_len, segments=[(0, n_txt, "text"), (n_txt, seq_len, "video")])
+    x_video_lat = torch.zeros(1, 24, 2, 8, 8)
+    x_seq = torch.randn(seq_len, 64, generator=gen)
+
+    # Compare bit-exact outputs across steps: step 1 (frac=0.05 -> skipped), step 6 (frac=0.30 -> captured), step 19 (frac=0.95 -> skipped)
+    blk16_orig = patcher.diffusion_model.blocks[16].attn.forward
+    y_ref = blk16_orig(x_seq, rope_freqs=None, transformer_options={"minimax_h3_layout": layout})
+
+    for step_idx in (1, 6, 19):
+        ts_1000 = torch.tensor([float(sigmas[step_idx].item()) * 1000.0])
+
+        def _exec_step(_x_lat, _ts, _ctx, topts):
+            # Test BOTH tensor input AND Kijai list-wrapped input [x_seq]
+            y_t = m_tapped.object_patches["diffusion_model.blocks.16.attn.forward"](
+                x_seq, rope_freqs=None, transformer_options=topts
+            )
+            kijai_list = [x_seq]
+            y_l = m_tapped.object_patches["diffusion_model.blocks.16.attn.forward"](
+                kijai_list, rope_freqs=None, transformer_options=topts
+            )
+            # Original prev_fn popped kijai_list, NOT the read-only tap before prev_fn!
+            assert len(kijai_list) == 0
+            assert torch.equal(y_t, y_ref), f"Salience tap mutated output at step {step_idx}!"
+            assert torch.equal(y_l, y_ref), f"Salience tap mutated Kijai list output at step {step_idx}!"
+            return y_t
+
+        m_tapped.wrappers[ktb.SALIENCE_TAP_WRAPPER_KEY](
+            _exec_step, x_video_lat, ts_1000, None, {"sample_sigmas": sigmas, "minimax_h3_layout": layout}
+        )
+
+    assert handle.has_data is True
+    assert handle.captured_steps == [6]  # ONLY step 6 (frac=0.30) fell inside [0.20..0.80]!
+    assert handle.captured_blocks == {16}
+    assert handle.grid_thw == (2, 4, 4)
+
+    # Verify ~75 KB CPU footprint for full 141-frame MiniMax-H3 volume [42, 16, 28]
+    full_handle = ktb.H3SalienceHandle()
+    full_handle.accumulate_cpu(torch.zeros(42, 16, 28, dtype=torch.float32), (42, 16, 28), block_idx=16, step_idx=5)
+    assert full_handle.memory_bytes() == 42 * 16 * 28 * 4 == 75264
+
+    # Verify preview heatmap helper produces valid ComfyUI IMAGE [1, H, W, 3] in [0, 1]
+    prev = handle.to_preview_image(ktb.SoftShearConfig(), upscale=4)
+    assert prev.shape == (1, 16, 34, 3)  # 4*4=16 height, 16 + 2 divider + 16 = 34 width
+    assert prev.dtype == torch.float32
+    assert float(prev.min().item()) >= 0.0 and float(prev.max().item()) <= 1.0
+
+
+def test_dynamic_room_brick_log_w_monotonic_negative_qk_and_identity():
+    # Construct Q, K where EVERY q . k < 0 (strictly negative dot products!)
+    # Naive multiplicative key scaling (w * k) flips sign & INCREASES attention;
+    # exact additive softmax logit bias log(w_eff) guarantees strictly monotonic suppression!
+    B, H, S, D = 1, 2, 10, 16
+    q = torch.full((B, H, S, D), 1.0, dtype=torch.float32)
+    k = torch.full((B, H, S, D), -0.5, dtype=torch.float32)
+    # Distinguish keys so target key 0 has distinct negative dot product and unique value indicator
+    k[:, :, 0, :] = -0.6
+    k[:, :, 1, :] = -0.4
+    # Confirm EVERY single q . k dot product is strictly negative!
+    dots = torch.matmul(q, k.transpose(-2, -1)) * (D ** -0.5)
+    assert float(dots.max().item()) < 0.0
+
+    # Value channel 0 is 1.0 ONLY on key 0, so output[..., 0] reads exact attention probability on key 0!
+    v = torch.zeros(B, H, S, D, dtype=torch.float32)
+    v[:, :, 0, 0] = 1.0
+    v[:, :, 1, 1] = 1.0
+    v[:, :, 2:, 2] = 1.0
+
+    ki = torch.tensor([0, 1], dtype=torch.long)
+    ci = torch.tensor([2, 3, 4], dtype=torch.long)
+
+    # 1. Bit-exact identity at gate == 0.0 and at w == 1.0
+    out_plain = F.scaled_dot_product_attention(q, k, v, scale=D ** -0.5)
+    out_bias_g0, st_g0 = ktb.apply_autoshear_logit_bias_only_sdpa(
+        q, k, v, ki, timestep_gate=0.0, key_patch_weights=torch.tensor([0.01, 1.0])
+    )
+    assert torch.equal(out_bias_g0, out_plain) and st_g0["identity_shortcut"] == 1.0
+
+    out_bias_w1, st_w1 = ktb.apply_autoshear_logit_bias_only_sdpa(
+        q, k, v, ki, timestep_gate=1.0, key_patch_weights=torch.tensor([1.0, 1.0])
+    )
+    assert torch.equal(out_bias_w1, out_plain) and st_w1["identity_shortcut"] == 1.0
+
+    out_ka_g0, st_ka_g0 = ktb.apply_dynamic_subject_room_brick_sdpa(
+        q, k, v, ki, ci, balance=20.0, timestep_gate=0.0, key_patch_weights=torch.tensor([0.01, 1.0])
+    )
+    assert torch.equal(out_ka_g0, out_plain) and st_ka_g0["identity_shortcut"] == 1.0
+
+    out_ka_b1_w1, st_ka_id = ktb.apply_dynamic_subject_room_brick_sdpa(
+        q, k, v, ki, ci, balance=1.0, timestep_gate=1.0, key_patch_weights=torch.tensor([1.0, 1.0])
+    )
+    assert torch.equal(out_ka_b1_w1, out_plain) and st_ka_id["identity_shortcut"] == 1.0
+
+    # 2. Strict monotonic suppression on key 0 across w in [1.0, 0.5, 0.15, 0.01] even with all q.k < 0!
+    probs_k0_bias = []
+    probs_k0_ka = []
+    for w_subj in (1.0, 0.5, 0.15, 0.01):
+        w_vec = torch.tensor([w_subj, 1.0], dtype=torch.float32)
+        out_b, st_b = ktb.apply_autoshear_logit_bias_only_sdpa(
+            q, k, v, ki, timestep_gate=1.0, key_patch_weights=w_vec
+        )
+        # Verify exact match to explicit reference exp(s + log(w)) = w * exp(s)
+        bias_ref = torch.zeros(1, 1, 1, S, dtype=torch.float32)
+        bias_ref[0, 0, 0, 0] = math.log(w_subj)
+        ref_b = torch.matmul(torch.softmax(dots + bias_ref, dim=-1), v)
+        assert float((out_b - ref_b).abs().max().item()) < 1e-5
+        probs_k0_bias.append(float(out_b[0, 0, 5, 0].item()))
+
+        out_k, st_k = ktb.apply_dynamic_subject_room_brick_sdpa(
+            q, k, v, ki, ci, balance=20.0, timestep_gate=1.0, key_patch_weights=w_vec
+        )
+        probs_k0_ka.append(float(out_k[0, 0, 5, 0].item()))
+        if w_subj == 0.01:
+            assert abs(st_b["min_logit_bias"] - math.log(0.01)) < 1e-4
+            assert abs(st_k["min_logit_bias"] - math.log(0.01)) < 1e-4
+
+    assert probs_k0_bias[0] > probs_k0_bias[1] > probs_k0_bias[2] > probs_k0_bias[3]
+    assert probs_k0_ka[0] > probs_k0_ka[1] > probs_k0_ka[2] > probs_k0_ka[3]
+    # Static key 1 (w=1.0) stays strongly boosted under KA(20) while sheared key 0 drops dramatically!
+    assert probs_k0_bias[3] < probs_k0_bias[0] * 0.02
+    assert probs_k0_ka[3] < probs_k0_ka[0] * 0.05
+
+
+def test_dynamic_room_brick_lowvram_kijai_list_handoff_and_50block_patch():
+    gen = torch.Generator().manual_seed(4040)
+    patcher = _make_stub_50block_h3_patcher(heads=4, head_dim=16, seed=4040)
+    sigmas = _build_flow_sigmas(steps=20, shift=12.0)
+
+    # Synthetic salience map [4, 4]: bottom-left 2x2 = dynamic subject (1.0), rest = static room (0.0)
+    sal_hw = torch.zeros(4, 4, dtype=torch.float32)
+    sal_hw[2:4, 0:2] = 1.0
+    handle = ktb.H3SalienceHandle(salience_hw=sal_hw)
+
+    # Video latent [1, 24, T=4, H=8, W=8] -> patch grid (4, 4, 4) = 64 video tokens
+    # Held frames: frame 0 = Room-A capstone front anchor; frame 1 = carried context; frames 2..3 = live generated
+    x_video_lat = torch.zeros(1, 24, 4, 8, 8)
+    denoise_mask = torch.ones(1, 1, 4, 8, 8, dtype=torch.float32)
+    denoise_mask[:, :, 0] = 0.0  # Room-A capstone front anchor
+    denoise_mask[:, :, 1] = 0.0  # Carried context frame
+    latent_front = {"samples": x_video_lat, "clown_keyframe_slots": [0]}
+
+    drb_node = ktb.MAINodes_H3DynamicRoomBrick()
+    m_drb, preview_img, report = drb_node.patch(
+        model=patcher,
+        latent=latent_front,
+        preset="wide_lock_free_subject",
+        salience_handle=handle,
+    )
+    assert len(m_drb.object_patches) == 50
+    assert "patched 50/50 blocks" in report
+    assert "placement=front-only (recommended)" in report
+    assert preview_img.shape[0] == 1 and preview_img.shape[-1] == 3
+
+    n_txt = 10
+    n_vid = 4 * 4 * 4
+    seq_len = n_txt + n_vid
+    layout = types.SimpleNamespace(seq_len=seq_len, segments=[(0, n_txt, "text"), (n_txt, seq_len, "video")])
+    x_seq = torch.randn(seq_len, 64, generator=gen)
+
+    # Plain unpatched outputs for block 16 (Top-8 KA+shear) and block 5 (shear-only)
+    y16_orig = patcher.diffusion_model.blocks[16].attn.forward(x_seq, rope_freqs=None, transformer_options={"minimax_h3_layout": layout})
+    y5_orig = patcher.diffusion_model.blocks[5].attn.forward(x_seq, rope_freqs=None, transformer_options={"minimax_h3_layout": layout})
+
+    # 1. Step 0 (frac=0.00 -> gate=1.0, Step-0 static room lock!): BOTH block 16 and block 5 active, Kijai list handoff works!
+    captured_states: List[Dict[str, Any]] = []
+
+    def _exec_step0(_x_lat, _ts, _ctx, topts, **_kw):
+        captured_states.append(topts[ktb.DYN_ROOM_BRICK_WRAPPER_KEY])
+        assert topts[ktb.DYN_ROOM_BRICK_WRAPPER_KEY]["gate"] == 1.0
+        # Block 16 (Top-8 KA + log(0.01) shear) — tensor vs Kijai list-wrapped handoff
+        y16_t = m_drb.object_patches["diffusion_model.blocks.16.attn.forward"](
+            x_seq, rope_freqs=None, transformer_options=topts
+        )
+        list16 = [x_seq]
+        y16_l = m_drb.object_patches["diffusion_model.blocks.16.attn.forward"](
+            list16, rope_freqs=None, transformer_options=topts
+        )
+        assert len(list16) == 0, "Kijai list handoff must pop() hidden state on active block!"
+        assert torch.allclose(y16_t, y16_l, atol=1e-6)
+        assert float((y16_t - y16_orig).abs().max().item()) > 1e-4
+
+        # Block 5 (non-KA single-SDPA log(0.01) shear-only) — tensor vs Kijai list-wrapped handoff
+        y5_t = m_drb.object_patches["diffusion_model.blocks.5.attn.forward"](
+            x_seq, rope_freqs=None, transformer_options=topts
+        )
+        list5 = [x_seq]
+        y5_l = m_drb.object_patches["diffusion_model.blocks.5.attn.forward"](
+            list5, rope_freqs=None, transformer_options=topts
+        )
+        assert len(list5) == 0, "Kijai list handoff must pop() hidden state on shear-only block!"
+        assert torch.allclose(y5_t, y5_l, atol=1e-6)
+        assert float((y5_t - y5_orig).abs().max().item()) > 1e-4
+        return y16_t
+
+    m_drb.wrappers[ktb.DYN_ROOM_BRICK_WRAPPER_KEY](
+        _exec_step0,
+        x_video_lat,
+        torch.tensor([float(sigmas[0].item()) * 1000.0]),  # Real MiniMax-H3 sigma*1000!
+        None,
+        {"sample_sigmas": sigmas, "minimax_h3_layout": layout},
+        denoise_mask=denoise_mask,
+    )
+    # Zero persistent per-step cache retained after step finishes!
+    assert len(captured_states[0]["cache"]) == 0
+
+    # 2. Step 19 (frac=0.95 >= 0.90 -> gate=0.0): BIT-EXACT passthrough on both block 16 & block 5!
+    def _exec_step19(_x_lat, _ts, _ctx, topts, **_kw):
+        assert topts[ktb.DYN_ROOM_BRICK_WRAPPER_KEY]["gate"] == 0.0
+        list16 = [x_seq]
+        y16_pass = m_drb.object_patches["diffusion_model.blocks.16.attn.forward"](
+            list16, rope_freqs=None, transformer_options=topts
+        )
+        list5 = [x_seq]
+        y5_pass = m_drb.object_patches["diffusion_model.blocks.5.attn.forward"](
+            list5, rope_freqs=None, transformer_options=topts
+        )
+        assert len(list16) == 0 and len(list5) == 0
+        assert torch.equal(y16_pass, y16_orig), "gate==0.0 must be bit-exact passthrough on KA block!"
+        assert torch.equal(y5_pass, y5_orig), "gate==0.0 must be bit-exact passthrough on shear-only block!"
+        return y16_pass
+
+    m_drb.wrappers[ktb.DYN_ROOM_BRICK_WRAPPER_KEY](
+        _exec_step19,
+        x_video_lat,
+        torch.tensor([float(sigmas[19].item()) * 1000.0]),
+        None,
+        {"sample_sigmas": sigmas, "minimax_h3_layout": layout},
+        denoise_mask=denoise_mask,
+    )
+
+    # 3. Verify chaining MAINodes_H3DynamicRoomBrick -> MAINodes_H3DiTBrickKeystone cleanly composes!
+    cond = [[torch.zeros(1, n_txt, 64), {"kvdeck_brick_spans": [
+        {"name": "cast", "role": "cast", "start": 0, "end": 4, "weight": 2.0},
+        {"name": "room_a", "role": "location", "start": 4, "end": n_txt, "weight": 0.7},
+    ]}]]
+    dit_node = ktb.MAINodes_H3DiTBrickKeystone()
+    m_chained, dit_rep = dit_node.patch(m_drb, cond, strength=1.0, block_mode="top8_strided")
+    assert "chained_upstream=[16, 20, 24, 28, 32, 36, 40, 44]" in dit_rep
+
+    # 4. Verify back capstone tip appears when clown_keyframe_back is set
+    latent_front_back = {
+        "samples": x_video_lat,
+        "clown_keyframe_slots": [0],
+        "clown_keyframe_back": torch.zeros(1, 24, 1, 8, 8),
+    }
+    _, _, rep_fb = drb_node.patch(patcher, latent_front_back, preset="wide_lock_free_subject", salience_handle=handle)
+    assert "Back capstone slot detected" in rep_fb
+
+
+# =============================================================================
 # 7. Example Workflow Validity & Zero Host-Path / Internal-Codename Leaks
 # =============================================================================
 
@@ -1207,6 +1741,7 @@ def test_example_workflow_and_hygiene_leak_audit():
     ]
     files_to_scan = [
         REPO_ROOT / "kvdeck_text_bricks.py",
+        REPO_ROOT / "README.md",
         REPO_ROOT / "docs" / "KVDECK_TEXT_BRICKS.md",
         REPO_ROOT / "examples" / "h3_kvdeck_text_bricks_storyboard_api.json",
         REPO_ROOT / "examples" / "kvdeck_retconshear_world_workflow.json",

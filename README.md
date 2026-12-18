@@ -97,6 +97,16 @@ Two new MiniMax-H3 suites on the `experimental` branch:
   - **H3 Anti-Brick VAE Decode (`H3AntiBrickVAEDecode`)**: `~15ms` GPU Float32 seam-lift removing MiniMax-H3 ViT3DDecoder's `16×16` disjoint unpatchify grid before Stage-2 re-encode & export.
   - **Fast 55–73s Native HD De-Smear (`H3AnimeHoldExpand`, `H3AnimeHoldRecover`, `H3Anime48fpsK3Clock`, `H3MiniJerkGuide`, `H3AutoBurstInpaintMask`)**: uniform `hold=4` (`12fps` anime) or `hold=2` (`24fps` live-action) 2-step LCM `K=3` Stage 2 + untouched Step-1 audio, with optional `4.1 MB` `MiniJerkGuide v2` (`strength=0.85`). Ready-to-drop workflows: [`motion_pipeline_exp83_fast_lcm_antibrick.json`](examples/motion_pipeline_exp83_fast_lcm_antibrick.json), [`motion_pipeline_exp84_minijerk_lcm_58s.json`](examples/motion_pipeline_exp84_minijerk_lcm_58s.json), [`motion_pipeline_exp84_auto_burst_infill_90s.json`](examples/motion_pipeline_exp84_auto_burst_infill_90s.json). Weights & interactive comparisons: [`MATLOWAI/minimax-h3-turbo-shrink`](https://huggingface.co/MATLOWAI/minimax-h3-turbo-shrink) · [Turbo Shrink Space](https://huggingface.co/spaces/MATLOWAI/turbo-shrink).
 
+## KVDeck Text Bricks & Dynamic Subject Room Brick (v3, alpha)
+
+Multi-shot MiniMax-H3 continuity & prompt-brick caching suite (`MAINodes/KVDeck Text Bricks`, [`kvdeck_text_bricks.py`](kvdeck_text_bricks.py), full guide: [`docs/KVDECK_TEXT_BRICKS.md`](docs/KVDECK_TEXT_BRICKS.md)):
+
+- **Zero-Mask Dynamic Subject Room Brick (`MAINodes_H3XAttnSalienceTap` + `MAINodes_H3DynamicRoomBrick`):** Locks static room architecture from **Step 0** while freeing dynamic subjects to walk, gesture, and re-block on return shots — with **zero SAM, zero DINO, and zero manual masks**:
+  - `MAINodes_H3XAttnSalienceTap` runs read-only, bit-exact `Q_video × K_text` cross-attention collection on MiniMax-H3 Top-8 blocks (`16,20,24,28,32,36,40,44`) during Clip 1 (`< 150 MB` chunked transient VRAM, `~75 KB` CPU `H3_SALIENCE_HANDLE`).
+  - `MAINodes_H3DynamicRoomBrick` (wired after `H3ClownKeyframe`, recommended `placement="capstone front"`) applies `KA(20)` on Top-8 + exact additive softmax logit bias `log(w_eff)` (`log(0.01) = -4.605` on dynamic subject patches, `0.0` on static room geometry) across all 50 DiT blocks, with 5 built-in presets (`wide_lock_free_subject` default, `cinematic_reframe`, `loose_story_beat`, `static_tripod_lock`, `custom`) and full dial overrides.
+  - **Measured Clip-3 return results (`wide_lock_free_subject` / `arm3`, clean 20-step base):** **`SSIM = 0.594`** wide room lock, **`2.321×`** dynamic subject freedom (**`4.75×`** vs always-on `KA(20)` `arm0`), **`8×↓`** end-of-clip doorway yank (`0.0108` vs `0.0861`), and **100% `--lowvram` / consumer `16–32 GB` block-streaming / Kijai `list`-handoff compatible** (head-chunked SDPA, zero persistent per-block GPU weight caches, bit-exact passthrough when `gate == 0.0`).
+- **3-Lane Storyboard Bus, `RetconShear` *(B10)* & Top-8 Dual-Keystone:** `MAINodes_H3TextBrickCompile`, `MAINodes_H3SceneBankStore`, `MAINodes_H3TextBrickAssemble`, `MAINodes_H3TextBrickSaveLoad`, `MAINodes_H3DiTBrickKeystone`, `MAINodes_H3PromptCardPatcher`, and `MAINodes_H3RetconShear` (`3.40×` long-context prefill speedup, `-99.1%` ghost-prop respawns).
+
 ## Dials (alpha)
 
 Training-free steering sliders for MiniMax H3 (also MOSS-Image, and Krea 2 with limits). A **dial** is a ~14 KB file
@@ -199,7 +209,7 @@ Cloned before 2026-08-19 and `git pull` errors? Run
 `git fetch origin && git reset --hard origin/main`, or re-clone.
 
 Restart ComfyUI. Nodes appear under `latent/minimax/motion`,
-`image/minimax/motion`, `sampling/custom_sampling/schedulers`, `MAINodes/Dials`, `MAINodes/Motion`, and `MAINodes/Accel`.
+`image/minimax/motion`, `sampling/custom_sampling/schedulers`, `MAINodes/Dials`, `MAINodes/Motion`, `MAINodes/Accel`, and `MAINodes/KVDeck Text Bricks`.
 
 ## Support MAINodes
 

@@ -1,6 +1,6 @@
 """KVDeck Text Bricks for MiniMax-H3 (`Qwen3-VL-32B`) in ComfyUI-MAINodes.
 
-Zero edits to ComfyUI core. Self-contained runtime engine + 7 ergonomic nodes:
+Zero edits to ComfyUI core. Self-contained runtime engine + 9 ergonomic nodes:
   1. MAINodes_H3TextBrickCompile  — compile reusable [World]/[Cast]/[Location]/[Camera]
                                     prompt blocks (+ optional ref image) into cached
                                     KVDECK_TEXT_BRICK objects (FP8/BF16, RAM LRU,
@@ -30,6 +30,16 @@ Zero edits to ComfyUI core. Self-contained runtime engine + 7 ergonomic nodes:
                                     component zero-residual verification, SHA-256
                                     receipt generation, and ContextNoise x KA safety
                                     diagnostics.
+  8. MAINodes_H3XAttnSalienceTap  — read-only, bit-exact internal Q_video x K_text
+                                    cross-attention subject salience tap on MiniMax-H3
+                                    Top-8 blocks during Source Clip 1 generation (zero
+                                    SAM/DINO/manual masks, <150 MB transient VRAM,
+                                    ~75 KB CPU H3_SALIENCE_HANDLE).
+  9. MAINodes_H3DynamicRoomBrick  — Step-0 static room lock + internal Q_video x K_text
+                                    subject auto-shear (`log(0.01) = -4.605` additive
+                                    softmax logit bias across all DiT blocks + KA(20)
+                                    on Top-8), 100% --lowvram / block-streaming /
+                                    Kijai list-handoff safe.
 """
 from __future__ import annotations
 
@@ -38,6 +48,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -70,14 +81,89 @@ QWEN3VL_32B_ROPE_DIMS = (24, 20, 20)
 KVB_SCHEMA_VERSION = "kvdeck.h3.text_brick.v1"
 KVCORE_MANIFEST_VERSION = "kvcore.prompt_cards.b10.v1"
 RETCONSHEAR_SCHEMA_VERSION = "kvdeck.retconshear.b10.v1"
+DYN_ROOM_BRICK_SCHEMA_VERSION = "kvdeck.dynamic_room_brick.v3"
 
 DEFAULT_T0_PRIMER_TEXT = "Scene description and visual continuity notes:\n"
 DIT_KEYSTONE_WRAPPER_KEY = "mainodes_kvdeck_dit_brick_keystone"
+DYN_ROOM_BRICK_WRAPPER_KEY = "mainodes_kvdeck_dynamic_room_brick"
+SALIENCE_TAP_WRAPPER_KEY = "mainodes_kvdeck_xattn_salience_tap"
 
 DIT_KEYSTONE_BLOCK_MODES = ("top8_strided", "top16_strided", "all_50", "custom")
 DIT_KEYSTONE_TOP8_STRIDED_BLOCKS = (16, 20, 24, 28, 32, 36, 40, 44)
 DIT_KEYSTONE_TOP16_STRIDED_BLOCKS = (14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44)
 DIT_KEYSTONE_DEFAULT_BLOCKS_STR = "16,20,24,28,32,36,40,44"
+
+DEFAULT_SALIENCE_ENTITY_KEYWORDS = (
+    "<Subject 1>, <Subject 2>, penguin, clown, flask, bottle, potion, apple"
+)
+DEFAULT_SALIENCE_CAPTURE_START_FRAC = 0.20
+DEFAULT_SALIENCE_CAPTURE_END_FRAC = 0.80
+DEFAULT_SALIENCE_QUERY_CHUNK_SIZE = 1024
+DEFAULT_SALIENCE_HEAD_CHUNK_SIZE = 4
+
+DEFAULT_DYN_ROOM_BALANCE = 20.0
+DEFAULT_DYN_ROOM_GATE_START_FRAC = 0.0
+DEFAULT_DYN_ROOM_GATE_END_FRAC = 0.85
+DEFAULT_DYN_ROOM_RAMP_IN_FRAC = 0.0
+DEFAULT_DYN_ROOM_TAPER_OUT_FRAC = 0.05
+DEFAULT_DYN_ROOM_AUTOSHEAR_ALPHA = 0.99
+DEFAULT_DYN_ROOM_AUTOSHEAR_TAU = 0.42
+DEFAULT_DYN_ROOM_AUTOSHEAR_TEMP = 0.05
+
+DYN_ROOM_BRICK_PRESET_NAMES = (
+    "wide_lock_free_subject",
+    "cinematic_reframe",
+    "loose_story_beat",
+    "static_tripod_lock",
+    "custom",
+)
+
+DYN_ROOM_BRICK_PRESETS: Dict[str, Dict[str, Any]] = {
+    "wide_lock_free_subject": {
+        "gate_start_frac": 0.0,
+        "gate_end_frac": 0.85,
+        "ramp_in_frac": 0.0,
+        "taper_out_frac": 0.05,
+        "autoshear_alpha": 0.99,
+        "autoshear_tau": 0.42,
+        "autoshear_temp": 0.05,
+        "balance": 20.0,
+        "shear_all_blocks": True,
+    },
+    "cinematic_reframe": {
+        "gate_start_frac": 0.10,
+        "gate_end_frac": 0.85,
+        "ramp_in_frac": 0.0,
+        "taper_out_frac": 0.05,
+        "autoshear_alpha": 0.99,
+        "autoshear_tau": 0.42,
+        "autoshear_temp": 0.05,
+        "balance": 20.0,
+        "shear_all_blocks": True,
+    },
+    "loose_story_beat": {
+        "gate_start_frac": 0.25,
+        "gate_end_frac": 0.85,
+        "ramp_in_frac": 0.05,
+        "taper_out_frac": 0.05,
+        "autoshear_alpha": 0.85,
+        "autoshear_tau": 0.50,
+        "autoshear_temp": 0.06,
+        "balance": 20.0,
+        "shear_all_blocks": True,
+    },
+    "static_tripod_lock": {
+        "gate_start_frac": 0.0,
+        "gate_end_frac": 1.0,
+        "ramp_in_frac": 0.0,
+        "taper_out_frac": 0.0,
+        "autoshear_alpha": 0.0,
+        "autoshear_tau": 0.42,
+        "autoshear_temp": 0.05,
+        "balance": 20.0,
+        "shear_all_blocks": False,
+    },
+}
 
 CONTEXT_NOISE_KA_MASK_CUTOFF = 0.50
 CONTEXT_NOISE_HIGH_MASK_WARN = 0.60
@@ -2857,7 +2943,836 @@ def build_retconshear_receipt(
 
 
 # =============================================================================
-# 10. Seven ComfyUI Nodes (MAINodes Conventions)
+# 9.5 Dynamic Subject Room Brick (v3 — Internal Q_video x K_text Salience Tap
+#     & Step-0 Static Room Lock + All-Block log(w_eff) Auto-Shear)
+# =============================================================================
+
+_XATTN_FALLBACK_TOKEN_RE = re.compile(
+    r"<(?:Subject|Picture|Audio|Video)\s+\d+>|</?d>|[A-Za-z]+(?:'[A-Za-z]+)?|\d+|[^\sA-Za-z0-9]"
+)
+
+
+def _project_minimax_h3_qkv(
+    self_attn: Any,
+    xt: torch.Tensor,
+    rope_freqs: Any,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project MiniMax-H3 `Attention` `(q, k, v)` into `[1, H, S_len, d]`.
+
+    Compatible with both live ComfyUI `MiniMaxH3Model` (CUDA/FP8/INT8/block-streamed)
+    and pure-CPU synthetic test stubs. Stores zero persistent weights or caches.
+    """
+    s_len = int(xt.shape[0])
+    device = xt.device
+    q, k, v = self_attn.qkv_proj(xt).split(self_attn.heads * self_attn.head_dim, dim=-1)
+    v = v.view(s_len, self_attn.heads, self_attn.head_dim)
+    if rope_freqs is not None:
+        try:
+            import comfy.model_management as mm
+            import comfy.quant_ops as qo
+
+            q = q.view(1, s_len, self_attn.heads, self_attn.head_dim)
+            k = k.view(1, s_len, self_attn.heads, self_attn.head_dim)
+            qw = mm.cast_to(self_attn.q_norm.weight, device=device)
+            kw = mm.cast_to(self_attn.k_norm.weight, device=device)
+            rot = rope_freqs.shape[-3] * 2
+            q, k = qo.ck.rms_rope_split_half(
+                q, k, rope_freqs, qw, kw, epsilon=self_attn.q_norm.eps, rot_dim=rot
+            )
+            q, k = q[0], k[0]
+        except Exception:
+            qv = q.view(s_len, self_attn.heads, self_attn.head_dim)
+            kv = k.view(s_len, self_attn.heads, self_attn.head_dim)
+            q = self_attn.q_norm(qv) if getattr(self_attn, "q_norm", None) is not None else qv
+            k = self_attn.k_norm(kv) if getattr(self_attn, "k_norm", None) is not None else kv
+    else:
+        qv = q.view(s_len, self_attn.heads, self_attn.head_dim)
+        kv = k.view(s_len, self_attn.heads, self_attn.head_dim)
+        q = self_attn.q_norm(qv) if getattr(self_attn, "q_norm", None) is not None else qv
+        k = self_attn.k_norm(kv) if getattr(self_attn, "k_norm", None) is not None else kv
+    return (
+        q.transpose(0, 1).unsqueeze(0),
+        k.transpose(0, 1).unsqueeze(0),
+        v.transpose(0, 1).unsqueeze(0),
+    )
+
+
+def _extract_hf_tokenizer_from_clip(clip: Any) -> Any:
+    """Best-effort extraction of an HF/Qwen tokenizer from ComfyUI CLIP (returns None if unavailable)."""
+    if clip is None:
+        return None
+    tok_root = getattr(clip, "tokenizer", None)
+    if tok_root is None:
+        return None
+    for attr in ("qwen3vl_32b", "minimax", "llama"):
+        sub = getattr(tok_root, attr, None)
+        if sub is not None:
+            inner = getattr(sub, "tokenizer", None)
+            if inner is not None:
+                return inner
+    inner = getattr(tok_root, "tokenizer", None)
+    if inner is not None:
+        return inner
+    if hasattr(tok_root, "encode") and hasattr(tok_root, "decode"):
+        return tok_root
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class TimestepGateConfig:
+    """Configuration for timestep-gated `MAINodes_H3DynamicRoomBrick` control.
+
+    Defaults match the Step-0 static-room lock recipe (`0%-85%` full gate,
+    `0.05` smooth raised-cosine taper-out, `0.0` at final polish steps).
+    """
+
+    enabled: bool = True
+    start_frac: float = DEFAULT_DYN_ROOM_GATE_START_FRAC      # 0.00 -> Step-0 static room lock!
+    end_frac: float = DEFAULT_DYN_ROOM_GATE_END_FRAC          # 0.85 -> active over 0%-85%
+    ramp_in_frac: float = DEFAULT_DYN_ROOM_RAMP_IN_FRAC       # 0.00 -> immediate full gate at start_frac
+    taper_out_frac: float = DEFAULT_DYN_ROOM_TAPER_OUT_FRAC   # 0.05 -> smooth taper [0.85, 0.90) -> 0.0
+
+
+def compute_timestep_gate_from_frac(
+    frac: float,
+    cfg: TimestepGateConfig = TimestepGateConfig(),
+    *,
+    step_width: float = 0.05,
+) -> float:
+    """Evaluate scalar timestep gate in `[0.0, 1.0]` at denoising progress `frac in [0, 1]`.
+
+    Guarantees:
+      - If `cfg.enabled is False`: returns `1.0` for all `frac`.
+      - Strictly `0.0` for all `frac < cfg.start_frac`.
+      - Strictly active (`> 0.0`, peaking at `1.0`) for `cfg.start_frac <= frac < cfg.end_frac`.
+      - Smooth raised-cosine taper over `[cfg.end_frac, cfg.end_frac + cfg.taper_out_frac)`,
+        reaching exact `0.0` for `frac >= cfg.end_frac + cfg.taper_out_frac`.
+    """
+    if not cfg.enabled:
+        return 1.0
+
+    f = float(frac)
+    start = float(cfg.start_frac)
+    end = float(cfg.end_frac)
+    eps = 1e-9
+
+    if f < start - eps:
+        return 0.0
+
+    if f < end - eps:
+        ramp = float(cfg.ramp_in_frac)
+        if ramp <= 0.0 or f >= start + ramp - eps:
+            return 1.0
+        u = min(1.0, max(0.0, (f - start + 0.5 * max(step_width, 1e-4)) / ramp))
+        return float(0.5 * (1.0 - math.cos(math.pi * u)))
+
+    taper = float(cfg.taper_out_frac)
+    if taper <= 0.0 or f >= end + taper - eps:
+        return 0.0
+    u = min(1.0, max(0.0, (f - end + 0.5 * max(step_width, 1e-4)) / taper))
+    return float(0.5 * (1.0 + math.cos(math.pi * u)))
+
+
+def _resolve_sigma_from_timestep(
+    timestep: Any,
+    sigmas: Any,
+    topts: Optional[Dict[str, Any]] = None,
+) -> float:
+    """Resolve current sigma onto the exact same scale as `sample_sigmas`.
+
+    Live ComfyUI `MiniMaxH3Model` passes `timestep = sigma * 1000.0` (0..1000) while
+    `sample_sigmas` lives in `[0, 1]` (and `transformer_options["sigmas"]` carries the
+    unscaled current sigma). Synthetic tests may pass raw `sigma` directly in `timestep`.
+    """
+    if isinstance(topts, dict) and topts.get("sigmas") is not None:
+        s_cur = topts["sigmas"]
+        t_val = float(s_cur.flatten()[0].item()) if torch.is_tensor(s_cur) else float(s_cur)
+    else:
+        t_val = float(timestep.flatten()[0].item()) if torch.is_tensor(timestep) else float(timestep)
+
+    if sigmas is not None:
+        if torch.is_tensor(sigmas):
+            s_max = float(sigmas.detach().float().max().item()) if sigmas.numel() > 0 else 1.0
+        else:
+            s_seq = [float(x) for x in sigmas]
+            s_max = max(s_seq) if s_seq else 1.0
+        if t_val > 1.5 and s_max <= 1.5:
+            return t_val / 1000.0
+    return t_val
+
+
+def compute_timestep_gate_from_sigma(
+    sigma_cur: float,
+    sigmas: Sequence[float],
+    cfg: TimestepGateConfig = TimestepGateConfig(),
+) -> Tuple[float, int]:
+    """Resolve `(timestep_gate, step_idx)` from `(sigma_cur, sample_sigmas)`."""
+    s_list = [float(x) for x in sigmas]
+    n_steps = max(1, len(s_list) - 1)
+    active = s_list[:n_steps]
+    cur = float(sigma_cur)
+    step_idx = min(range(len(active)), key=lambda i: abs(active[i] - cur))
+    gate = compute_timestep_gate_from_frac(
+        step_idx / float(n_steps),
+        cfg,
+        step_width=1.0 / float(n_steps),
+    )
+    return float(gate), int(step_idx)
+
+
+@dataclasses.dataclass(frozen=True)
+class SoftShearConfig:
+    """Parameters for smooth soft-shear `log(w_eff)` damping of dynamic subject patches.
+
+    Defaults (`alpha=0.99, tau=0.42, temp=0.05`) keep static room geometry at
+    `w_patch = 1.00` (`bias = 0.0`) while damping peak dynamic subject patches to
+    `w_min = 0.01` -> exact additive softmax logit bias `log(0.01) = -4.6052`.
+    """
+
+    alpha: float = DEFAULT_DYN_ROOM_AUTOSHEAR_ALPHA
+    tau: float = DEFAULT_DYN_ROOM_AUTOSHEAR_TAU
+    temp: float = DEFAULT_DYN_ROOM_AUTOSHEAR_TEMP
+    low_pct: float = 0.0
+    high_pct: float = 100.0
+
+
+def tokenize_with_char_spans(
+    prompt: str,
+    tokenizer: Any = None,
+) -> Tuple[List[str], List[Tuple[int, int]]]:
+    """Return `(token_strings, char_spans)` using an HF/Qwen tokenizer or deterministic fallback."""
+    if tokenizer is not None:
+        try:
+            enc = tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
+            ids = list(enc["input_ids"])
+            spans = [(int(a), int(b)) for a, b in enc["offset_mapping"]]
+            toks = [tokenizer.decode([tid]) for tid in ids]
+            if len(toks) == len(spans) and len(toks) > 0:
+                return toks, spans
+        except Exception:
+            pass
+
+        try:
+            ids = list(tokenizer.encode(prompt, add_special_tokens=False))
+            toks_s: List[str] = []
+            spans_s: List[Tuple[int, int]] = []
+            cursor = 0
+            for tid in ids:
+                piece = tokenizer.decode([tid])
+                toks_s.append(piece)
+                needle = piece.strip() if piece.strip() else piece
+                pos = prompt.find(needle, cursor) if needle else -1
+                if pos >= 0:
+                    c0 = pos
+                    c1 = pos + len(needle)
+                    cursor = c1
+                else:
+                    c0 = cursor
+                    c1 = min(len(prompt), cursor + max(1, len(piece)))
+                    cursor = c1
+                spans_s.append((c0, c1))
+            if toks_s:
+                return toks_s, spans_s
+        except Exception:
+            pass
+
+    toks_fb: List[str] = []
+    spans_fb: List[Tuple[int, int]] = []
+    for m in _XATTN_FALLBACK_TOKEN_RE.finditer(prompt):
+        toks_fb.append(m.group(0))
+        spans_fb.append((m.start(), m.end()))
+    return toks_fb, spans_fb
+
+
+def parse_salience_keywords(keywords: str | Sequence[str]) -> List[str]:
+    """Parse comma/newline-separated dynamic entity keywords while preserving order."""
+    if isinstance(keywords, str):
+        raw = [p.strip() for p in re.split(r"[,;\n]+", keywords) if p.strip()]
+    else:
+        raw = [str(p).strip() for p in keywords if str(p).strip()]
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in raw:
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def match_dynamic_entity_token_spans(
+    prompt: str,
+    keywords: str | Sequence[str] = DEFAULT_SALIENCE_ENTITY_KEYWORDS,
+    *,
+    tokenizer: Any = None,
+    total_text_segment_len: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Automatically locate dynamic subject/prop token indices inside `prompt` (ZERO manual masks).
+
+    When `total_text_segment_len` exceeds `num_prompt_tokens` (because MiniMax-H3 Ref2VA prepends
+    `<Picture i> [vision tokens] <Audio j>` before the text prompt), shifts indices by
+    `prompt_offset = total_text_segment_len - num_prompt_tokens` onto `"text"` segment columns.
+    """
+    kw_list = parse_salience_keywords(keywords)
+    toks, spans = tokenize_with_char_spans(str(prompt or ""), tokenizer=tokenizer)
+    num_prompt_tokens = len(toks)
+    eff_total = (
+        max(num_prompt_tokens, int(total_text_segment_len))
+        if total_text_segment_len is not None
+        else num_prompt_tokens
+    )
+    prompt_offset = eff_total - num_prompt_tokens
+
+    prompt_low = str(prompt or "").lower()
+    matched_by_kw: Dict[str, List[int]] = {}
+    matched_prompt_set: set[int] = set()
+
+    for kw in kw_list:
+        kw_low = kw.lower()
+        char_hits = [(m.start(), m.end()) for m in re.finditer(re.escape(kw_low), prompt_low)]
+        if not char_hits:
+            continue
+        kw_tok_idxs: set[int] = set()
+        for c0, c1 in char_hits:
+            for ti, (t0, t1) in enumerate(spans):
+                if t1 > c0 and t0 < c1:
+                    kw_tok_idxs.add(ti)
+                    matched_prompt_set.add(ti)
+        if kw_tok_idxs:
+            matched_by_kw[kw] = sorted(ti + prompt_offset for ti in kw_tok_idxs)
+
+    prompt_indices = sorted(matched_prompt_set)
+    segment_indices = [ti + prompt_offset for ti in prompt_indices]
+    return {
+        "num_prompt_tokens": int(num_prompt_tokens),
+        "total_text_segment_len": int(eff_total),
+        "prompt_offset": int(prompt_offset),
+        "prompt_token_indices": prompt_indices,
+        "segment_token_indices": segment_indices,
+        "matched_keywords": matched_by_kw,
+        "matched_token_strings": [toks[i] for i in prompt_indices],
+    }
+
+
+def compute_xattn_entity_salience_from_qk(
+    q_video: torch.Tensor,
+    k_text: torch.Tensor,
+    entity_token_indices: Sequence[int],
+    grid_thw: Tuple[int, int, int],
+    *,
+    query_chunk_size: int = DEFAULT_SALIENCE_QUERY_CHUNK_SIZE,
+    head_chunk_size: int = DEFAULT_SALIENCE_HEAD_CHUNK_SIZE,
+) -> torch.Tensor:
+    """Compute purely internal `Q_video x K_text` cross-attention entity salience `[T_lat, H_patch, W_patch]`.
+
+    Chunked over `(query_chunk_size=1024, head_chunk_size=4)` so peak transient VRAM stays
+    `< 150 MB` even on full 141-frame HD MiniMax-H3 clips, returning a tiny `float32`
+    `[T_lat, H_patch, W_patch]` tensor (~75 KB for `[42, 16, 28]`).
+    """
+    t_lat, h_p, w_p = int(grid_thw[0]), int(grid_thw[1]), int(grid_thw[2])
+    n_expected = t_lat * h_p * w_p
+    _b_sz, n_heads, n_vid, head_dim = q_video.shape
+    l_text = int(k_text.shape[2])
+    if n_vid != n_expected:
+        raise ValueError(f"N_video={n_vid} != T*H*W={t_lat}*{h_p}*{w_p}={n_expected}")
+
+    valid_idx = sorted({int(i) for i in entity_token_indices if 0 <= int(i) < l_text})
+    if not valid_idx or l_text == 0:
+        return torch.zeros((t_lat, h_p, w_p), dtype=torch.float32, device=q_video.device)
+
+    ent_t = torch.tensor(valid_idx, dtype=torch.long, device=q_video.device)
+    scale = float(head_dim) ** -0.5
+
+    acc = torch.zeros((n_vid,), dtype=torch.float32, device=q_video.device)
+    q_step = max(1, int(query_chunk_size))
+    h_step = max(1, int(head_chunk_size))
+
+    with torch.no_grad():
+        for h0 in range(0, n_heads, h_step):
+            h1 = min(n_heads, h0 + h_step)
+            kt_chunk = k_text[:, h0:h1, :, :].float()
+            kt_t = kt_chunk.transpose(-2, -1)
+            for q0 in range(0, n_vid, q_step):
+                q1 = min(n_vid, q0 + q_step)
+                qv_chunk = q_video[:, h0:h1, q0:q1, :].float()
+                logits = torch.matmul(qv_chunk, kt_t) * scale
+                probs = torch.softmax(logits, dim=-1)
+                ent_mass = probs.index_select(-1, ent_t).sum(dim=-1)
+                acc[q0:q1] += ent_mass.mean(dim=0).sum(dim=0)
+            del kt_chunk, kt_t
+
+    acc = acc / float(max(1, n_heads))
+    return acc.reshape(t_lat, h_p, w_p).contiguous()
+
+
+def normalize_salience_map(
+    salience_hw: torch.Tensor,
+    *,
+    low_pct: float = 0.0,
+    high_pct: float = 100.0,
+) -> torch.Tensor:
+    """Normalize raw salience `[..., H_patch, W_patch]` cleanly into `[0.0, 1.0]` with zero NaN/Inf."""
+    s = salience_hw.detach().float()
+    s = torch.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0)
+    flat = s.reshape(-1)
+    if flat.numel() == 0:
+        return torch.zeros_like(s)
+    if low_pct <= 0.0:
+        lo = float(flat.min().item())
+    else:
+        lo = float(torch.quantile(flat, float(low_pct) / 100.0).item())
+    if high_pct >= 100.0:
+        hi = float(flat.max().item())
+    else:
+        hi = float(torch.quantile(flat, float(high_pct) / 100.0).item())
+
+    denom = hi - lo
+    if denom <= 1e-12:
+        return torch.zeros_like(s)
+    return torch.clamp((s - lo) / denom, 0.0, 1.0)
+
+
+def compute_soft_shear_patch_weights(
+    salience_hw: torch.Tensor,
+    cfg: SoftShearConfig = SoftShearConfig(),
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute smooth soft-shear patch weights `w_patch in [1 - alpha, 1.0]` from salience.
+
+        w_patch = 1.0 - alpha * norm_sigmoid((s - tau) / temp)
+
+    Guarantees:
+      - Static room geometry (`s == 0.0`) stays at exact `w_patch == 1.0` (`log(w) == 0.0`).
+      - Peak dynamic subject patches (`s == 1.0`) reach `w_min = 1.0 - alpha`
+        (`0.01` at `alpha=0.99` -> exact additive logit bias `log(0.01) = -4.6052`).
+      - At `alpha == 0.0`, returns exact `1.0` everywhere.
+    """
+    s_norm = normalize_salience_map(salience_hw, low_pct=cfg.low_pct, high_pct=cfg.high_pct)
+    alpha = float(max(0.0, min(0.999, cfg.alpha)))
+    if alpha <= 0.0:
+        return torch.ones_like(s_norm), s_norm
+
+    tau = float(cfg.tau)
+    temp = max(1e-4, float(cfg.temp))
+    sig = torch.sigmoid((s_norm - tau) / temp)
+    sig_0 = 1.0 / (1.0 + math.exp(-((0.0 - tau) / temp)))
+    sig_1 = 1.0 / (1.0 + math.exp(-((1.0 - tau) / temp)))
+    span = max(sig_1 - sig_0, 1e-8)
+    gate_s = torch.clamp((sig - sig_0) / span, 0.0, 1.0)
+    w_patch = 1.0 - alpha * gate_s
+    w_patch = torch.clamp(torch.nan_to_num(w_patch, nan=1.0, posinf=1.0, neginf=1.0), 1.0 - alpha, 1.0)
+    return w_patch.contiguous(), s_norm.contiguous()
+
+
+def render_salience_preview_image(
+    salience_norm_hw: Optional[torch.Tensor],
+    patch_weights_hw: Optional[torch.Tensor] = None,
+    *,
+    upscale: int = 16,
+) -> torch.Tensor:
+    """Render a ComfyUI `IMAGE` (`[1, H, W, 3]` float32 in `[0, 1]`) heatmap preview.
+
+    Pure PyTorch (zero PIL/matplotlib dependency). Left panel renders normalized
+    `Q_video x K_text` salience (navy -> orange -> bright yellow); when `patch_weights_hw`
+    is supplied, right panel renders soft-shear patch weights (green=1.00 static room lock,
+    red=0.01 auto-sheared subject).
+    """
+    if salience_norm_hw is None or salience_norm_hw.numel() == 0:
+        return torch.full((1, 64, 128, 3), 0.08, dtype=torch.float32)
+
+    s = torch.clamp(salience_norm_hw.detach().to("cpu", dtype=torch.float32), 0.0, 1.0)
+    if s.ndim > 2:
+        s = s.reshape(-1, s.shape[-2], s.shape[-1]).max(dim=0).values
+    h, w = int(s.shape[0]), int(s.shape[1])
+    scale = max(1, int(upscale))
+    out_h, out_w = h * scale, w * scale
+
+    s_up = F.interpolate(
+        s.unsqueeze(0).unsqueeze(0),
+        size=(out_h, out_w),
+        mode="bilinear",
+        align_corners=False,
+    ).squeeze(0).squeeze(0)
+
+    # Thermal ramp: dark navy (0.04, 0.07, 0.16) -> crimson/orange (0.95, 0.35, 0.10) -> gold (1.0, 0.96, 0.55)
+    r_sal = torch.clamp(0.04 + 1.80 * s_up, 0.0, 1.0)
+    g_sal = torch.clamp(0.07 + 1.60 * torch.clamp(s_up - 0.35, min=0.0), 0.0, 1.0)
+    b_sal = torch.clamp(0.16 + 0.50 * torch.sin(math.pi * s_up) * (1.0 - s_up) + 0.45 * torch.clamp(s_up - 0.72, min=0.0), 0.0, 1.0)
+    left_rgb = torch.stack((r_sal, g_sal, b_sal), dim=-1)
+
+    if patch_weights_hw is None or patch_weights_hw.numel() == 0:
+        return left_rgb.unsqueeze(0).contiguous()
+
+    wt = torch.clamp(patch_weights_hw.detach().to("cpu", dtype=torch.float32), 0.0, 1.0)
+    if wt.ndim > 2:
+        wt = wt.reshape(-1, wt.shape[-2], wt.shape[-1]).min(dim=0).values
+    w_up = F.interpolate(
+        wt.unsqueeze(0).unsqueeze(0),
+        size=(out_h, out_w),
+        mode="bilinear",
+        align_corners=False,
+    ).squeeze(0).squeeze(0)
+
+    # Weight ramp: green (0.12, 0.85, 0.45) at w=1.0 -> crimson (0.95, 0.14, 0.24) at w=0.01
+    r_w = 0.95 * (1.0 - w_up) + 0.12 * w_up
+    g_w = 0.14 * (1.0 - w_up) + 0.85 * w_up
+    b_w = 0.24 * (1.0 - w_up) + 0.45 * w_up
+    right_rgb = torch.stack((r_w, g_w, b_w), dim=-1)
+
+    divider = torch.full((out_h, 2, 3), 0.12, dtype=torch.float32)
+    combined = torch.cat((left_rgb, divider, right_rgb), dim=1)
+    return torch.clamp(combined, 0.0, 1.0).unsqueeze(0).contiguous()
+
+
+class H3SalienceHandle:
+    """Lightweight CPU salience handle populated live by `MAINodes_H3XAttnSalienceTap`.
+
+    Holds only CPU float32 salience tensors (~75 KB for `[42, 16, 28]`) and zero GPU state,
+    making it 100% `--lowvram` and ComfyUI block-streaming safe.
+    """
+
+    def __init__(
+        self,
+        *,
+        prompt: str = "",
+        entity_keywords: Sequence[str] = (),
+        entity_match: Optional[Dict[str, Any]] = None,
+        blocks: Sequence[int] = DIT_KEYSTONE_TOP8_STRIDED_BLOCKS,
+        capture_start_frac: float = DEFAULT_SALIENCE_CAPTURE_START_FRAC,
+        capture_end_frac: float = DEFAULT_SALIENCE_CAPTURE_END_FRAC,
+        query_chunk_size: int = DEFAULT_SALIENCE_QUERY_CHUNK_SIZE,
+        head_chunk_size: int = DEFAULT_SALIENCE_HEAD_CHUNK_SIZE,
+        salience_hw: Optional[torch.Tensor] = None,
+    ) -> None:
+        self.prompt = str(prompt or "")
+        self.entity_keywords = list(entity_keywords)
+        self.entity_match: Dict[str, Any] = dict(entity_match or {})
+        self.blocks = tuple(int(b) for b in blocks)
+        self.capture_start_frac = float(capture_start_frac)
+        self.capture_end_frac = float(capture_end_frac)
+        self.query_chunk_size = max(1, int(query_chunk_size))
+        self.head_chunk_size = max(1, int(head_chunk_size))
+        self._lock = threading.Lock()
+        self._sum_thw: Optional[torch.Tensor] = None
+        self._count: int = 0
+        self.grid_thw: Optional[Tuple[int, int, int]] = None
+        self.captured_steps: List[int] = []
+        self.captured_blocks: set[int] = set()
+        self._static_salience_hw: Optional[torch.Tensor] = (
+            salience_hw.detach().to("cpu", dtype=torch.float32).contiguous()
+            if salience_hw is not None
+            else None
+        )
+
+    @property
+    def has_data(self) -> bool:
+        with self._lock:
+            return self._static_salience_hw is not None or (self._sum_thw is not None and self._count > 0)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._sum_thw = None
+            self._count = 0
+            self.grid_thw = None
+            self.captured_steps.clear()
+            self.captured_blocks.clear()
+
+    def memory_bytes(self) -> int:
+        with self._lock:
+            total = 0
+            if self._sum_thw is not None:
+                total += int(self._sum_thw.numel() * self._sum_thw.element_size())
+            if self._static_salience_hw is not None:
+                total += int(self._static_salience_hw.numel() * self._static_salience_hw.element_size())
+            return total
+
+    def resolve_entity_indices_for_text_len(self, text_seg_len: int) -> List[int]:
+        """Resolve dynamic entity column indices aligned cleanly to `text_seg_len`."""
+        l_text = int(text_seg_len)
+        prompt_idxs = self.entity_match.get("prompt_token_indices")
+        num_prompt = int(self.entity_match.get("num_prompt_tokens", 0))
+        if prompt_idxs is not None and num_prompt > 0:
+            offset = max(0, l_text - num_prompt)
+            return sorted({int(i) + offset for i in prompt_idxs if 0 <= int(i) + offset < l_text})
+        seg_idxs = self.entity_match.get("segment_token_indices") or []
+        return sorted({int(i) for i in seg_idxs if 0 <= int(i) < l_text})
+
+    def accumulate_cpu(
+        self,
+        sal_thw_cpu: torch.Tensor,
+        grid_thw: Tuple[int, int, int],
+        *,
+        block_idx: int,
+        step_idx: int,
+    ) -> None:
+        sal_cpu = sal_thw_cpu.detach().to("cpu", dtype=torch.float32).contiguous()
+        with self._lock:
+            if self._sum_thw is None:
+                self._sum_thw = sal_cpu
+                self.grid_thw = tuple(int(v) for v in grid_thw)  # type: ignore[assignment]
+            elif tuple(self._sum_thw.shape) == tuple(sal_cpu.shape):
+                self._sum_thw = self._sum_thw + sal_cpu
+            else:
+                return
+            self._count += 1
+            self.captured_blocks.add(int(block_idx))
+            if int(step_idx) not in self.captured_steps:
+                self.captured_steps.append(int(step_idx))
+
+    def finalize_salience_volume(self) -> torch.Tensor:
+        with self._lock:
+            if self._sum_thw is None or self._count <= 0:
+                raise RuntimeError("H3SalienceHandle has captured 0 cross-attention maps.")
+            return (self._sum_thw / float(self._count)).contiguous()
+
+    def extract_anchor_salience_hw(
+        self,
+        anchor_lat_idx: int = -1,
+        *,
+        temporal_radius: int = 1,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Extract `[H_patch, W_patch]` salience around `anchor_lat_idx` (supports negative indexing)."""
+        with self._lock:
+            if self._static_salience_hw is not None:
+                return self._static_salience_hw.clone(), None
+        vol = self.finalize_salience_volume()
+        t_lat = int(vol.shape[0])
+        req = int(anchor_lat_idx)
+        c = t_lat + req if req < 0 else req
+        c = max(0, min(t_lat - 1, c))
+        rad = max(0, int(temporal_radius))
+        t0 = max(0, c - rad)
+        t1 = min(t_lat, c + rad + 1)
+        hw = vol[t0:t1].max(dim=0).values.contiguous()
+        return hw, vol
+
+    def compute_patch_weights(
+        self,
+        cfg: SoftShearConfig = SoftShearConfig(),
+        *,
+        anchor_lat_idx: int = -1,
+        temporal_radius: int = 1,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        sal_hw, _ = self.extract_anchor_salience_hw(
+            anchor_lat_idx=anchor_lat_idx, temporal_radius=temporal_radius
+        )
+        return compute_soft_shear_patch_weights(sal_hw, cfg)
+
+    def to_preview_image(
+        self,
+        cfg: SoftShearConfig = SoftShearConfig(),
+        *,
+        anchor_lat_idx: int = -1,
+        temporal_radius: int = 1,
+        upscale: int = 16,
+    ) -> torch.Tensor:
+        """Render a ComfyUI `IMAGE` (`[1, H, W, 3]`) heatmap preview of salience & patch weights."""
+        if not self.has_data:
+            return render_salience_preview_image(None, None, upscale=upscale)
+        w_patch, s_norm = self.compute_patch_weights(
+            cfg, anchor_lat_idx=anchor_lat_idx, temporal_radius=temporal_radius
+        )
+        return render_salience_preview_image(s_norm, w_patch, upscale=upscale)
+
+    def summary(self) -> str:
+        with self._lock:
+            kw_hits = sorted((self.entity_match.get("matched_keywords") or {}).keys())
+            kb = self.memory_bytes() / 1024.0
+            return (
+                f"H3SalienceHandle(count={self._count}, grid={self.grid_thw}, "
+                f"blocks={sorted(self.captured_blocks)}, steps={sorted(self.captured_steps)}, "
+                f"keywords={kw_hits}, cpu_mem={kb:.1f}KB)"
+            )
+
+
+def _held_video_latents_mask(denoise_mask: Any, latent_t: int) -> Optional[torch.Tensor]:
+    """Mirror of `geiru_context_suite.keystone_attention._held_video_latents`."""
+    if denoise_mask is None or not torch.is_tensor(denoise_mask):
+        return None
+    m = denoise_mask[0, 0].to(torch.float32)
+    if m.dim() != 3:
+        return None
+    if m.shape[0] == latent_t - 1:
+        m = torch.cat([m, torch.zeros_like(m[:1])], dim=0)
+    if m.shape[0] != latent_t:
+        return None
+    return m < 0.5
+
+
+def apply_autoshear_logit_bias_only_sdpa(
+    qb: torch.Tensor,
+    kb: torch.Tensor,
+    vb: torch.Tensor,
+    ki: torch.Tensor,
+    *,
+    timestep_gate: float = 1.0,
+    key_patch_weights: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Fast single-SDPA additive `log(w_eff)` logit-bias kernel for non-KA DiT blocks.
+
+    Guarantees `exp(s + log(w)) = w * exp(s)` across ALL logits (positive, zero, or negative!)
+    so remaining DiT blocks never pin old dynamic subject poses while keeping `vb` 100%
+    unmodified and returning bit-exact identity whenever `timestep_gate == 0.0` or `w == 1.0`.
+    """
+    head_dim = int(qb.shape[-1])
+    s_len = int(kb.shape[2])
+    scale = float(head_dim) ** -0.5
+    gate = float(max(0.0, min(1.0, timestep_gate)))
+
+    if gate <= 0.0 or key_patch_weights is None or ki.numel() == 0:
+        out = F.scaled_dot_product_attention(qb, kb, vb, scale=scale)
+        return out, {
+            "identity_shortcut": 1.0,
+            "timestep_gate": gate,
+            "mean_patch_weight": 1.0,
+            "min_patch_weight": 1.0,
+            "max_patch_weight": 1.0,
+            "min_logit_bias": 0.0,
+        }
+
+    w_raw = key_patch_weights.to(device=qb.device, dtype=torch.float32).reshape(-1)
+    if w_raw.numel() != ki.numel():
+        raise ValueError(f"key_patch_weights len={w_raw.numel()} != len(ki)={ki.numel()}")
+    w_eff = torch.clamp(1.0 - gate * (1.0 - w_raw), 1e-3, 1.0)
+    log_w = torch.log(w_eff)
+
+    if float(log_w.abs().max().item()) < 1e-12:
+        out = F.scaled_dot_product_attention(qb, kb, vb, scale=scale)
+        return out, {
+            "identity_shortcut": 1.0,
+            "timestep_gate": gate,
+            "mean_patch_weight": 1.0,
+            "min_patch_weight": 1.0,
+            "max_patch_weight": 1.0,
+            "min_logit_bias": 0.0,
+        }
+
+    full_bias = qb.new_zeros((1, 1, 1, s_len))
+    full_bias[0, 0, 0, ki] = log_w.to(dtype=qb.dtype)
+    out = F.scaled_dot_product_attention(qb, kb, vb, attn_mask=full_bias, scale=scale)
+    return out, {
+        "identity_shortcut": 0.0,
+        "timestep_gate": gate,
+        "mean_patch_weight": round(float(w_eff.mean().item()), 6),
+        "min_patch_weight": round(float(w_eff.min().item()), 6),
+        "max_patch_weight": round(float(w_eff.max().item()), 6),
+        "min_logit_bias": round(float(log_w.min().item()), 6),
+    }
+
+
+def apply_dynamic_subject_room_brick_sdpa(
+    qb: torch.Tensor,
+    kb: torch.Tensor,
+    vb: torch.Tensor,
+    ki: torch.Tensor,
+    ci: torch.Tensor,
+    *,
+    balance: float = DEFAULT_DYN_ROOM_BALANCE,
+    timestep_gate: float = 1.0,
+    key_patch_weights: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Timestep-gated KA(`balance`) + exact additive `log(w_eff)` auto-shear SDPA kernel.
+
+    Properties:
+      - `timestep_gate == 0.0` (or `balance == 1.0` with `w == 1.0`) -> bit-exact identity!
+      - Additive softmax logit bias `log(w_eff.clamp_min(1e-3))` guarantees
+        `exp(s + log(w)) = w * exp(s)` with ZERO sign-flip even when `q . k < 0`:
+          * `w = 1.00` (static room walls/archway/table/bowl) -> bias `0.0` + full KA(20) lock!
+          * `w = 0.01` (dynamic subject silhouette) -> bias `-4.6052` (99% attention suppression!)
+      - Keeps `vb` 100% unmodified and guarantees finite output with exact shape `[B, H, T, d]`.
+    """
+    b_sz, n_heads, _t_len, head_dim = qb.shape
+    s_len = int(kb.shape[2])
+    scale = float(head_dim) ** -0.5
+    gate = float(max(0.0, min(1.0, timestep_gate)))
+    b_eff = 1.0 + gate * (float(balance) - 1.0)
+
+    has_shear = key_patch_weights is not None and gate > 0.0
+    if gate <= 0.0 or ki.numel() == 0 or (abs(b_eff - 1.0) < 1e-12 and not has_shear):
+        out = F.scaled_dot_product_attention(qb, kb, vb, scale=scale)
+        return out, {
+            "identity_shortcut": 1.0,
+            "timestep_gate": gate,
+            "effective_balance": 1.0,
+            "mean_patch_weight": 1.0,
+            "min_patch_weight": 1.0,
+            "max_patch_weight": 1.0,
+            "min_logit_bias": 0.0,
+            "mean_pK_before": 0.0,
+            "mean_pK_after": 0.0,
+        }
+
+    full_bias: Optional[torch.Tensor] = None
+    ok_bias: Optional[torch.Tensor] = None
+    if key_patch_weights is not None:
+        w_raw = key_patch_weights.to(device=qb.device, dtype=torch.float32).reshape(-1)
+        if w_raw.numel() != ki.numel():
+            raise ValueError(f"key_patch_weights len={w_raw.numel()} != len(ki)={ki.numel()}")
+        w_eff = torch.clamp(1.0 - gate * (1.0 - w_raw), 1e-3, 1.0)
+        log_w = torch.log(w_eff)
+        if float(log_w.abs().max().item()) >= 1e-12:
+            full_bias = qb.new_zeros((1, 1, 1, s_len))
+            full_bias[0, 0, 0, ki] = log_w.to(dtype=qb.dtype)
+            ok_bias = log_w.to(dtype=qb.dtype).view(1, 1, 1, -1)
+    else:
+        w_eff = torch.ones((ki.numel(),), device=qb.device, dtype=torch.float32)
+        log_w = torch.zeros_like(w_eff)
+
+    if abs(b_eff - 1.0) < 1e-12 or ci.numel() == 0:
+        out = F.scaled_dot_product_attention(qb, kb, vb, attn_mask=full_bias, scale=scale)
+        return out, {
+            "identity_shortcut": 1.0 if full_bias is None else 0.0,
+            "timestep_gate": gate,
+            "effective_balance": round(float(b_eff), 6),
+            "mean_patch_weight": round(float(w_eff.mean().item()), 6),
+            "min_patch_weight": round(float(w_eff.min().item()), 6),
+            "max_patch_weight": round(float(w_eff.max().item()), 6),
+            "min_logit_bias": round(float(log_w.min().item()), 6),
+            "mean_pK_before": 0.0,
+            "mean_pK_after": 0.0,
+        }
+
+    ind = vb.new_zeros((s_len, 2))
+    ind[ki, 0] = 1.0
+    ind[ci, 1] = 1.0
+    pad = (-(head_dim + 2)) % 8
+    v_parts = [vb, ind.view(1, 1, s_len, 2).expand(b_sz, n_heads, s_len, 2)]
+    if pad > 0:
+        v_parts.append(vb.new_zeros((b_sz, n_heads, s_len, pad)))
+    v2 = torch.cat(v_parts, dim=-1)
+
+    full = F.scaled_dot_product_attention(qb, kb, v2, attn_mask=full_bias, scale=scale)
+    out = full[..., :head_dim]
+    pK = full[..., head_dim : head_dim + 1].float()
+    pC = full[..., head_dim + 1 : head_dim + 2].float()
+    del full, v2
+
+    oK = F.scaled_dot_product_attention(
+        qb, kb.index_select(2, ki), vb.index_select(2, ki), attn_mask=ok_bias, scale=scale
+    )
+    oC = F.scaled_dot_product_attention(
+        qb, kb.index_select(2, ci), vb.index_select(2, ci), scale=scale
+    )
+    sh = pK + pC
+    denom = b_eff * pK + pC
+    new_pK = torch.where(denom > 1e-12, sh * b_eff * pK / denom.clamp_min(1e-12), pK)
+    delta = new_pK - pK
+    out_final = (out.float() + delta * (oK.float() - oC.float())).to(out.dtype)
+
+    return out_final, {
+        "identity_shortcut": 0.0,
+        "timestep_gate": gate,
+        "effective_balance": round(float(b_eff), 6),
+        "mean_patch_weight": round(float(w_eff.mean().item()), 6),
+        "min_patch_weight": round(float(w_eff.min().item()), 6),
+        "max_patch_weight": round(float(w_eff.max().item()), 6),
+        "min_logit_bias": round(float(log_w.min().item()), 6),
+        "mean_pK_before": round(float(pK.mean().item()), 6),
+        "mean_pK_after": round(float(new_pK.mean().item()), 6),
+    }
+
+
+# =============================================================================
+# 10. Nine ComfyUI Nodes (MAINodes Conventions)
 # =============================================================================
 
 class MAINodes_H3TextBrickCompile:
@@ -3353,37 +4268,6 @@ class MAINodes_H3DiTBrickKeystone:
             state["cache"][ck] = res
             return res
 
-        def _project_qkv(self_attn, xt: torch.Tensor, rope_freqs: Any) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            s_len = int(xt.shape[0])
-            device = xt.device
-            q, k, v = self_attn.qkv_proj(xt).split(self_attn.heads * self_attn.head_dim, dim=-1)
-            v = v.view(s_len, self_attn.heads, self_attn.head_dim)
-            if rope_freqs is not None:
-                try:
-                    import comfy.model_management as mm
-                    import comfy.quant_ops as qo
-
-                    q = q.view(1, s_len, self_attn.heads, self_attn.head_dim)
-                    k = k.view(1, s_len, self_attn.heads, self_attn.head_dim)
-                    qw = mm.cast_to(self_attn.q_norm.weight, device=device)
-                    kw = mm.cast_to(self_attn.k_norm.weight, device=device)
-                    rot = rope_freqs.shape[-3] * 2
-                    q, k = qo.ck.rms_rope_split_half(
-                        q, k, rope_freqs, qw, kw, epsilon=self_attn.q_norm.eps, rot_dim=rot
-                    )
-                    q, k = q[0], k[0]
-                except Exception:
-                    q = self_attn.q_norm(q.view(s_len, self_attn.heads, self_attn.head_dim))
-                    k = self_attn.k_norm(k.view(s_len, self_attn.heads, self_attn.head_dim))
-            else:
-                q = self_attn.q_norm(q.view(s_len, self_attn.heads, self_attn.head_dim))
-                k = self_attn.k_norm(k.view(s_len, self_attn.heads, self_attn.head_dim))
-            return (
-                q.transpose(0, 1).unsqueeze(0),
-                k.transpose(0, 1).unsqueeze(0),
-                v.transpose(0, 1).unsqueeze(0),
-            )
-
         def make_forward(prev_fn, has_upstream_patch: bool):
             def forward(self_attn, x, rope_freqs=None, transformer_options=None):
                 topts = transformer_options if isinstance(transformer_options, dict) else {}
@@ -3409,7 +4293,7 @@ class MAINodes_H3DiTBrickKeystone:
                     if is_list_input:
                         x.pop()
                     y_prev = prev_fn(x_for_prev, rope_freqs=rope_freqs, transformer_options=transformer_options)
-                    q, k, v = _project_qkv(self_attn, xt, rope_freqs)
+                    q, k, v = _project_minimax_h3_qkv(self_attn, xt, rope_freqs)
                     delta_flat = torch.empty((s_len, self_attn.heads * self_attn.head_dim), dtype=dtype, device=device)
                     hs = 0
                     for size in chunk_sizes:
@@ -3429,7 +4313,7 @@ class MAINodes_H3DiTBrickKeystone:
 
                 if is_list_input:
                     x.pop()
-                q, k, v = _project_qkv(self_attn, xt, rope_freqs)
+                q, k, v = _project_minimax_h3_qkv(self_attn, xt, rope_freqs)
                 out = torch.empty((s_len, self_attn.heads * self_attn.head_dim), dtype=dtype, device=device)
                 hs = 0
                 for size in chunk_sizes:
@@ -3684,6 +4568,677 @@ class MAINodes_H3RetconShear:
         )
 
 
+class MAINodes_H3XAttnSalienceTap:
+    """Read-only, bit-exact internal `Q_video x K_text` subject salience tap (Zero-Mask)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "prompt": ("STRING", {"multiline": True, "default": ""}),
+                "entity_keywords": (
+                    "STRING",
+                    {"multiline": False, "default": DEFAULT_SALIENCE_ENTITY_KEYWORDS},
+                ),
+                "blocks": ("STRING", {"default": DIT_KEYSTONE_DEFAULT_BLOCKS_STR}),
+                "capture_start_frac": (
+                    "FLOAT",
+                    {"default": DEFAULT_SALIENCE_CAPTURE_START_FRAC, "min": 0.0, "max": 1.0, "step": 0.05},
+                ),
+                "capture_end_frac": (
+                    "FLOAT",
+                    {"default": DEFAULT_SALIENCE_CAPTURE_END_FRAC, "min": 0.0, "max": 1.0, "step": 0.05},
+                ),
+                "query_chunk_size": (
+                    "INT",
+                    {"default": DEFAULT_SALIENCE_QUERY_CHUNK_SIZE, "min": 64, "max": 8192, "step": 64},
+                ),
+                "head_chunk_size": (
+                    "INT",
+                    {"default": DEFAULT_SALIENCE_HEAD_CHUNK_SIZE, "min": 1, "max": 64, "step": 1},
+                ),
+            },
+            "optional": {
+                "clip": ("CLIP",),
+                "conditioning": ("CONDITIONING",),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "H3_SALIENCE_HANDLE", "STRING")
+    RETURN_NAMES = ("model", "salience_handle", "report")
+    FUNCTION = "attach"
+    CATEGORY = "MAINodes/KVDeck Text Bricks"
+    DESCRIPTION = (
+        "Attach a read-only, bit-exact internal Q_video x K_text cross-attention collector on "
+        "MiniMax-H3 Top-8 blocks (16,20,24,28,32,36,40,44) during Source Clip 1 generation. "
+        "Zero SAM/DINO/manual masks, normalizes MiniMax-H3 timestep=sigma*1000, uses chunked "
+        "query/head reduction (<150 MB transient VRAM, ~75 KB CPU H3_SALIENCE_HANDLE), and is "
+        "100% --lowvram / block-streaming / Kijai list-handoff safe."
+    )
+
+    def attach(
+        self,
+        model,
+        prompt: str,
+        entity_keywords: str = DEFAULT_SALIENCE_ENTITY_KEYWORDS,
+        blocks: str = DIT_KEYSTONE_DEFAULT_BLOCKS_STR,
+        capture_start_frac: float = DEFAULT_SALIENCE_CAPTURE_START_FRAC,
+        capture_end_frac: float = DEFAULT_SALIENCE_CAPTURE_END_FRAC,
+        query_chunk_size: int = DEFAULT_SALIENCE_QUERY_CHUNK_SIZE,
+        head_chunk_size: int = DEFAULT_SALIENCE_HEAD_CHUNK_SIZE,
+        clip: Any = None,
+        conditioning: Any = None,
+    ) -> Tuple[Any, H3SalienceHandle, str]:
+        kw_list = parse_salience_keywords(entity_keywords)
+        hf_tok = _extract_hf_tokenizer_from_clip(clip)
+
+        total_text_len: Optional[int] = None
+        if isinstance(conditioning, (list, tuple)) and conditioning:
+            first = conditioning[0]
+            if isinstance(first, (list, tuple)) and first and torch.is_tensor(first[0]) and first[0].ndim >= 2:
+                total_text_len = int(first[0].shape[1])
+
+        entity_match = match_dynamic_entity_token_spans(
+            prompt,
+            kw_list,
+            tokenizer=hf_tok,
+            total_text_segment_len=total_text_len,
+        )
+
+        diffusion_model = model.get_model_object("diffusion_model") if hasattr(model, "get_model_object") else None
+        h3_blocks = getattr(diffusion_model, "blocks", None)
+        if not h3_blocks or not hasattr(h3_blocks[0], "attn") or not hasattr(h3_blocks[0].attn, "qkv_proj"):
+            handle = H3SalienceHandle(
+                prompt=prompt,
+                entity_keywords=kw_list,
+                entity_match=entity_match,
+                blocks=(),
+                capture_start_frac=capture_start_frac,
+                capture_end_frac=capture_end_frac,
+                query_chunk_size=query_chunk_size,
+                head_chunk_size=head_chunk_size,
+            )
+            return (
+                model,
+                handle,
+                "H3 XAttn Salience Tap: model does not expose MiniMax-H3 blocks — passthrough.",
+            )
+
+        chosen = parse_block_ranges(blocks, max_blocks=len(h3_blocks))
+        if not chosen:
+            chosen = [b for b in DIT_KEYSTONE_TOP8_STRIDED_BLOCKS if 0 <= b < len(h3_blocks)]
+
+        start_f = float(min(capture_start_frac, capture_end_frac))
+        end_f = float(max(capture_start_frac, capture_end_frac))
+        handle = H3SalienceHandle(
+            prompt=prompt,
+            entity_keywords=kw_list,
+            entity_match=entity_match,
+            blocks=chosen,
+            capture_start_frac=start_f,
+            capture_end_frac=end_f,
+            query_chunk_size=query_chunk_size,
+            head_chunk_size=head_chunk_size,
+        )
+
+        m = model.clone()
+
+        def wrapper(executor, x, timestep, context, transformer_options=None, *args, **kwargs):
+            topts = dict(transformer_options) if isinstance(transformer_options, dict) else {}
+            v = x[0] if isinstance(x, (list, tuple)) else x
+            lt = int(v.shape[2])
+            lh = int(v.shape[3]) + (int(v.shape[3]) % 2)
+            lw = int(v.shape[4]) + (int(v.shape[4]) % 2)
+            grid_thw = (lt, lh // 2, lw // 2)
+
+            sigmas = topts.get("sample_sigmas", None)
+            capture_on = True
+            step_idx = 0
+            if sigmas is not None:
+                sigma_cur = _resolve_sigma_from_timestep(timestep, sigmas, topts)
+                s_list = (
+                    sigmas.detach().float().cpu().tolist()
+                    if torch.is_tensor(sigmas)
+                    else [float(s) for s in sigmas]
+                )
+                n_steps = max(1, len(s_list) - 1)
+                active = s_list[:n_steps]
+                step_idx = min(range(len(active)), key=lambda i: abs(active[i] - sigma_cur))
+                frac = step_idx / float(n_steps)
+                capture_on = (start_f - 1e-9) <= frac <= (end_f + 1e-9)
+
+            topts[SALIENCE_TAP_WRAPPER_KEY] = {
+                "on": capture_on,
+                "grid_thw": grid_thw,
+                "step_idx": step_idx,
+            }
+            return executor(x, timestep, context, topts, *args, **kwargs)
+
+        try:
+            import comfy.patcher_extension as pe
+
+            m.add_wrapper_with_key(pe.WrappersMP.DIFFUSION_MODEL, SALIENCE_TAP_WRAPPER_KEY, wrapper)
+        except Exception:
+            if hasattr(m, "add_wrapper_with_key"):
+                m.add_wrapper_with_key("diffusion_model", SALIENCE_TAP_WRAPPER_KEY, wrapper)
+
+        def make_tap_forward(prev_fn: Any, blk_idx: int):
+            def forward(self_attn, x, rope_freqs=None, transformer_options=None):
+                topts = transformer_options if isinstance(transformer_options, dict) else {}
+                st = topts.get(SALIENCE_TAP_WRAPPER_KEY)
+                layout = topts.get("minimax_h3_layout")
+                # Read-only inspection of Kijai list-wrapped hidden state (NEVER pops `x` before prev_fn!)
+                xt = x[0] if isinstance(x, list) else x
+
+                if (
+                    st
+                    and st.get("on", False)
+                    and layout is not None
+                    and getattr(layout, "seq_len", None) == int(xt.shape[0])
+                ):
+                    text_seg = next(((a, z) for a, z, k in layout.segments if k == "text"), None)
+                    vid_seg = next(((a, z) for a, z, k in layout.segments if k == "video"), None)
+                    grid_thw = st["grid_thw"]
+                    if text_seg is not None and vid_seg is not None:
+                        va, vz = vid_seg
+                        ta, tz = text_seg
+                        ent_indices = handle.resolve_entity_indices_for_text_len(tz - ta)
+                        if ent_indices and (vz - va) == grid_thw[0] * grid_thw[1] * grid_thw[2]:
+                            with torch.no_grad():
+                                q, k, _ = _project_minimax_h3_qkv(self_attn, xt, rope_freqs)
+                                q_v = q[:, :, va:vz, :]
+                                k_t = k[:, :, ta:tz, :]
+                                sal = compute_xattn_entity_salience_from_qk(
+                                    q_v,
+                                    k_t,
+                                    ent_indices,
+                                    grid_thw,
+                                    query_chunk_size=handle.query_chunk_size,
+                                    head_chunk_size=handle.head_chunk_size,
+                                ).cpu()
+                                handle.accumulate_cpu(
+                                    sal,
+                                    grid_thw,
+                                    block_idx=blk_idx,
+                                    step_idx=int(st["step_idx"]),
+                                )
+                                del q, k, q_v, k_t, sal
+
+                # Call original forward UNCHANGED so Source Clip 1 is 100% bit-exact!
+                return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+            setattr(forward, "_kvdeck_xattn_salience_tap", True)
+            return forward
+
+        for bi in chosen:
+            attn = h3_blocks[bi].attn
+            key_name = f"diffusion_model.blocks.{bi}.attn.forward"
+            prev = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
+            if prev is None:
+                prev = types.MethodType(type(attn).forward, attn)
+            m.add_object_patch(key_name, types.MethodType(make_tap_forward(prev, bi), attn))
+
+        matched_kws = sorted((entity_match.get("matched_keywords") or {}).keys())
+        report = (
+            f"H3 XAttn Salience Tap armed on {len(chosen)} blocks ({chosen}) | "
+            f"capture=[{start_f:.2f}..{end_f:.2f}] | chunk=(q={handle.query_chunk_size}, h={handle.head_chunk_size}) | "
+            f"matched_tokens={len(entity_match['prompt_token_indices'])} | matched_keywords={matched_kws}"
+        )
+        return (m, handle, report)
+
+
+def resolve_dynamic_room_brick_preset(
+    preset: str = "wide_lock_free_subject",
+    *,
+    balance: float = DEFAULT_DYN_ROOM_BALANCE,
+    gate_start_frac: float = DEFAULT_DYN_ROOM_GATE_START_FRAC,
+    gate_end_frac: float = DEFAULT_DYN_ROOM_GATE_END_FRAC,
+    ramp_in_frac: float = DEFAULT_DYN_ROOM_RAMP_IN_FRAC,
+    taper_out_frac: float = DEFAULT_DYN_ROOM_TAPER_OUT_FRAC,
+    autoshear_alpha: float = DEFAULT_DYN_ROOM_AUTOSHEAR_ALPHA,
+    autoshear_tau: float = DEFAULT_DYN_ROOM_AUTOSHEAR_TAU,
+    autoshear_temp: float = DEFAULT_DYN_ROOM_AUTOSHEAR_TEMP,
+    shear_all_blocks: bool = True,
+) -> Dict[str, Any]:
+    """Resolve `MAINodes_H3DynamicRoomBrick` preset into exact effective control parameters.
+
+    Presets:
+      - `"wide_lock_free_subject"` (default): Step-0 wide room lock (`0%–85%`, `taper=0.05`)
+        + strong `log(0.01)=-4.605` subject auto-shear across all blocks (`alpha=0.99, tau=0.42, temp=0.05`).
+      - `"cinematic_reframe"`: `10%–85%` gate (`2` early layout steps for camera push-in /
+        re-blocking) + strong `log(0.01)=-4.605` auto-shear across all blocks.
+      - `"loose_story_beat"`: `25%–85%` gate (`ramp=0.05`) + softer `alpha=0.85, tau=0.50, temp=0.06`
+        auto-shear for maximum creative re-framing while preserving lighting/palette lock.
+      - `"static_tripod_lock"`: Always-on `0%–100%` `KA(20)` on Top-8 with zero auto-shear
+        (`alpha=0.0`, `shear_all_blocks=False`) for strict locked-tripod continuity.
+      - `"custom"`: Reads every raw dial directly without preset override.
+    """
+    key = str(preset or "wide_lock_free_subject").strip().lower()
+    if key == "custom":
+        return {
+            "preset": "custom",
+            "balance": float(balance),
+            "gate_start_frac": float(gate_start_frac),
+            "gate_end_frac": float(gate_end_frac),
+            "ramp_in_frac": float(ramp_in_frac),
+            "taper_out_frac": float(taper_out_frac),
+            "autoshear_alpha": float(autoshear_alpha),
+            "autoshear_tau": float(autoshear_tau),
+            "autoshear_temp": float(autoshear_temp),
+            "shear_all_blocks": bool(shear_all_blocks),
+        }
+    if key not in DYN_ROOM_BRICK_PRESETS:
+        raise ValueError(
+            f"Unsupported preset: {preset!r} (expected one of {DYN_ROOM_BRICK_PRESET_NAMES})"
+        )
+    resolved = dict(DYN_ROOM_BRICK_PRESETS[key])
+    resolved["preset"] = key
+    return resolved
+
+
+class MAINodes_H3DynamicRoomBrick:
+    """Step-0 Static Room Lock + All-Block Internal `log(w_eff)` Auto-Shear Room Brick."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "latent": ("LATENT",),
+                "preset": (list(DYN_ROOM_BRICK_PRESET_NAMES), {"default": "wide_lock_free_subject"}),
+                "balance": ("FLOAT", {"default": DEFAULT_DYN_ROOM_BALANCE, "min": 1.0, "max": 100.0, "step": 0.5}),
+                "ka_blocks": ("STRING", {"default": DIT_KEYSTONE_DEFAULT_BLOCKS_STR}),
+                "gate_start_frac": (
+                    "FLOAT",
+                    {"default": DEFAULT_DYN_ROOM_GATE_START_FRAC, "min": 0.0, "max": 1.0, "step": 0.05},
+                ),
+                "gate_end_frac": (
+                    "FLOAT",
+                    {"default": DEFAULT_DYN_ROOM_GATE_END_FRAC, "min": 0.0, "max": 1.0, "step": 0.05},
+                ),
+                "taper_out_frac": (
+                    "FLOAT",
+                    {"default": DEFAULT_DYN_ROOM_TAPER_OUT_FRAC, "min": 0.0, "max": 0.50, "step": 0.01},
+                ),
+                "autoshear_alpha": (
+                    "FLOAT",
+                    {"default": DEFAULT_DYN_ROOM_AUTOSHEAR_ALPHA, "min": 0.0, "max": 0.999, "step": 0.01},
+                ),
+                "autoshear_tau": (
+                    "FLOAT",
+                    {"default": DEFAULT_DYN_ROOM_AUTOSHEAR_TAU, "min": 0.05, "max": 0.95, "step": 0.01},
+                ),
+                "autoshear_temp": (
+                    "FLOAT",
+                    {"default": DEFAULT_DYN_ROOM_AUTOSHEAR_TEMP, "min": 0.005, "max": 0.50, "step": 0.005},
+                ),
+                "shear_all_blocks": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "salience_handle": ("H3_SALIENCE_HANDLE",),
+                "anchor_lat_idx": ("INT", {"default": -1, "min": -128, "max": 127, "step": 1}),
+                "temporal_radius": ("INT", {"default": 1, "min": 0, "max": 8, "step": 1}),
+                "ramp_in_frac": (
+                    "FLOAT",
+                    {"default": DEFAULT_DYN_ROOM_RAMP_IN_FRAC, "min": 0.0, "max": 0.50, "step": 0.01},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "IMAGE", "STRING")
+    RETURN_NAMES = ("model", "salience_preview", "report")
+    FUNCTION = "patch"
+    CATEGORY = "MAINodes/KVDeck Text Bricks"
+    DESCRIPTION = (
+        "Step-0 static room lock + internal Q_video x K_text subject auto-shear for MiniMax-H3 "
+        "return shots (wire after H3ClownKeyframe with recommended placement='capstone front'). "
+        "Choose from 4 measured creative presets (wide_lock_free_subject, cinematic_reframe, "
+        "loose_story_beat, static_tripod_lock) or 'custom' to tune every dial directly. "
+        "Zero SAM/DINO/manual masks, 100% --lowvram / block-streaming / Kijai list-handoff safe."
+    )
+
+    def patch(
+        self,
+        model,
+        latent: Dict[str, Any],
+        preset: str = "wide_lock_free_subject",
+        balance: float = DEFAULT_DYN_ROOM_BALANCE,
+        ka_blocks: str = DIT_KEYSTONE_DEFAULT_BLOCKS_STR,
+        gate_start_frac: float = DEFAULT_DYN_ROOM_GATE_START_FRAC,
+        gate_end_frac: float = DEFAULT_DYN_ROOM_GATE_END_FRAC,
+        taper_out_frac: float = DEFAULT_DYN_ROOM_TAPER_OUT_FRAC,
+        autoshear_alpha: float = DEFAULT_DYN_ROOM_AUTOSHEAR_ALPHA,
+        autoshear_tau: float = DEFAULT_DYN_ROOM_AUTOSHEAR_TAU,
+        autoshear_temp: float = DEFAULT_DYN_ROOM_AUTOSHEAR_TEMP,
+        shear_all_blocks: bool = True,
+        salience_handle: Optional[H3SalienceHandle] = None,
+        anchor_lat_idx: int = -1,
+        temporal_radius: int = 1,
+        ramp_in_frac: float = DEFAULT_DYN_ROOM_RAMP_IN_FRAC,
+    ) -> Tuple[Any, torch.Tensor, str]:
+        eff = resolve_dynamic_room_brick_preset(
+            preset,
+            balance=balance,
+            gate_start_frac=gate_start_frac,
+            gate_end_frac=gate_end_frac,
+            ramp_in_frac=ramp_in_frac,
+            taper_out_frac=taper_out_frac,
+            autoshear_alpha=autoshear_alpha,
+            autoshear_tau=autoshear_tau,
+            autoshear_temp=autoshear_temp,
+            shear_all_blocks=shear_all_blocks,
+        )
+        eff_preset = str(eff["preset"])
+        eff_balance = float(eff["balance"])
+        eff_gate_start = float(eff["gate_start_frac"])
+        eff_gate_end = float(eff["gate_end_frac"])
+        eff_ramp_in = float(eff["ramp_in_frac"])
+        eff_taper_out = float(eff["taper_out_frac"])
+        eff_alpha = float(eff["autoshear_alpha"])
+        eff_tau = float(eff["autoshear_tau"])
+        eff_temp = float(eff["autoshear_temp"])
+        eff_shear_all = bool(eff["shear_all_blocks"])
+
+        slots = (
+            sorted({int(s) for s in (latent.get("clown_keyframe_slots") or [])})
+            if isinstance(latent, dict)
+            else []
+        )
+        has_back = isinstance(latent, dict) and latent.get("clown_keyframe_back") is not None
+
+        eff_anchor_idx = int(anchor_lat_idx)
+        if eff_anchor_idx < 0 and isinstance(latent, dict) and latent.get("kvdeck_retconshear_exit_frame_index") is not None:
+            eff_anchor_idx = int(latent["kvdeck_retconshear_exit_frame_index"])
+
+        shear_cfg = SoftShearConfig(
+            alpha=eff_alpha,
+            tau=eff_tau,
+            temp=eff_temp,
+        )
+        gate_cfg = TimestepGateConfig(
+            enabled=True,
+            start_frac=eff_gate_start,
+            end_frac=eff_gate_end,
+            ramp_in_frac=eff_ramp_in,
+            taper_out_frac=eff_taper_out,
+        )
+
+        # Build CPU patch weight map (~1.8 KB) & ComfyUI IMAGE preview if salience is ready
+        pw_holder: Dict[str, Optional[torch.Tensor]] = {"pw_cpu": None}
+        preview_img = render_salience_preview_image(None, None)
+        weight_desc = "autoshear=off"
+
+        if salience_handle is not None and eff_alpha > 0.0:
+            if salience_handle.has_data:
+                w_patch, s_norm = salience_handle.compute_patch_weights(
+                    shear_cfg,
+                    anchor_lat_idx=eff_anchor_idx,
+                    temporal_radius=int(temporal_radius),
+                )
+                pw_holder["pw_cpu"] = w_patch.detach().to("cpu", dtype=torch.float32).contiguous()
+                preview_img = render_salience_preview_image(s_norm, w_patch)
+                w_min = float(w_patch.min().item())
+                w_max = float(w_patch.max().item())
+                min_bias = math.log(max(1e-3, w_min))
+                weight_desc = (
+                    f"autoshear=on(alpha={shear_cfg.alpha:.2f}, tau={shear_cfg.tau:.2f}, "
+                    f"temp={shear_cfg.temp:.3f}, w=[{w_min:.3f},{w_max:.3f}], min_bias={min_bias:.4f})"
+                )
+            else:
+                weight_desc = (
+                    f"autoshear=deferred(alpha={shear_cfg.alpha:.2f}, tau={shear_cfg.tau:.2f}, "
+                    f"temp={shear_cfg.temp:.3f}; handle awaits Clip 1 capture)"
+                )
+
+        if not slots and not has_back:
+            return (
+                model,
+                preview_img,
+                f"H3 Dynamic Room Brick (preset={eff_preset}): no keystone/capstone slots found in latent — "
+                "passthrough (wire after H3ClownKeyframe with recommended placement='capstone front').",
+            )
+
+        diffusion_model = model.get_model_object("diffusion_model") if hasattr(model, "get_model_object") else None
+        h3_blocks = getattr(diffusion_model, "blocks", None)
+        if not h3_blocks or not hasattr(h3_blocks[0], "attn") or not hasattr(h3_blocks[0].attn, "qkv_proj"):
+            return (
+                model,
+                preview_img,
+                f"H3 Dynamic Room Brick (preset={eff_preset}): model does not expose MiniMax-H3 blocks — passthrough.",
+            )
+
+        chosen_ka = parse_block_ranges(ka_blocks, max_blocks=len(h3_blocks))
+        if not chosen_ka:
+            chosen_ka = [b for b in DIT_KEYSTONE_TOP8_STRIDED_BLOCKS if 0 <= b < len(h3_blocks)]
+        ka_block_set = frozenset(chosen_ka)
+
+        want_shear = salience_handle is not None and eff_alpha > 0.0
+        shear_only_blocks = (
+            [i for i in range(len(h3_blocks)) if i not in ka_block_set]
+            if (eff_shear_all and want_shear)
+            else []
+        )
+
+        m = model.clone()
+
+        def _get_pw_cpu() -> Optional[torch.Tensor]:
+            pw = pw_holder["pw_cpu"]
+            if pw is None and want_shear and salience_handle is not None and salience_handle.has_data:
+                w_patch, _ = salience_handle.compute_patch_weights(
+                    shear_cfg,
+                    anchor_lat_idx=eff_anchor_idx,
+                    temporal_radius=int(temporal_radius),
+                )
+                pw = w_patch.detach().to("cpu", dtype=torch.float32).contiguous()
+                pw_holder["pw_cpu"] = pw
+            return pw
+
+        def wrapper(executor, x, timestep, context, transformer_options=None, *args, **kwargs):
+            topts = dict(transformer_options) if isinstance(transformer_options, dict) else {}
+            sigmas = topts.get("sample_sigmas", None)
+            if not gate_cfg.enabled:
+                cur_gate = 1.0
+            elif sigmas is not None:
+                sigma_cur = _resolve_sigma_from_timestep(timestep, sigmas, topts)
+                s_list = (
+                    sigmas.detach().float().cpu().tolist()
+                    if torch.is_tensor(sigmas)
+                    else [float(s) for s in sigmas]
+                )
+                cur_gate, _step_idx = compute_timestep_gate_from_sigma(sigma_cur, s_list, gate_cfg)
+            else:
+                cur_gate = 1.0
+
+            state: Dict[str, Any] = {
+                "key": None,
+                "ctx": None,
+                "key_weights": None,
+                "gate": float(cur_gate),
+                "cache": {},
+            }
+            if cur_gate > 0.0:
+                v = x[0] if isinstance(x, (list, tuple)) else x
+                lt = int(v.shape[2])
+                lh = int(v.shape[3]) + (int(v.shape[3]) % 2)
+                lw = int(v.shape[4]) + (int(v.shape[4]) % 2)
+                hp, wp = lh // 2, lw // 2
+                dmask = kwargs.get("denoise_mask")
+                if dmask is None:
+                    dmask = topts.get("denoise_mask")
+                held = _held_video_latents_mask(dmask, lt)
+                if held is not None:
+                    held = F.pad(held.float(), (0, lw - held.shape[-1], 0, lh - held.shape[-2]), mode="replicate") > 0.5
+                    held = held.reshape(lt, hp, 2, wp, 2).all(dim=4).all(dim=2)
+                    anchor = torch.zeros(lt, dtype=torch.bool)
+                    for s in slots:
+                        if 0 <= s < lt:
+                            anchor[s] = True
+                    if has_back and lt >= 1:
+                        anchor[-1] = True
+                    anchor &= held.reshape(lt, -1).all(dim=1).cpu()
+                    rows = held.reshape(lt, -1).cpu()
+                    key_mask = (anchor[:, None] & rows).reshape(-1)
+                    ctx_mask = (~anchor[:, None] & rows).reshape(-1)
+                    if bool(key_mask.any()):
+                        pw_cpu = _get_pw_cpu()
+                        if bool(ctx_mask.any()) or pw_cpu is not None:
+                            state["key"] = key_mask
+                            state["ctx"] = ctx_mask if bool(ctx_mask.any()) else None
+                            if pw_cpu is not None:
+                                pw_resized = pw_cpu
+                                if tuple(pw_resized.shape) != (hp, wp):
+                                    pw_resized = F.interpolate(
+                                        pw_resized.unsqueeze(0).unsqueeze(0),
+                                        size=(hp, wp),
+                                        mode="bilinear",
+                                        align_corners=False,
+                                    ).squeeze(0).squeeze(0)
+                                n_anchor_frames = int(anchor.sum().item())
+                                w_flat = pw_resized.reshape(-1).repeat(n_anchor_frames)
+                                if w_flat.numel() == int(key_mask.sum().item()):
+                                    state["key_weights"] = w_flat
+
+            topts[DYN_ROOM_BRICK_WRAPPER_KEY] = state
+            try:
+                return executor(x, timestep, context, topts, *args, **kwargs)
+            finally:
+                # Zero persistent per-step GPU tensor retention across block-streamed steps!
+                state["cache"].clear()
+
+        try:
+            import comfy.patcher_extension as pe
+
+            m.add_wrapper_with_key(pe.WrappersMP.DIFFUSION_MODEL, DYN_ROOM_BRICK_WRAPPER_KEY, wrapper)
+        except Exception:
+            if hasattr(m, "add_wrapper_with_key"):
+                m.add_wrapper_with_key("diffusion_model", DYN_ROOM_BRICK_WRAPPER_KEY, wrapper)
+
+        def resolve_indices(topts: Dict[str, Any], seq_len: int, device: torch.device):
+            st = topts.get(DYN_ROOM_BRICK_WRAPPER_KEY)
+            layout = topts.get("minimax_h3_layout")
+            if (
+                not st
+                or st["gate"] <= 0.0
+                or st["key"] is None
+                or layout is None
+                or getattr(layout, "seq_len", None) != seq_len
+            ):
+                return None
+            ck = (id(layout), str(device))
+            if ck in st["cache"]:
+                return st["cache"][ck]
+            res = None
+            for a, z, kind in layout.segments:
+                if kind == "video" and st["key"].numel() == (z - a):
+                    ki = (torch.nonzero(st["key"]).flatten() + a).to(device)
+                    ci = (
+                        (torch.nonzero(st["ctx"]).flatten() + a).to(device)
+                        if st["ctx"] is not None
+                        else None
+                    )
+                    kw = st["key_weights"].to(device) if st["key_weights"] is not None else None
+                    res = (ki, ci, kw, float(st["gate"]))
+                    break
+            st["cache"][ck] = res
+            return res
+
+        def make_forward(prev_fn: Any, *, apply_ka_balance: bool):
+            def forward(self_attn, x, rope_freqs=None, transformer_options=None):
+                topts = transformer_options if isinstance(transformer_options, dict) else {}
+                is_list_input = isinstance(x, list)
+                xt = x[0] if is_list_input else x
+                s_len = int(xt.shape[0])
+                resolved = resolve_indices(topts, s_len, xt.device)
+                if resolved is None:
+                    # Bit-exact passthrough whenever gate == 0.0 or no anchor slots active!
+                    return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+                ki, ci, kw, cur_gate = resolved
+                if not apply_ka_balance and kw is None:
+                    return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                if apply_ka_balance and ci is None and kw is None:
+                    return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+                if is_list_input:
+                    xt = x.pop()
+                q, k, v = _project_minimax_h3_qkv(self_attn, xt, rope_freqs)
+                device, dtype = xt.device, xt.dtype
+                del xt
+
+                n_chunks = max(1, min(int(topts.get("minimax_head_chunks", 4) or 4), self_attn.heads))
+                chunk_sizes = [
+                    self_attn.heads // n_chunks + (1 if idx < self_attn.heads % n_chunks else 0)
+                    for idx in range(n_chunks)
+                ]
+                out = torch.empty((s_len, self_attn.heads * self_attn.head_dim), dtype=dtype, device=device)
+                hs = 0
+                for size in chunk_sizes:
+                    he = hs + size
+                    if apply_ka_balance and ci is not None and ci.numel() > 0:
+                        o_chunk, _ = apply_dynamic_subject_room_brick_sdpa(
+                            q[:, hs:he],
+                            k[:, hs:he],
+                            v[:, hs:he],
+                            ki,
+                            ci,
+                            balance=eff_balance,
+                            timestep_gate=cur_gate,
+                            key_patch_weights=kw,
+                        )
+                    else:
+                        o_chunk, _ = apply_autoshear_logit_bias_only_sdpa(
+                            q[:, hs:he],
+                            k[:, hs:he],
+                            v[:, hs:he],
+                            ki,
+                            timestep_gate=cur_gate,
+                            key_patch_weights=kw,
+                        )
+                    out[:, hs * self_attn.head_dim : he * self_attn.head_dim] = (
+                        o_chunk.transpose(1, 2).reshape(s_len, size * self_attn.head_dim)
+                    )
+                    hs = he
+                del q, k, v
+                return self_attn.out_proj(out)
+
+            setattr(forward, "_kvdeck_dynamic_room_brick", True)
+            return forward
+
+        for bi in chosen_ka:
+            attn = h3_blocks[bi].attn
+            key_name = f"diffusion_model.blocks.{bi}.attn.forward"
+            prev = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
+            if prev is None:
+                prev = types.MethodType(type(attn).forward, attn)
+            m.add_object_patch(key_name, types.MethodType(make_forward(prev, apply_ka_balance=True), attn))
+
+        for bi in shear_only_blocks:
+            attn = h3_blocks[bi].attn
+            key_name = f"diffusion_model.blocks.{bi}.attn.forward"
+            prev = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
+            if prev is None:
+                prev = types.MethodType(type(attn).forward, attn)
+            m.add_object_patch(key_name, types.MethodType(make_forward(prev, apply_ka_balance=False), attn))
+
+        total_patched = len(chosen_ka) + len(shear_only_blocks)
+        tip = (
+            " | [TIP] Back capstone slot detected; placement='capstone front' (front-only) is "
+            "recommended for 2.32x subject freedom & 8x lower end-of-clip doorway yank."
+            if has_back
+            else " | placement=front-only (recommended)"
+        )
+        report = (
+            f"H3 Dynamic Room Brick [preset={eff_preset}] patched {total_patched}/{len(h3_blocks)} blocks "
+            f"(KA({eff_balance:.1f}) on {len(chosen_ka)} blocks={chosen_ka}, "
+            f"shear-only on {len(shear_only_blocks)} blocks) | "
+            f"gate=[{gate_cfg.start_frac:.2f}..{gate_cfg.end_frac:.2f}, ramp={gate_cfg.ramp_in_frac:.2f}, "
+            f"taper={gate_cfg.taper_out_frac:.2f}] | "
+            f"{weight_desc}{tip}"
+        )
+        return (m, preview_img, report)
+
+
 NODE_CLASS_MAPPINGS = {
     "MAINodes_H3TextBrickCompile": MAINodes_H3TextBrickCompile,
     "MAINodes_H3SceneBankStore": MAINodes_H3SceneBankStore,
@@ -3692,6 +5247,8 @@ NODE_CLASS_MAPPINGS = {
     "MAINodes_H3DiTBrickKeystone": MAINodes_H3DiTBrickKeystone,
     "MAINodes_H3PromptCardPatcher": MAINodes_H3PromptCardPatcher,
     "MAINodes_H3RetconShear": MAINodes_H3RetconShear,
+    "MAINodes_H3XAttnSalienceTap": MAINodes_H3XAttnSalienceTap,
+    "MAINodes_H3DynamicRoomBrick": MAINodes_H3DynamicRoomBrick,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -3702,4 +5259,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MAINodes_H3DiTBrickKeystone": "H3 DiT Brick Keystone (Dual-Keystone)",
     "MAINodes_H3PromptCardPatcher": "H3 Prompt Card Patcher (Incremental)",
     "MAINodes_H3RetconShear": "H3 RetconShear (B10 World-State Excision)",
+    "MAINodes_H3XAttnSalienceTap": "H3 XAttn Subject Salience Tap (Zero-Mask)",
+    "MAINodes_H3DynamicRoomBrick": "H3 Dynamic Subject Room Brick (Step-0 Auto-Shear)",
 }

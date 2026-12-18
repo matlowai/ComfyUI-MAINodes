@@ -1,6 +1,6 @@
-# KVDeck Text Bricks & RetconShear *(B10)* for MiniMax-H3 (`Qwen3-VL-32B`)
+# KVDeck Text Bricks, `RetconShear` *(B10)* & Dynamic Subject Room Brick for MiniMax-H3 (`Qwen3-VL-32B`)
 
-> **Status: Alpha (`kvdeck-text-bricks` v2)** — Guarded optional module in **ComfyUI-MAINodes** (zero edits to ComfyUI core, zero model retraining, zero pickle on disk). All node APIs and receipts below are verified against real MiniMax-H3 `Qwen3-VL-32B` + DiT runs and pure-CPU unit tests, while multi-room storyboard ergonomics continue to evolve.
+> **Status: Alpha (`kvdeck-text-bricks` v3 — 9 nodes)** — Guarded optional module in **ComfyUI-MAINodes** (zero edits to ComfyUI core, zero model retraining, zero pickle on disk, 100% `--lowvram` / consumer `16–32 GB` block-streaming safe). All node APIs and receipts below are verified against real MiniMax-H3 `Qwen3-VL-32B` + DiT runs and pure-CPU unit tests.
 
 Instead of re-encoding your entire `[World] + [Cast] + [Location] + [Camera] + [Shot Action]` prompt (and reference blocks) from scratch every time you iterate on a shot or walk a character between sets, **KVDeck Text Bricks** compiles reusable prompt blocks into cached `KVDECK_TEXT_BRICK` objects (`.kvb.safetensors`), manages them on a **3-Lane Storyboard Memory Bus (`T0 / T1 / T2`)**, excises picked-up/deleted world props cleanly with **`RetconShear` *(B10)***, and stitches them with exact interleaved MRoPE key-rotation and chain-safe **`Top-8` DiT Dual-Keystone** weighting.
 
@@ -54,6 +54,7 @@ All numbers below were measured live on real **MiniMax-H3 `Qwen3-VL-32B NVFP4 AW
 | **`RetconShear` *(B10)* Post-Pickup Exit Anchor (`lat_post`)** | **`-99.1%` ghost-prop respawn reduction** (`p = 0.000081`) | Naive pre-pickup `lat=0` anchor (`0%` reduction) |
 | **`Top-8` Strided DiT Dual-Keystone (`16,20,24,28,32,36,40,44`)** | **`1.14×–1.29×` DiT cost** (`1.71×` faster than All-50), **`100%` Room-A lock** | All-50 DiT Dual-Keystone (`2.81×` DiT cost) |
 | **Chain-Safe Additive DiT Keystone + `GeiruKeystoneAttention`** | Preserves **`13/13` `KA(20)` lighting blocks** (`9/13` disjoint + `4/13` additive compose) | Naive `attn.forward` overwrite (`-0.121` SSIM drop) |
+| **Dynamic Subject Room Brick (`wide_lock_free_subject` / `arm3`)** | **`SSIM = 0.594`** wide room lock, **`2.321×`** freedom (**`4.75×`** vs `arm0`), **`8×↓`** doorway yank (`0.0108` vs `0.0861`) | Always-on `KA(20)` `arm0` (`0.489×` freedom, `0.0861` doorway yank); zero SAM/DINO/manual masks |
 
 ### Edit B — Middle `S1` Wardrobe/Block Swap (`Δ=+8` tokens forcing real MRoPE shift on `S2`)
 
@@ -110,7 +111,34 @@ MiniMax-H3 disables traditional `(word:1.4)` prompt weighting (`disable_weights=
 
 ---
 
-## 5. Part 2 — Local Prompt-Writer Incremental Card Patching
+## 5. Dynamic Subject Room Brick (v3 — Zero-Mask Step-0 Auto-Shear)
+
+When returning to a locked room (`Room A -> Room B -> Room A`), plain always-on `KA(20)` locks the static architecture (`SSIM = 0.892`) **but also freezes characters in their old Clip-1 poses** (`0.489×` dynamic freedom) and a back capstone slot yanks characters back toward the exit frame (`0.0861` end-of-clip doorway yank). Conversely, simply delaying the anchor until `25%` lets subjects move freely, but lets the camera zoom in and drift the room geometry (`SSIM = 0.28`).
+
+**`MAINodes_H3XAttnSalienceTap`** + **`MAINodes_H3DynamicRoomBrick`** solve this with **zero SAM, zero DINO, and zero manual masks**:
+
+1. **Source Clip 1 — Read-Only Salience Capture (`MAINodes_H3XAttnSalienceTap`):**
+   - Attaches a bit-exact, read-only `Q_video × K_text` cross-attention tap on MiniMax-H3 Top-8 blocks (`16,20,24,28,32,36,40,44`) over comma-separated dynamic entity keywords (default `"<Subject 1>, <Subject 2>, penguin, clown, flask, bottle, potion, apple"`).
+   - Normalizes real MiniMax-H3 `timestep = sigma * 1000` (`_resolve_sigma_from_timestep`), aligns automatically with Ref2VA's prepended `<Picture>/<Audio>` prefix tokens, and uses chunked reduction (`query_chunk_size=1024, head_chunk_size=4`, **`< 150 MB`** transient VRAM, **`~75 KB`** CPU `H3_SALIENCE_HANDLE`).
+2. **Return Shot (Clip 3+) — Step-0 Static Room Lock + All-Block `log(w_eff)` Auto-Shear (`MAINodes_H3DynamicRoomBrick`):**
+   - Wire directly after `H3ClownKeyframe` (recommended **`placement="capstone front"`** — front anchor only, eliminating end-of-clip back-capstone doorway yank).
+   - Converts captured salience into smooth patch weights $w_{\text{patch}} = 1 - \alpha \cdot \operatorname{norm\_sigmoid}((s - \tau)/T)$: static room walls/archway/furniture stay locked at **$w = 1.00$ (`bias = 0.0`)** while dynamic subject silhouettes drop to **$w_{\min} = 0.01$** -> exact additive softmax logit bias **$\log(0.01) = -4.6052$** (`exp(s + log(w)) = w * exp(s)` with zero sign-flip even when $q \cdot k < 0$).
+   - Applies `KA(20)` + `log(w_eff)` on Top-8 blocks and fast single-SDPA `log(w_eff)` bias on all remaining 42 DiT blocks (`shear_all_blocks=True`), with a live `salience_preview` `IMAGE` output for `PreviewImage`.
+   - **Consumer `16–32 GB` `--lowvram` / Block-Streaming Safe:** Handles Kijai `list`-wrapped hidden states via `x.pop()`, stores zero persistent per-block GPU weight caches, clears per-step index caches in `try/finally`, uses head-chunked SDPA, and executes bit-exact passthrough whenever `cur_gate == 0.0`.
+
+### Measured Presets (`MAINodes_H3DynamicRoomBrick`)
+
+| `preset` | Gate Window (`start..end`, `taper`) | Auto-Shear (`alpha`, `tau`, `temp`, `all_blocks`) | Measured Behavior / Recommended Use |
+|---|---|---|---|
+| **`wide_lock_free_subject`** *(default, `arm3`)* | `0.00..0.85` (`taper=0.05`, Step-0 lock) | `0.99` (`log(0.01)=-4.605`), `0.42`, `0.05`, `True` | **Wide room lock (`SSIM = 0.594`) + `2.321×` subject freedom (`4.75×` vs `arm0`) + `8×↓` doorway yank (`0.0108` vs `0.0861`)** with `placement="capstone front"` |
+| **`cinematic_reframe`** *(`arm5`)* | `0.10..0.85` (`taper=0.05`, 2-step breath) | `0.99`, `0.42`, `0.05`, `True` | Intentional cinematic push-in / closer re-blocking (`SSIM = 0.263`, `1.068×` freedom) |
+| **`loose_story_beat`** *(`arm2`)* | `0.25..0.85` (`ramp=0.05`, `taper=0.05`) | `0.85`, `0.50`, `0.06`, `True` | Maximum creative framing freedom (`1.282×` freedom) while carrying room lighting & palette |
+| **`static_tripod_lock`** *(`arm0`)* | `0.00..1.00` (`taper=0.00`, always-on) | `0.00` (off), `shear_all_blocks=False` | Strict locked tripod shot (`SSIM = 0.892`, `0.489×` freedom) |
+| **`custom`** | Reads raw dials directly | Reads raw dials directly | Full manual control over `balance`, gate window, `alpha/tau/temp`, and `shear_all_blocks` |
+
+---
+
+## 6. Part 2 — Local Prompt-Writer Incremental Card Patching
 
 **`MAINodes_H3PromptCardPatcher`** bridges multi-shot prompt cards (`World`, `Cast`, `Wardrobe`, `Shot 1..N`) to any local OpenAI-compatible or `kvdeckd` prompt-writer server (`http://127.0.0.1:18740/v1/chat/completions`):
 
@@ -120,7 +148,7 @@ MiniMax-H3 disables traditional `(word:1.4)` prompt weighting (`disable_weights=
 
 ---
 
-## 6. Node Reference
+## 7. Node Reference
 
 | Node ID | Display Name | Purpose |
 |---|---|---|
@@ -131,10 +159,12 @@ MiniMax-H3 disables traditional `(word:1.4)` prompt weighting (`disable_weights=
 | `MAINodes_H3DiTBrickKeystone` | `H3 DiT Brick Keystone (Dual-Keystone)` | Default `top8_strided` (`16,20,24,28,32,36,40,44`) chain-safe additive DiT `"text"`-segment weight patcher |
 | `MAINodes_H3PromptCardPatcher` | `H3 Prompt Card Patcher (Incremental)` | Local OpenAI-compatible / `kvdeckd` single-card incremental prompt-writer patcher |
 | `MAINodes_H3RetconShear` | `H3 RetconShear (B10 World-State Excision)` | True entity omission (anti-pink-elephant), `ADD -> DELETE` lifecycle, `lat_post` exit anchor, zero-residual gate, SHA-256 receipt, and `ContextNoise × KA` safety warning |
+| `MAINodes_H3XAttnSalienceTap` | `H3 XAttn Subject Salience Tap (Zero-Mask)` | Read-only, bit-exact internal `Q_video × K_text` subject salience tap on Top-8 blocks during Clip 1 (`< 150 MB` transient VRAM, `~75 KB` CPU `H3_SALIENCE_HANDLE`) |
+| `MAINodes_H3DynamicRoomBrick` | `H3 Dynamic Subject Room Brick (Step-0 Auto-Shear)` | Step-0 static room lock + all-block `log(w_eff)` auto-shear (`wide_lock_free_subject`, `cinematic_reframe`, `loose_story_beat`, `static_tripod_lock`, `custom`), `salience_preview` `IMAGE`, 100% `--lowvram` / Kijai `list`-handoff safe |
 
 ---
 
-## 7. Ready-to-Import Example Workflows
+## 8. Ready-to-Import Example Workflows
 
 - **Drag-and-Drop ComfyUI UI Workflow (Full v2 Multi-Room Stack):** [examples/kvdeck_retconshear_world_workflow.json](../examples/kvdeck_retconshear_world_workflow.json) — complete **Geiru Context Suite + KVDeck SceneBank + `RetconShear` *(B10)* + Chain-Safe `Top-8` DiT Dual-Keystone** workflow.
 - **ComfyUI API Workflow:** [examples/h3_kvdeck_text_bricks_storyboard_api.json](../examples/h3_kvdeck_text_bricks_storyboard_api.json) — compact `Compile -> SaveLoad -> SceneBank (Room A -> Hallway B -> Room A) -> Assemble -> Top-8 DiTBrickKeystone` API graph.
