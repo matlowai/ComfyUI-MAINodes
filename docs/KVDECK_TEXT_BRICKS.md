@@ -1,6 +1,6 @@
-# KVDeck Text Bricks, `RetconShear` *(B10)* & Dynamic Subject Room Brick for MiniMax-H3 (`Qwen3-VL-32B`)
+# KVDeck Text Bricks, `RetconShear` *(B10)*, Dynamic Subject Room Brick & Surgical Re-Take for MiniMax-H3 (`Qwen3-VL-32B`)
 
-> **Status: Alpha (`kvdeck-text-bricks` v3 — 9 nodes)** — Guarded optional module in **ComfyUI-MAINodes** (zero edits to ComfyUI core, zero model retraining, zero pickle on disk, 100% `--lowvram` / consumer `16–32 GB` block-streaming safe). All node APIs and receipts below are verified against real MiniMax-H3 `Qwen3-VL-32B` + DiT runs and pure-CPU unit tests.
+> **Status: Alpha (`kvdeck-text-bricks` v4 — 10 nodes)** — Guarded optional module in **ComfyUI-MAINodes** (zero edits to ComfyUI core, zero model retraining, zero pickle on disk, 100% `--lowvram` / consumer `16–32 GB` block-streaming safe). All node APIs and receipts below are verified against real MiniMax-H3 `Qwen3-VL-32B` + DiT runs and pure-CPU unit tests.
 
 Instead of re-encoding your entire `[World] + [Cast] + [Location] + [Camera] + [Shot Action]` prompt (and reference blocks) from scratch every time you iterate on a shot or walk a character between sets, **KVDeck Text Bricks** compiles reusable prompt blocks into cached `KVDECK_TEXT_BRICK` objects (`.kvb.safetensors`), manages them on a **3-Lane Storyboard Memory Bus (`T0 / T1 / T2`)**, excises picked-up/deleted world props cleanly with **`RetconShear` *(B10)***, and stitches them with exact interleaved MRoPE key-rotation and chain-safe **`Top-8` DiT Dual-Keystone** weighting.
 
@@ -161,6 +161,7 @@ When returning to a locked room (`Room A -> Room B -> Room A`), plain always-on 
 | `MAINodes_H3RetconShear` | `H3 RetconShear (B10 World-State Excision)` | True entity omission (anti-pink-elephant), `ADD -> DELETE` lifecycle, `lat_post` exit anchor, zero-residual gate, SHA-256 receipt, and `ContextNoise × KA` safety warning |
 | `MAINodes_H3XAttnSalienceTap` | `H3 XAttn Subject Salience Tap (Zero-Mask)` | Read-only, bit-exact internal `Q_video × K_text` subject salience tap on Top-8 blocks during Clip 1 (`< 150 MB` transient VRAM, `~75 KB` CPU `H3_SALIENCE_HANDLE`) |
 | `MAINodes_H3DynamicRoomBrick` | `H3 Dynamic Subject Room Brick (Step-0 Auto-Shear)` | Step-0 static room lock + all-block `log(w_eff)` auto-shear (`wide_lock_free_subject`, `cinematic_reframe`, `loose_story_beat`, `static_tripod_lock`, `custom`), `salience_preview` `IMAGE`, 100% `--lowvram` / Kijai `list`-handoff safe |
+| `MAINodes_H3SurgicalRetake` | `H3 Surgical Re-Take (Zero-SAM Variable-Stiffness)` | Zero-SAM intra-clip surgical re-take with 2D connected-component satellite pruner (`min_component_ratio=0.10`), exact causal-VAE boundary lock, 3 stiffness presets (`micro_tweak`, `surgical_retake`, `bold_reperformance`), and 1-pass self-pinned clean-clip Room KV (`H3_ROOM_KV_BANK`, `+0` extra sequence tokens) |
 
 ---
 

@@ -9,12 +9,14 @@ import dataclasses
 import io
 import json
 import math
+import subprocess
 import sys
 import types
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -210,6 +212,7 @@ def test_node_registration_and_init_hook():
         "MAINodes_H3RetconShear",
         "MAINodes_H3XAttnSalienceTap",
         "MAINodes_H3DynamicRoomBrick",
+        "MAINodes_H3SurgicalRetake",
     }
     assert set(ktb.NODE_CLASS_MAPPINGS.keys()) == expected_nodes
     assert set(ktb.NODE_DISPLAY_NAME_MAPPINGS.keys()) == expected_nodes
@@ -256,6 +259,24 @@ def test_node_registration_and_init_hook():
     assert drb_req["autoshear_tau"][1]["default"] == 0.42
     assert drb_req["autoshear_temp"][1]["default"] == 0.05
     assert drb_req["shear_all_blocks"][1]["default"] is True
+
+    # Verify v4 Surgical Re-Take node registration, display name, and defaults
+    assert (
+        ktb.NODE_DISPLAY_NAME_MAPPINGS["MAINodes_H3SurgicalRetake"]
+        == "H3 Surgical Re-Take (Zero-SAM Variable-Stiffness)"
+    )
+    sr_req = ktb.MAINodes_H3SurgicalRetake.INPUT_TYPES()["required"]
+    assert sr_req["preset"][0] == [
+        "micro_tweak",
+        "surgical_retake",
+        "bold_reperformance",
+        "custom",
+    ]
+    assert sr_req["preset"][1]["default"] == "surgical_retake"
+    assert sr_req["edit_start_frame"][1]["default"] == 56
+    assert sr_req["min_component_ratio"][1]["default"] == 0.10
+    assert sr_req["use_room_kv"][1]["default"] is True
+    assert sr_req["kv_blocks"][1]["default"] == "16,20,24,28,32,36,40,44"
 
     init_src = (REPO_ROOT / "__init__.py").read_text(encoding="utf-8")
     assert '"kvdeck_text_bricks"' in init_src
@@ -1740,6 +1761,7 @@ def test_example_workflow_and_hygiene_leak_audit():
         "table 95",
     ]
     files_to_scan = [
+        REPO_ROOT / "h3_surgical_retake_math.py",
         REPO_ROOT / "kvdeck_text_bricks.py",
         REPO_ROOT / "README.md",
         REPO_ROOT / "docs" / "KVDECK_TEXT_BRICKS.md",
@@ -1770,4 +1792,265 @@ def test_salience_handle_summary_reentrant_lock_no_deadlock():
     assert "count=1" in s
     assert "cpu_mem=" in s
     assert handle.memory_bytes() == sal.numel() * sal.element_size()
+
+
+# =============================================================================
+# 8. H3SurgicalRetake (v4) — Pure-Math, CC Satellite Pruner, Presets & Room KV
+# =============================================================================
+
+def test_surgical_retake_pure_math_imports_without_torch():
+    """Verify in a clean subprocess that `h3_surgical_retake_math.py` imports ZERO torch/scipy."""
+    code = (
+        "import json, sys; "
+        f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+        "import numpy as np, h3_surgical_retake_math as srm; "
+        "sal = np.zeros((42, 16, 28), dtype=np.float32); "
+        "sal[:, 4:12, 10:18] = 1.0; "
+        "sal[:, 6, 25] = 0.95; "
+        "b = srm.snap_pixel_frame_to_h3_latent_boundary(56, n_frames=141, n_lat=42); "
+        "m = srm.build_surgical_retake_mask_np(sal, t_split=b['latent_index'], min_component_ratio=0.10); "
+        "sig = srm.compute_h3_flow_sigmas_np(20, shift=12.0); "
+        "sl = srm.slice_flow_sigmas_for_t_edit(sig, 0.65); "
+        "print(json.dumps({"
+        "'torch_imported': 'torch' in sys.modules, "
+        "'scipy_imported': 'scipy' in sys.modules, "
+        "'lat_idx': b['latent_index'], "
+        "'door_patch_pruned': float(m['mask_hard_pruned_thw'][20, 6, 25]), "
+        "'n_edit_steps': sl['n_edit_steps']"
+        "}))"
+    )
+    out = subprocess.check_output([sys.executable, "-c", code], text=True).strip()
+    res = json.loads(out)
+    assert res["torch_imported"] is False
+    assert res["scipy_imported"] is False
+    assert res["lat_idx"] == 17
+    assert res["door_patch_pruned"] == 0.0
+    assert res["n_edit_steps"] == 13
+
+
+def test_surgical_retake_connected_component_satellite_pruner():
+    """Verify tiny isolated background/right-door islands are strictly zeroed while main cluster(s) stay."""
+    sal = np.zeros((42, 16, 28), dtype=np.float32)
+    # Main subject+prop cluster (64 patches per frame)
+    sal[:, 4:12, 8:16] = 1.0
+    # Secondary prop cluster (12 patches = 18.75% >= 10% -> MUST be preserved!)
+    sal[:, 10:13, 18:22] = 0.95
+    # Two tiny isolated satellite speckles on right oak door & far-left wall (1-2 patches < 10% -> MUST be pruned!)
+    sal[:, 5, 26] = 0.95
+    sal[:, 11:13, 25] = 0.92
+    sal[:, 7, 1] = 0.90
+
+    # 1. Direct 2D CC pruner unit check
+    raw_bin = sal[20] >= 0.5
+    pruned_2d, cc_st = ktb.prune_connected_components_2d(raw_bin, min_component_ratio=0.10)
+    assert cc_st["components_before"] == 5
+    assert cc_st["components_after"] == 2
+    assert cc_st["satellites_removed"] == 3
+    assert cc_st["patches_removed"] == 4
+    assert bool(pruned_2d[5, 26]) is False
+    assert bool(pruned_2d[11, 25]) is False
+    assert bool(pruned_2d[7, 1]) is False
+    assert bool(pruned_2d[6, 12]) is True   # primary subject cluster preserved
+    assert bool(pruned_2d[11, 20]) is True  # 18.75% secondary prop cluster preserved
+
+    # 2. Full 3D mask pipeline: pruning BEFORE dilation stops speckles from blooming onto right door!
+    m_pruned = ktb.build_surgical_retake_mask_np(
+        sal, t_split=17, min_component_ratio=0.10, dilate_spatial=2, hard_binary=False
+    )
+    m_unpruned = ktb.build_surgical_retake_mask_np(
+        sal, t_split=17, min_component_ratio=0.0, dilate_spatial=2, hard_binary=False
+    )
+    # Satellite locations are strictly 0.0 in pruned hard & soft masks, whereas unpruned bloated them!
+    assert float(m_unpruned["mask_hard_pruned_thw"][25, 5, 26]) == 1.0
+    assert float(m_pruned["mask_hard_pruned_thw"][25, 5, 26]) == 0.0
+    assert float(m_pruned["mask_hard_pruned_thw"][25, 11:13, 25].max()) == 0.0
+    assert float(m_pruned["mask_hard_pruned_thw"][25, 7, 1]) == 0.0
+    assert float(m_pruned["mask_patch_thw"][25, 5, 26]) == 0.0
+    assert float(m_pruned["mask_patch_thw"][25, 7, 1]) == 0.0
+    assert m_pruned["stats"]["satellite_area_pruned_pct"] > 5.0
+    assert m_pruned["stats"]["active_frac_strict_zero_room"] > m_unpruned["stats"]["active_frac_strict_zero_room"]
+    # Strict causal-VAE opening lock and quantization ceiling
+    assert float(m_pruned["mask_patch_thw"][:17].max()) == 0.0
+    assert m_pruned["stats"]["unique_level_count"] <= 17
+
+
+def test_surgical_retake_three_stiffness_presets_causal_lock_and_jacobian():
+    """Verify all 3 creator stiffness presets, causal-VAE boundary snapping, shift=12.0 parity & Jacobian."""
+    sig20 = ktb.compute_h3_flow_sigmas_np(steps=20, shift=12.0)
+    assert sig20.shape == (21,)
+    assert float(sig20[0]) == pytest.approx(1.0, abs=1e-6)
+    assert float(sig20[-1]) == pytest.approx(0.0, abs=1e-6)
+    assert np.all(np.diff(sig20) < 0.0)
+    # Exact shift=12.0 analytic check at step 10 (t=0.5): (12*0.5)/(1+11*0.5) = 6.0 / 6.5
+    assert float(sig20[10]) == pytest.approx(6.0 / 6.5, abs=1e-5)
+
+    # 3 Creator Stiffness Presets + custom
+    p_micro = ktb.resolve_surgical_retake_preset("micro_tweak")
+    p_surg = ktb.resolve_surgical_retake_preset("surgical_retake")
+    p_bold = ktb.resolve_surgical_retake_preset("bold_reperformance")
+    p_cust = ktb.resolve_surgical_retake_preset("custom", t_edit=0.72, min_component_ratio=0.15)
+
+    assert p_micro["t_edit"] == pytest.approx(0.45)
+    assert p_surg["t_edit"] == pytest.approx(0.65)
+    assert p_bold["t_edit"] == pytest.approx(0.78)
+    assert p_cust["t_edit"] == pytest.approx(0.72) and p_cust["min_component_ratio"] == pytest.approx(0.15)
+
+    s_micro = ktb.slice_flow_sigmas_for_t_edit(sig20, p_micro["t_edit"])
+    s_surg = ktb.slice_flow_sigmas_for_t_edit(sig20, p_surg["t_edit"])
+    s_bold = ktb.slice_flow_sigmas_for_t_edit(sig20, p_bold["t_edit"])
+    assert s_micro["n_edit_steps"] == 9 and s_micro["start_step"] == 11
+    assert s_surg["n_edit_steps"] == 13 and s_surg["start_step"] == 7
+    assert s_bold["n_edit_steps"] == 16 and s_bold["start_step"] == 4
+    assert s_micro["sigma_start"] < s_surg["sigma_start"] < s_bold["sigma_start"] < 1.0
+
+    with pytest.raises(ValueError, match="Unsupported surgical retake preset"):
+        ktb.resolve_surgical_retake_preset("nonexistent")
+
+    # Exact MiniMax-H3 causal-VAE chunk boundaries (141f / 42lat)
+    b56 = ktb.snap_pixel_frame_to_h3_latent_boundary(56, n_frames=141, n_lat=42)
+    assert b56["latent_index"] == 17 and b56["snapped_frame"] == 56 and b56["locked_frames_end"] == 55
+    assert b56["is_exact_causal_chunk_boundary"] is True and b56["audio_split_index"] == 93
+
+    b50 = ktb.snap_pixel_frame_to_h3_latent_boundary(50, n_frames=141, n_lat=42, snap_to_chunk_boundary=True)
+    assert b50["latent_index"] == 17 and b50["snapped_frame"] == 56
+
+    b0 = ktb.snap_pixel_frame_to_h3_latent_boundary(0, n_frames=141, n_lat=42)
+    assert b0["latent_index"] == 0 and b0["snapped_frame"] == 0 and b0["audio_split_index"] == 0
+
+    # Continuous variable-stiffness CONST flow-matching Jacobian identity (out * m)
+    rng = np.random.default_rng(77)
+    z_base = rng.standard_normal((1, 4, 6, 4, 4)).astype(np.float32)
+    z_clean = rng.standard_normal((1, 4, 6, 4, 4)).astype(np.float32)
+    eps = rng.standard_normal((1, 4, 6, 4, 4)).astype(np.float32)
+    m = np.zeros((1, 1, 6, 4, 4), dtype=np.float32)
+    m[:, :, 3:, 1:3, 1:3] = 1.0
+    m[:, :, 3:, 0, 1:3] = 0.5
+    jac = ktb.compute_masked_const_velocity_jacobian_step(z_clean, eps, m, sigma=s_surg["sigma_start"], z_base=z_base)
+    assert float(np.max(np.abs(jac["x0_pred"] - z_clean))) < 1e-5
+    assert float(np.max(np.abs(jac["out_inpaint"][:, :, :3] - z_base[:, :, :3]))) == 0.0
+    assert float(jac["t_row"][:, :, :3].min()) == pytest.approx(0.999, abs=1e-6)
+
+
+def test_surgical_retake_node_room_kv_blend_and_lowvram_kijai_handoff():
+    """Verify MAINodes_H3SurgicalRetake node, in-place Room KV blend shape, and Kijai list-handoff safety."""
+    gen = torch.Generator().manual_seed(8080)
+    patcher = _make_stub_50block_h3_patcher(heads=4, head_dim=16, seed=8080)
+    sigmas_20 = torch.from_numpy(ktb.compute_h3_flow_sigmas_np(steps=20, shift=12.0))
+
+    # 1. Exact [1, H, S_len, d] Room KV in-place blend check (zero extra sequence tokens!)
+    s_txt, s_vid, s_aud = 6, 16, 4
+    s_tot = s_txt + s_vid + s_aud
+    k_live = torch.randn((1, 4, s_tot, 16), generator=gen)
+    v_live = torch.randn((1, 4, s_tot, 16), generator=gen)
+    k_orig, v_orig = k_live.clone(), v_live.clone()
+    k_clean = torch.randn((1, 4, s_vid, 16), generator=gen)
+    v_clean = torch.randn((1, 4, s_vid, 16), generator=gen)
+    mask_vid = torch.tensor([0.0] * 6 + [0.5, 0.5] + [1.0] * 6 + [0.0, 0.0])
+    pin_w = (1.0 - mask_vid).view(1, 1, s_vid, 1)
+
+    ktb.blend_pinned_video_kv_inplace(k_live, v_live, k_clean, v_clean, pin_w, s_txt, s_txt + s_vid)
+    assert k_live.shape == (1, 4, s_tot, 16)
+    assert torch.equal(k_live[:, :, :s_txt, :], k_orig[:, :, :s_txt, :])
+    assert torch.equal(k_live[:, :, s_txt + s_vid :, :], k_orig[:, :, s_txt + s_vid :, :])
+    assert float((k_live[:, :, s_txt : s_txt + 6, :] - k_clean[:, :, :6, :]).abs().max().item()) < 1e-6
+    assert float((k_live[:, :, s_txt + 8 : s_txt + 14, :] - k_orig[:, :, s_txt + 8 : s_txt + 14, :]).abs().max().item()) < 1e-6
+    expected_mid = 0.5 * k_orig[:, :, s_txt + 6, :] + 0.5 * k_clean[:, :, 6, :]
+    assert float((k_live[:, :, s_txt + 6, :] - expected_mid).abs().max().item()) < 1e-6
+
+    # 2. Full MAINodes_H3SurgicalRetake node test (42x8x8 video -> 42x4x4 patch = 672 tokens, + audio 235)
+    lt, lh, lw = 42, 8, 8
+    hp, wp = lh // 2, lw // 2
+    s_vid_node = lt * hp * wp
+    v_lat = torch.randn((1, 24, lt, lh, lw), generator=gen)
+    a_lat = torch.randn((1, 128, 1, 235), generator=gen)
+    base_latent = {"samples": (v_lat, a_lat)}
+
+    sal_vol = torch.zeros((lt, hp, wp), dtype=torch.float32)
+    sal_vol[:, 1:3, 1:3] = 1.0  # 2x2 center cluster
+    sal_handle = ktb.H3SalienceHandle(salience_thw=sal_vol)
+
+    # Pre-captured reusable Room KV bank on Top-8 blocks (stored on CPU -> --lowvram safe!)
+    kv_dict = {
+        bi: (
+            torch.randn((1, 4, s_vid_node, 16), generator=gen, dtype=torch.bfloat16),
+            torch.randn((1, 4, s_vid_node, 16), generator=gen, dtype=torch.bfloat16),
+        )
+        for bi in ktb.DIT_KEYSTONE_TOP8_STRIDED_BLOCKS
+    }
+    kv_bank = ktb.H3RoomKVBank(kv_dict, video_span=(10, 10 + s_vid_node), storage_device="cpu")
+
+    node = ktb.MAINodes_H3SurgicalRetake()
+    m_patched, masked_lat, sliced_sig, out_bank, preview_img, report = node.prepare_retake(
+        model=patcher,
+        base_latent=base_latent,
+        preset="bold_reperformance",
+        edit_start_frame=56,
+        total_steps=20,
+        min_component_ratio=0.10,
+        use_room_kv=True,
+        salience_handle=sal_handle,
+        sigmas=sigmas_20,
+        room_kv_bank=kv_bank,
+    )
+    assert out_bank is kv_bank
+    assert sliced_sig.shape == (17,)  # bold_reperformance = 16/20 steps -> 17 sigma points!
+    assert "preset=bold_reperformance" in report
+    assert "lock=f0..55 (lat 0..16" in report
+    assert "room_kv=on(reused 8blk" in report
+    assert preview_img.shape[0] == 1 and preview_img.shape[-1] == 3
+
+    v_mask, a_mask = masked_lat["noise_mask"]
+    assert v_mask.shape == (1, 1, lt, lh, lw)
+    assert a_mask.shape == (1, 1, 1, 235)
+    assert float(v_mask[:, :, :17].max().item()) == 0.0
+    assert float(a_mask[:, :, :, :93].max().item()) == 0.0
+    assert float(v_mask[:, :, 20:].max().item()) > 0.8
+
+    # 3. Verify Kijai list-handoff + zero persistent pin_cache on active step vs bit-exact passthrough at final step
+    layout = types.SimpleNamespace(seq_len=10 + s_vid_node, segments=[(0, 10, "text"), (10, 10 + s_vid_node, "video")])
+    x_seq = torch.randn((10 + s_vid_node, 64), generator=gen)
+    y16_orig = patcher.diffusion_model.blocks[16].attn.forward(
+        x_seq, rope_freqs=None, transformer_options={"minimax_h3_layout": layout}
+    )
+
+    seen_states: List[Dict[str, Any]] = []
+
+    def _exec_active(_x, _ts, _ctx, topts):
+        seen_states.append(topts[ktb.SURGICAL_RETAKE_WRAPPER_KEY])
+        assert topts[ktb.SURGICAL_RETAKE_WRAPPER_KEY]["gate"] == 1.0
+        kijai_in = [x_seq]
+        y_act = m_patched.object_patches["diffusion_model.blocks.16.attn.forward"](
+            kijai_in, rope_freqs=None, transformer_options=topts
+        )
+        assert len(kijai_in) == 0, "Kijai list handoff must pop() on active Room KV injection!"
+        assert float((y_act - y16_orig).abs().max().item()) > 1e-4
+        return y_act
+
+    m_patched.wrappers[ktb.SURGICAL_RETAKE_WRAPPER_KEY](
+        _exec_active,
+        v_lat,
+        torch.tensor([float(sliced_sig[0].item()) * 1000.0]),
+        None,
+        {"sample_sigmas": sliced_sig, "minimax_h3_layout": layout},
+    )
+    assert len(seen_states[0]["pin_cache"]) == 0, "pin_cache must clear after every step for --lowvram!"
+
+    # Final step (index 15 of 16 -> frac=1.0 -> cosine taper gate=0.0): bit-exact passthrough!
+    def _exec_final(_x, _ts, _ctx, topts):
+        assert topts[ktb.SURGICAL_RETAKE_WRAPPER_KEY]["gate"] == pytest.approx(0.0, abs=1e-6)
+        kijai_in = [x_seq]
+        y_end = m_patched.object_patches["diffusion_model.blocks.16.attn.forward"](
+            kijai_in, rope_freqs=None, transformer_options=topts
+        )
+        assert len(kijai_in) == 0
+        assert torch.equal(y_end, y16_orig), "gate==0.0 must execute bit-exact passthrough!"
+        return y_end
+
+    m_patched.wrappers[ktb.SURGICAL_RETAKE_WRAPPER_KEY](
+        _exec_final,
+        v_lat,
+        torch.tensor([float(sliced_sig[-2].item()) * 1000.0]),
+        None,
+        {"sample_sigmas": sliced_sig, "minimax_h3_layout": layout},
+    )
 

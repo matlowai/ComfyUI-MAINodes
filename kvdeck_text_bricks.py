@@ -1,6 +1,6 @@
 """KVDeck Text Bricks for MiniMax-H3 (`Qwen3-VL-32B`) in ComfyUI-MAINodes.
 
-Zero edits to ComfyUI core. Self-contained runtime engine + 9 ergonomic nodes:
+Zero edits to ComfyUI core. Self-contained runtime engine + 10 ergonomic nodes:
   1. MAINodes_H3TextBrickCompile  — compile reusable [World]/[Cast]/[Location]/[Camera]
                                     prompt blocks (+ optional ref image) into cached
                                     KVDECK_TEXT_BRICK objects (FP8/BF16, RAM LRU,
@@ -40,6 +40,13 @@ Zero edits to ComfyUI core. Self-contained runtime engine + 9 ergonomic nodes:
                                     softmax logit bias across all DiT blocks + KA(20)
                                     on Top-8), 100% --lowvram / block-streaming /
                                     Kijai list-handoff safe.
+ 10. MAINodes_H3SurgicalRetake    — zero-SAM, zero-retraining intra-clip surgical video
+                                    re-take with connected-component satellite pruning,
+                                    exact causal-VAE boundary lock, 3 stiffness presets
+                                    (`micro_tweak`, `surgical_retake`, `bold_reperformance`),
+                                    feathered quantized per-token AdaLN mask `M_soft`,
+                                    and 1-pass self-pinned clean-clip Room KV (+0 extra
+                                    sequence tokens, --lowvram Kijai block-streaming safe).
 """
 from __future__ import annotations
 
@@ -59,9 +66,73 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+try:
+    from .h3_surgical_retake_math import (
+        DEFAULT_H3_AUDIO_T,
+        DEFAULT_H3_EDIT_START_FRAME,
+        DEFAULT_H3_FLOW_SHIFT,
+        DEFAULT_H3_LAT_T,
+        DEFAULT_H3_TOTAL_FRAMES,
+        DEFAULT_H3_TOTAL_STEPS,
+        DEFAULT_MIN_COMPONENT_RATIO,
+        DEFAULT_ROOM_KV_TAPER_END_FRAC,
+        DEFAULT_SURGICAL_DILATE_SPATIAL,
+        DEFAULT_SURGICAL_DILATE_TEMPORAL,
+        DEFAULT_SURGICAL_FEATHER_SIGMA,
+        DEFAULT_SURGICAL_FEATHER_TEMPORAL,
+        DEFAULT_SURGICAL_QUANT_LEVELS,
+        DEFAULT_SURGICAL_TAU,
+        SURGICAL_RETAKE_PRESET_NAMES,
+        SURGICAL_RETAKE_PRESETS,
+        SURGICAL_RETAKE_SCHEMA_VERSION,
+        build_audio_temporal_mask_np,
+        build_surgical_retake_mask_np,
+        compute_h3_flow_sigmas_np,
+        compute_masked_const_velocity_jacobian_step,
+        compute_room_kv_step_gate,
+        h3_causal_chunk_boundaries,
+        pixel_frame_to_h3_latent_index,
+        prune_connected_components_2d,
+        resolve_surgical_retake_preset,
+        slice_flow_sigmas_for_t_edit,
+        snap_pixel_frame_to_h3_latent_boundary,
+    )
+except ImportError:
+    from h3_surgical_retake_math import (  # type: ignore[no-redef]
+        DEFAULT_H3_AUDIO_T,
+        DEFAULT_H3_EDIT_START_FRAME,
+        DEFAULT_H3_FLOW_SHIFT,
+        DEFAULT_H3_LAT_T,
+        DEFAULT_H3_TOTAL_FRAMES,
+        DEFAULT_H3_TOTAL_STEPS,
+        DEFAULT_MIN_COMPONENT_RATIO,
+        DEFAULT_ROOM_KV_TAPER_END_FRAC,
+        DEFAULT_SURGICAL_DILATE_SPATIAL,
+        DEFAULT_SURGICAL_DILATE_TEMPORAL,
+        DEFAULT_SURGICAL_FEATHER_SIGMA,
+        DEFAULT_SURGICAL_FEATHER_TEMPORAL,
+        DEFAULT_SURGICAL_QUANT_LEVELS,
+        DEFAULT_SURGICAL_TAU,
+        SURGICAL_RETAKE_PRESET_NAMES,
+        SURGICAL_RETAKE_PRESETS,
+        SURGICAL_RETAKE_SCHEMA_VERSION,
+        build_audio_temporal_mask_np,
+        build_surgical_retake_mask_np,
+        compute_h3_flow_sigmas_np,
+        compute_masked_const_velocity_jacobian_step,
+        compute_room_kv_step_gate,
+        h3_causal_chunk_boundaries,
+        pixel_frame_to_h3_latent_index,
+        prune_connected_components_2d,
+        resolve_surgical_retake_preset,
+        slice_flow_sigmas_for_t_edit,
+        snap_pixel_frame_to_h3_latent_boundary,
+    )
 
 log = logging.getLogger("MAINodes.kvdeck_text_bricks")
 
@@ -87,6 +158,7 @@ DEFAULT_T0_PRIMER_TEXT = "Scene description and visual continuity notes:\n"
 DIT_KEYSTONE_WRAPPER_KEY = "mainodes_kvdeck_dit_brick_keystone"
 DYN_ROOM_BRICK_WRAPPER_KEY = "mainodes_kvdeck_dynamic_room_brick"
 SALIENCE_TAP_WRAPPER_KEY = "mainodes_kvdeck_xattn_salience_tap"
+SURGICAL_RETAKE_WRAPPER_KEY = "mainodes_kvdeck_h3_surgical_retake_kv"
 
 DIT_KEYSTONE_BLOCK_MODES = ("top8_strided", "top16_strided", "all_50", "custom")
 DIT_KEYSTONE_TOP8_STRIDED_BLOCKS = (16, 20, 24, 28, 32, 36, 40, 44)
@@ -3442,6 +3514,7 @@ class H3SalienceHandle:
         query_chunk_size: int = DEFAULT_SALIENCE_QUERY_CHUNK_SIZE,
         head_chunk_size: int = DEFAULT_SALIENCE_HEAD_CHUNK_SIZE,
         salience_hw: Optional[torch.Tensor] = None,
+        salience_thw: Optional[torch.Tensor] = None,
     ) -> None:
         self.prompt = str(prompt or "")
         self.entity_keywords = list(entity_keywords)
@@ -3457,6 +3530,13 @@ class H3SalienceHandle:
         self.grid_thw: Optional[Tuple[int, int, int]] = None
         self.captured_steps: List[int] = []
         self.captured_blocks: set[int] = set()
+        if salience_thw is not None:
+            st = salience_thw.detach().to("cpu", dtype=torch.float32).contiguous()
+            if st.ndim != 3:
+                raise ValueError(f"salience_thw must be 3D (T, H, W), got shape {tuple(st.shape)}")
+            self._sum_thw = st
+            self._count = 1
+            self.grid_thw = (int(st.shape[0]), int(st.shape[1]), int(st.shape[2]))
         self._static_salience_hw: Optional[torch.Tensor] = (
             salience_hw.detach().to("cpu", dtype=torch.float32).contiguous()
             if salience_hw is not None
@@ -3523,6 +3603,16 @@ class H3SalienceHandle:
             if self._sum_thw is None or self._count <= 0:
                 raise RuntimeError("H3SalienceHandle has captured 0 cross-attention maps.")
             return (self._sum_thw / float(self._count)).contiguous()
+
+    def extract_salience_volume_thw(self, target_lat_t: Optional[int] = None) -> torch.Tensor:
+        """Return 3D `[T_lat, H_patch, W_patch]` salience volume (broadcasting 2D static fallback if needed)."""
+        with self._lock:
+            if self._sum_thw is not None and self._count > 0:
+                return (self._sum_thw / float(self._count)).contiguous()
+            if self._static_salience_hw is not None:
+                t_rep = max(1, int(target_lat_t) if target_lat_t is not None else 1)
+                return self._static_salience_hw.unsqueeze(0).expand(t_rep, -1, -1).clone().contiguous()
+        raise RuntimeError("H3SalienceHandle has captured 0 cross-attention maps.")
 
     def extract_anchor_salience_hw(
         self,
@@ -5239,6 +5329,751 @@ class MAINodes_H3DynamicRoomBrick:
         return (m, preview_img, report)
 
 
+# =============================================================================
+# 10. H3SurgicalRetake (v4 — Zero-SAM Intra-Clip Variable-Stiffness Surgical
+#     Re-Take with Connected-Component Satellite Pruner & Self-Pinned Room KV)
+# =============================================================================
+
+class H3RoomKVBank:
+    """Reusable 1-pass Clean-Clip Room KV bank captured at `sigma=0.001` (`t=0.999`).
+
+    Stores `(K_clean, V_clean)` for ONLY the video token segment `[1, H, S_vid, d]` across
+    the selected keystone blocks (default Top-8: `[16, 20, 24, 28, 32, 36, 40, 44]`).
+    Supports CPU offloading (`storage_device="cpu"` or `"auto"` on low-VRAM cards) so
+    consumer 16–24 GB cards pay `0 MB` persistent VRAM across block-streamed steps.
+    """
+
+    def __init__(
+        self,
+        kv_by_block: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
+        *,
+        video_span: Optional[Tuple[int, int]] = None,
+        sigma_clean: float = 0.001,
+        capture_wall_s: float = 0.0,
+        storage_device: str = "cpu",
+    ) -> None:
+        self.kv_by_block: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = dict(kv_by_block or {})
+        self.video_span: Optional[Tuple[int, int]] = (
+            (int(video_span[0]), int(video_span[1])) if video_span is not None else None
+        )
+        self.sigma_clean: float = float(sigma_clean)
+        self.capture_wall_s: float = float(capture_wall_s)
+        self.storage_device: str = str(storage_device)
+
+    @property
+    def blocks(self) -> Tuple[int, ...]:
+        return tuple(sorted(self.kv_by_block.keys()))
+
+    @property
+    def is_ready(self) -> bool:
+        return len(self.kv_by_block) > 0
+
+    def memory_bytes(self) -> int:
+        return int(
+            sum(
+                k.numel() * k.element_size() + v.numel() * v.element_size()
+                for k, v in self.kv_by_block.values()
+            )
+        )
+
+    def to_cpu(self) -> "H3RoomKVBank":
+        self.kv_by_block = {
+            bi: (k.detach().to("cpu").contiguous(), v.detach().to("cpu").contiguous())
+            for bi, (k, v) in self.kv_by_block.items()
+        }
+        self.storage_device = "cpu"
+        return self
+
+    def clear(self) -> None:
+        self.kv_by_block.clear()
+
+    def summary(self) -> str:
+        mb = self.memory_bytes() / (1024.0 * 1024.0)
+        return (
+            f"H3RoomKVBank(blocks={list(self.blocks)}, span={self.video_span}, "
+            f"mem={mb:.1f}MB, device={self.storage_device}, cap={self.capture_wall_s:.2f}s)"
+        )
+
+
+def _unpack_h3_av_latent(
+    latent_dict: Dict[str, Any],
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], bool]:
+    """Unpack a ComfyUI `LATENT` dict into `(video_lat, audio_lat_or_None, is_nested_av)`."""
+    if not isinstance(latent_dict, dict) or "samples" not in latent_dict:
+        raise ValueError("base_latent must be a ComfyUI LATENT dict containing 'samples'.")
+    samples = latent_dict["samples"]
+    if hasattr(samples, "unbind") and getattr(samples, "is_nested", False):
+        parts = samples.unbind()
+        if len(parts) >= 2:
+            return parts[0], parts[1], True
+        return parts[0], None, True
+    if isinstance(samples, (tuple, list)):
+        v = samples[0]
+        a = samples[1] if len(samples) >= 2 else None
+        return v, a, True
+    return samples, None, False
+
+
+def _pack_h3_av_latent(
+    video_lat: torch.Tensor,
+    audio_lat: Optional[torch.Tensor],
+    video_mask: torch.Tensor,
+    audio_mask: Optional[torch.Tensor],
+    *,
+    is_nested_av: bool,
+    extra_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Pack `(video_lat, audio_lat)` and `(video_mask, audio_mask)` into a ComfyUI `LATENT`."""
+    out: Dict[str, Any] = {}
+    if is_nested_av and audio_lat is not None:
+        try:
+            from comfy.nested_tensor import NestedTensor
+
+            out["samples"] = NestedTensor((video_lat.clone(), audio_lat.clone()))
+            out["noise_mask"] = NestedTensor((video_mask.clone(), audio_mask.clone()))  # type: ignore[union-attr]
+        except Exception:
+            out["samples"] = (video_lat.clone(), audio_lat.clone())
+            out["noise_mask"] = (video_mask.clone(), audio_mask.clone())
+    else:
+        out["samples"] = video_lat.clone()
+        out["noise_mask"] = video_mask.clone()
+    if extra_meta:
+        out["kvdeck_surgical_retake_meta"] = extra_meta
+    return out
+
+
+def blend_pinned_video_kv_inplace(
+    k_live: torch.Tensor,
+    v_live: torch.Tensor,
+    k_clean: torch.Tensor,
+    v_clean: torch.Tensor,
+    pin_weight_11s1: torch.Tensor,
+    video_start: int,
+    video_end: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """In-place variable-stiffness self-pinned clean-clip Room KV blend on `[video_start:video_end]`.
+
+    Matches `_project_minimax_h3_qkv`'s exact `[1, H, S_len, d]` layout with `+0` extra sequence tokens:
+      - `pin_weight == 1.0` (`M == 0`, opening frames + static room outside `M`): exact `(K_clean, V_clean)`.
+      - `pin_weight == 0.0` (`M == 1`, active subject/prop edit region): 100% live `(K_live, V_live)`.
+      - `0 < pin_weight < 1` (feathered seam band): smooth linear blend.
+      - Non-video tokens (`text`, `audio`, `ref_img`, `ref_audio`) outside `[video_start:video_end]`
+        are completely untouched!
+    """
+    pw = pin_weight_11s1.to(device=k_live.device, dtype=k_live.dtype)
+    one_minus = 1.0 - pw
+    kc = k_clean.to(device=k_live.device, dtype=k_live.dtype)
+    vc = v_clean.to(device=k_live.device, dtype=k_live.dtype)
+    if (not torch.is_grad_enabled()) or (not k_live.requires_grad and not v_live.requires_grad):
+        k_live[:, :, video_start:video_end, :].mul_(one_minus).add_(kc * pw)
+        v_live[:, :, video_start:video_end, :].mul_(one_minus).add_(vc * pw)
+        return k_live, v_live
+    k_out = k_live.clone()
+    v_out = v_live.clone()
+    k_out[:, :, video_start:video_end, :] = k_live[:, :, video_start:video_end, :] * one_minus + kc * pw
+    v_out[:, :, video_start:video_end, :] = v_live[:, :, video_start:video_end, :] * one_minus + vc * pw
+    return k_out, v_out
+
+
+def _resolve_kv_storage_device(storage_device: str, sample_device: torch.device) -> torch.device:
+    mode = str(storage_device or "auto").strip().lower()
+    if mode == "cpu":
+        return torch.device("cpu")
+    if mode == "gpu" and sample_device.type == "cuda":
+        return sample_device
+    if mode == "auto" and sample_device.type == "cuda":
+        try:
+            free_bytes, _total_bytes = torch.cuda.mem_get_info(sample_device)
+            if free_bytes >= 20 * (1024 ** 3):
+                return sample_device
+        except Exception:
+            pass
+    return torch.device("cpu")
+
+
+def capture_h3_clean_clip_room_kv(
+    model: Any,
+    base_latent: Dict[str, Any],
+    base_conditioning: Any,
+    *,
+    blocks: Sequence[int] = DIT_KEYSTONE_TOP8_STRIDED_BLOCKS,
+    storage_device: str = "auto",
+) -> Tuple[H3RoomKVBank, Dict[str, Any]]:
+    """Capture RoPE-aligned `(K_clean, V_clean)` of the Base Shot video segment in ONE forward pass
+    at `sigma_clean = 0.001` (`t = 0.999`, matching MiniMax-H3's native `VISUAL_COND_TIMESTEP`).
+    """
+    from comfy_extras.nodes_custom_sampler import (
+        BasicGuider,
+        KSamplerSelect,
+        Noise_EmptyNoise,
+        SamplerCustomAdvanced,
+    )
+
+    t0 = time.perf_counter()
+    dm = model.get_model_object("diffusion_model")
+    h3_blocks = dm.blocks
+    chosen = [int(b) for b in blocks if 0 <= int(b) < len(h3_blocks)]
+    kv_by_block: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    meta_cap: Dict[str, Any] = {"blocks_requested": chosen, "video_span": None, "storage_device": "cpu"}
+
+    m_cap = model.clone()
+
+    def make_capture_forward(bi: int, prev_fn: Any):
+        def forward(self_attn, x, rope_freqs=None, transformer_options=None):
+            topts = transformer_options if isinstance(transformer_options, dict) else {}
+            layout = topts.get("minimax_h3_layout")
+            is_list = isinstance(x, list)
+            xt = x[0] if is_list else x
+            s_len = int(xt.shape[0])
+            if layout is not None and getattr(layout, "seq_len", None) == s_len and bi not in kv_by_block:
+                if is_list:
+                    xt = x.pop()
+                q, k, v = _project_minimax_h3_qkv(self_attn, xt, rope_freqs)
+                device, dtype = xt.device, xt.dtype
+                del xt
+                target_dev = _resolve_kv_storage_device(storage_device, device)
+                meta_cap["storage_device"] = str(target_dev)
+                for a, z, kind in layout.segments:
+                    if kind == "video":
+                        kv_by_block[bi] = (
+                            k[:, :, a:z, :].detach().to(device=target_dev, dtype=torch.bfloat16).contiguous(),
+                            v[:, :, a:z, :].detach().to(device=target_dev, dtype=torch.bfloat16).contiguous(),
+                        )
+                        meta_cap["video_span"] = (int(a), int(z))
+                        break
+                n_chunks = max(1, min(int(topts.get("minimax_head_chunks", 4) or 4), self_attn.heads))
+                chunk_sizes = [
+                    self_attn.heads // n_chunks + (1 if idx < self_attn.heads % n_chunks else 0)
+                    for idx in range(n_chunks)
+                ]
+                out = torch.empty((s_len, self_attn.heads * self_attn.head_dim), dtype=dtype, device=device)
+                hs = 0
+                for sz in chunk_sizes:
+                    he = hs + sz
+                    oc = F.scaled_dot_product_attention(q[:, hs:he], k[:, hs:he], v[:, hs:he])
+                    out[:, hs * self_attn.head_dim : he * self_attn.head_dim] = (
+                        oc.squeeze(0).transpose(0, 1).reshape(s_len, sz * self_attn.head_dim)
+                    )
+                    hs = he
+                del q, k, v
+                return self_attn.out_proj(out)
+            return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+        return forward
+
+    for bi in chosen:
+        attn = h3_blocks[bi].attn
+        key_name = f"diffusion_model.blocks.{bi}.attn.forward"
+        prev = m_cap.object_patches.get(key_name) if hasattr(m_cap, "object_patches") else None
+        if prev is None:
+            prev = types.MethodType(type(attn).forward, attn)
+        m_cap.add_object_patch(key_name, types.MethodType(make_capture_forward(bi, prev), attn))
+
+    v_lat, a_lat, is_nested = _unpack_h3_av_latent(base_latent)
+    zero_v = torch.zeros((1, 1, v_lat.shape[2], v_lat.shape[3], v_lat.shape[4]), dtype=torch.float32)
+    zero_a = (
+        torch.zeros((1, 1, 1, a_lat.shape[3]), dtype=torch.float32)
+        if a_lat is not None
+        else None
+    )
+    cap_latent = _pack_h3_av_latent(v_lat, a_lat, zero_v, zero_a, is_nested_av=is_nested)
+
+    sampler_euler = KSamplerSelect.execute(sampler_name="euler")[0]
+    sigmas_cap = torch.tensor([0.001, 0.0], dtype=torch.float32)
+    guider_cap = BasicGuider.execute(model=m_cap, conditioning=base_conditioning)[0]
+
+    with torch.no_grad():
+        _ = SamplerCustomAdvanced.execute(
+            noise=Noise_EmptyNoise(),
+            guider=guider_cap,
+            sampler=sampler_euler,
+            sigmas=sigmas_cap,
+            latent_image=cap_latent,
+        )
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    cap_s = time.perf_counter() - t0
+    del m_cap, guider_cap, cap_latent
+
+    bank = H3RoomKVBank(
+        kv_by_block=kv_by_block,
+        video_span=meta_cap["video_span"],
+        sigma_clean=0.001,
+        capture_wall_s=cap_s,
+        storage_device=meta_cap["storage_device"],
+    )
+    total_bytes = bank.memory_bytes()
+    sample_shape = list(next(iter(kv_by_block.values()))[0].shape) if kv_by_block else []
+    tel = {
+        "blocks_captured": list(bank.blocks),
+        "n_blocks_captured": len(kv_by_block),
+        "video_span": list(bank.video_span) if bank.video_span is not None else None,
+        "kv_tensor_shape": sample_shape,
+        "kv_bank_mb": round(total_bytes / (1024.0 * 1024.0), 2),
+        "capture_wall_s": round(cap_s, 3),
+        "sigma_clean": 0.001,
+        "storage_device": bank.storage_device,
+    }
+    if len(kv_by_block) != len(chosen) or total_bytes <= 0:
+        raise RuntimeError(f"H3SurgicalRetake KV capture expected {len(chosen)} blocks, got: {tel}")
+    return bank, tel
+
+
+def patch_model_with_h3_surgical_room_kv(
+    model: Any,
+    kv_bank: H3RoomKVBank,
+    mask_patch_thw: np.ndarray,
+    *,
+    taper_end_frac: float = DEFAULT_ROOM_KV_TAPER_END_FRAC,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Patch MiniMax-H3 keystone blocks with in-place self-pinned clean-clip Room KV.
+
+    100% `--lowvram` / Kijai block-streaming safe:
+      - `+0` extra sequence tokens (exact in-place blend on `[video_start:video_end]`)
+      - Head-chunked SDPA (`minimax_head_chunks`, default 4)
+      - Clears per-step `pin_cache` in `finally:` so zero transient GPU tensors persist
+      - Handles Kijai's list-wrapped hidden state (`x = [xt]`) cleanly
+      - Bit-exact passthrough whenever `gate <= 1e-4` or `minimax_h3_layout` is absent
+    """
+    dm = model.get_model_object("diffusion_model")
+    h3_blocks = dm.blocks
+    m = model.clone()
+
+    pin_base_cpu = torch.from_numpy(
+        (1.0 - np.asarray(mask_patch_thw, dtype=np.float32)).reshape(1, 1, -1, 1)
+    ).clamp(0.0, 1.0)
+    s_vid_expected = int(pin_base_cpu.shape[2])
+
+    tel: Dict[str, Any] = {
+        "patched_blocks": list(kv_bank.blocks),
+        "taper_end_frac": float(taper_end_frac),
+        "steps_seen": 0,
+        "block_injections": 0,
+        "step_gates": {},
+        "kijai_list_handoff_seen": False,
+    }
+
+    def wrapper(executor, x, timestep, context, transformer_options=None, *args, **kwargs):
+        topts = dict(transformer_options) if isinstance(transformer_options, dict) else {}
+        sigmas = topts.get("sample_sigmas", None)
+        cur_gate = 1.0
+        s_idx = tel["steps_seen"]
+        if sigmas is not None:
+            sigma_cur = _resolve_sigma_from_timestep(timestep, sigmas, topts)
+            s_list = (
+                sigmas.detach().float().cpu().tolist()
+                if torch.is_tensor(sigmas)
+                else [float(s) for s in sigmas]
+            )
+            n_st = max(1, len(s_list) - 1)
+            best_i = min(range(n_st), key=lambda i: abs(s_list[i] - float(sigma_cur)))
+            s_idx = int(best_i)
+            cur_gate = compute_room_kv_step_gate(best_i, n_st, taper_end_frac=taper_end_frac)
+        tel["steps_seen"] += 1
+        tel["step_gates"][str(s_idx)] = round(cur_gate, 4)
+
+        state: Dict[str, Any] = {
+            "gate": float(cur_gate),
+            "pin_cache": {},
+        }
+        topts[SURGICAL_RETAKE_WRAPPER_KEY] = state
+        try:
+            return executor(x, timestep, context, topts, *args, **kwargs)
+        finally:
+            state["pin_cache"].clear()
+
+    try:
+        import comfy.patcher_extension as pe
+
+        m.add_wrapper_with_key(pe.WrappersMP.DIFFUSION_MODEL, SURGICAL_RETAKE_WRAPPER_KEY, wrapper)
+    except Exception:
+        if hasattr(m, "add_wrapper_with_key"):
+            m.add_wrapper_with_key("diffusion_model", SURGICAL_RETAKE_WRAPPER_KEY, wrapper)
+
+    def make_inject_forward(bi: int, prev_fn: Any):
+        k_clean_ref, v_clean_ref = kv_bank.kv_by_block[bi]
+
+        def forward(self_attn, x, rope_freqs=None, transformer_options=None):
+            topts = transformer_options if isinstance(transformer_options, dict) else {}
+            st = topts.get(SURGICAL_RETAKE_WRAPPER_KEY)
+            layout = topts.get("minimax_h3_layout")
+            is_list = isinstance(x, list)
+            if is_list:
+                tel["kijai_list_handoff_seen"] = True
+            xt = x[0] if is_list else x
+            s_len = int(xt.shape[0])
+            if (
+                st is None
+                or st["gate"] <= 1e-4
+                or layout is None
+                or getattr(layout, "seq_len", None) != s_len
+            ):
+                return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+            vid_span = None
+            for a, z, kind in layout.segments:
+                if kind == "video" and (z - a) == s_vid_expected:
+                    vid_span = (int(a), int(z))
+                    break
+            if vid_span is None:
+                return prev_fn(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+            if is_list:
+                xt = x.pop()
+            q, k, v = _project_minimax_h3_qkv(self_attn, xt, rope_freqs)
+            device, dtype = xt.device, xt.dtype
+            del xt
+
+            ck = (str(device), str(dtype))
+            pin_w = st["pin_cache"].get(ck)
+            if pin_w is None:
+                pin_w = (pin_base_cpu * float(st["gate"])).to(device=device, dtype=dtype)
+                st["pin_cache"][ck] = pin_w
+
+            va, vb = vid_span
+            k, v = blend_pinned_video_kv_inplace(k, v, k_clean_ref, v_clean_ref, pin_w, va, vb)
+            tel["block_injections"] += 1
+
+            n_chunks = max(1, min(int(topts.get("minimax_head_chunks", 4) or 4), self_attn.heads))
+            chunk_sizes = [
+                self_attn.heads // n_chunks + (1 if idx < self_attn.heads % n_chunks else 0)
+                for idx in range(n_chunks)
+            ]
+            out = torch.empty((s_len, self_attn.heads * self_attn.head_dim), dtype=dtype, device=device)
+            hs = 0
+            for sz in chunk_sizes:
+                he = hs + sz
+                oc = F.scaled_dot_product_attention(q[:, hs:he], k[:, hs:he], v[:, hs:he])
+                out[:, hs * self_attn.head_dim : he * self_attn.head_dim] = (
+                    oc.squeeze(0).transpose(0, 1).reshape(s_len, sz * self_attn.head_dim)
+                )
+                hs = he
+            del q, k, v
+            return self_attn.out_proj(out)
+
+        setattr(forward, "_kvdeck_surgical_retake_kv", True)
+        return forward
+
+    for bi in kv_bank.blocks:
+        if 0 <= bi < len(h3_blocks):
+            attn = h3_blocks[bi].attn
+            key_name = f"diffusion_model.blocks.{bi}.attn.forward"
+            prev = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
+            if prev is None:
+                prev = types.MethodType(type(attn).forward, attn)
+            m.add_object_patch(key_name, types.MethodType(make_inject_forward(bi, prev), attn))
+
+    return m, tel
+
+
+class MAINodes_H3SurgicalRetake:
+    """Zero-SAM Intra-Clip Variable-Stiffness Surgical Re-Take for MiniMax-H3 (v4)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "base_latent": ("LATENT",),
+                "preset": (list(SURGICAL_RETAKE_PRESET_NAMES), {"default": "surgical_retake"}),
+                "edit_start_frame": (
+                    "INT",
+                    {"default": DEFAULT_H3_EDIT_START_FRAME, "min": 0, "max": 4096, "step": 1},
+                ),
+                "t_edit": ("FLOAT", {"default": 0.65, "min": 0.05, "max": 1.0, "step": 0.01}),
+                "total_steps": ("INT", {"default": DEFAULT_H3_TOTAL_STEPS, "min": 1, "max": 100, "step": 1}),
+                "min_component_ratio": (
+                    "FLOAT",
+                    {"default": DEFAULT_MIN_COMPONENT_RATIO, "min": 0.0, "max": 1.0, "step": 0.01},
+                ),
+                "use_room_kv": ("BOOLEAN", {"default": True}),
+                "kv_blocks": ("STRING", {"default": DIT_KEYSTONE_DEFAULT_BLOCKS_STR}),
+            },
+            "optional": {
+                "salience_handle": ("H3_SALIENCE_HANDLE",),
+                "base_conditioning": ("CONDITIONING",),
+                "sigmas": ("SIGMAS",),
+                "room_kv_bank": ("H3_ROOM_KV_BANK",),
+                "edit_end_frame": ("INT", {"default": -1, "min": -1, "max": 4096, "step": 1}),
+                "total_frames": ("INT", {"default": DEFAULT_H3_TOTAL_FRAMES, "min": 5, "max": 4096, "step": 1}),
+                "salience_tau": ("FLOAT", {"default": DEFAULT_SURGICAL_TAU, "min": 0.05, "max": 0.95, "step": 0.01}),
+                "dilate_spatial": ("INT", {"default": DEFAULT_SURGICAL_DILATE_SPATIAL, "min": 0, "max": 6, "step": 1}),
+                "dilate_temporal": ("INT", {"default": DEFAULT_SURGICAL_DILATE_TEMPORAL, "min": 0, "max": 4, "step": 1}),
+                "feather_spatial_sigma": (
+                    "FLOAT",
+                    {"default": DEFAULT_SURGICAL_FEATHER_SIGMA, "min": 0.0, "max": 4.0, "step": 0.1},
+                ),
+                "feather_temporal_frames": (
+                    "INT",
+                    {"default": DEFAULT_SURGICAL_FEATHER_TEMPORAL, "min": 0, "max": 8, "step": 1},
+                ),
+                "quant_levels": ("INT", {"default": DEFAULT_SURGICAL_QUANT_LEVELS, "min": 2, "max": 32, "step": 1}),
+                "room_kv_taper_end_frac": (
+                    "FLOAT",
+                    {"default": DEFAULT_ROOM_KV_TAPER_END_FRAC, "min": 0.0, "max": 1.0, "step": 0.05},
+                ),
+                "hard_binary": ("BOOLEAN", {"default": False}),
+                "snap_causal_boundary": ("BOOLEAN", {"default": True}),
+                "flow_shift": ("FLOAT", {"default": DEFAULT_H3_FLOW_SHIFT, "min": 1.0, "max": 24.0, "step": 0.5}),
+                "kv_storage_device": (["auto", "cpu", "gpu"], {"default": "auto"}),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "LATENT", "SIGMAS", "H3_ROOM_KV_BANK", "IMAGE", "STRING")
+    RETURN_NAMES = ("model", "masked_latent", "sigmas", "room_kv_bank", "mask_preview", "report")
+    FUNCTION = "prepare_retake"
+    CATEGORY = "MAINodes/KVDeck Text Bricks"
+    DESCRIPTION = (
+        "Zero-SAM, zero-retraining intra-clip surgical video re-take for MiniMax-H3. "
+        "Derives a connected-component satellite-pruned, smoothly feathered 3D mask M_soft(t,h,w) "
+        "from live MAINodes_H3XAttnSalienceTap, bit-locks opening frames onto the exact causal-VAE "
+        "chunk boundary, slices the flow-matching schedule via 3 creator stiffness presets "
+        "(micro_tweak 0.45 / surgical_retake 0.65 / bold_reperformance 0.78), and pins clean-clip "
+        "Room KV across Top-8 keystone blocks (+0 extra sequence tokens, --lowvram Kijai safe)."
+    )
+
+    def prepare_retake(
+        self,
+        model: Any,
+        base_latent: Dict[str, Any],
+        preset: str = "surgical_retake",
+        edit_start_frame: int = DEFAULT_H3_EDIT_START_FRAME,
+        t_edit: float = 0.65,
+        total_steps: int = DEFAULT_H3_TOTAL_STEPS,
+        min_component_ratio: float = DEFAULT_MIN_COMPONENT_RATIO,
+        use_room_kv: bool = True,
+        kv_blocks: str = DIT_KEYSTONE_DEFAULT_BLOCKS_STR,
+        salience_handle: Optional[H3SalienceHandle] = None,
+        base_conditioning: Any = None,
+        sigmas: Optional[torch.Tensor] = None,
+        room_kv_bank: Optional[H3RoomKVBank] = None,
+        edit_end_frame: int = -1,
+        total_frames: int = DEFAULT_H3_TOTAL_FRAMES,
+        salience_tau: float = DEFAULT_SURGICAL_TAU,
+        dilate_spatial: int = DEFAULT_SURGICAL_DILATE_SPATIAL,
+        dilate_temporal: int = DEFAULT_SURGICAL_DILATE_TEMPORAL,
+        feather_spatial_sigma: float = DEFAULT_SURGICAL_FEATHER_SIGMA,
+        feather_temporal_frames: int = DEFAULT_SURGICAL_FEATHER_TEMPORAL,
+        quant_levels: int = DEFAULT_SURGICAL_QUANT_LEVELS,
+        room_kv_taper_end_frac: float = DEFAULT_ROOM_KV_TAPER_END_FRAC,
+        hard_binary: bool = False,
+        snap_causal_boundary: bool = True,
+        flow_shift: float = DEFAULT_H3_FLOW_SHIFT,
+        kv_storage_device: str = "auto",
+    ) -> Tuple[Any, Dict[str, Any], torch.Tensor, Optional[H3RoomKVBank], torch.Tensor, str]:
+        eff = resolve_surgical_retake_preset(
+            preset,
+            t_edit=t_edit,
+            min_component_ratio=min_component_ratio,
+            dilate_spatial=dilate_spatial,
+            dilate_temporal=dilate_temporal,
+            feather_spatial_sigma=feather_spatial_sigma,
+            feather_temporal_frames=feather_temporal_frames,
+            quant_levels=quant_levels,
+            use_room_kv=use_room_kv,
+            room_kv_taper_end_frac=room_kv_taper_end_frac,
+            hard_binary=hard_binary,
+        )
+
+        v_lat, a_lat, is_nested = _unpack_h3_av_latent(base_latent)
+        lt = int(v_lat.shape[2])
+        lh = int(v_lat.shape[3])
+        lw = int(v_lat.shape[4])
+        hp = (lh + (lh % 2)) // 2
+        wp = (lw + (lw % 2)) // 2
+        audio_t = int(a_lat.shape[3]) if a_lat is not None else DEFAULT_H3_AUDIO_T
+
+        # 1. Exact MiniMax-H3 Causal VAE boundary lock
+        start_bound = snap_pixel_frame_to_h3_latent_boundary(
+            edit_start_frame,
+            n_frames=total_frames,
+            n_lat=lt,
+            audio_t=audio_t,
+            snap_to_chunk_boundary=snap_causal_boundary,
+        )
+        t_split = int(start_bound["latent_index"])
+        aud_split = int(start_bound["audio_split_index"])
+
+        t_end: Optional[int] = None
+        aud_end: Optional[int] = None
+        if int(edit_end_frame) >= 0:
+            end_bound = snap_pixel_frame_to_h3_latent_boundary(
+                edit_end_frame,
+                n_frames=total_frames,
+                n_lat=lt,
+                audio_t=audio_t,
+                snap_to_chunk_boundary=snap_causal_boundary,
+            )
+            t_end = max(t_split, int(end_bound["latent_index"]))
+            aud_end = max(aud_split, int(end_bound["audio_split_index"]))
+
+        # 2. Build 3D variable-stiffness mask from live Q_v x K_t salience (with CC satellite pruner!)
+        mask_bundle: Optional[Dict[str, Any]] = None
+        if salience_handle is not None and salience_handle.has_data:
+            sal_vol = salience_handle.extract_salience_volume_thw(target_lat_t=lt).float()
+            if tuple(sal_vol.shape) != (lt, hp, wp):
+                sal_vol = F.interpolate(
+                    sal_vol.unsqueeze(0).unsqueeze(0),
+                    size=(lt, hp, wp),
+                    mode="trilinear",
+                    align_corners=False,
+                ).squeeze(0).squeeze(0)
+            mask_bundle = build_surgical_retake_mask_np(
+                sal_vol.cpu().numpy(),
+                t_split=t_split,
+                t_end=t_end,
+                tau=salience_tau,
+                min_component_ratio=eff["min_component_ratio"],
+                dilate_spatial=eff["dilate_spatial"],
+                dilate_temporal=eff["dilate_temporal"],
+                feather_spatial_sigma=eff["feather_spatial_sigma"],
+                feather_temporal_frames=eff["feather_temporal_frames"],
+                quant_levels=eff["quant_levels"],
+                hard_binary=eff["hard_binary"],
+                audio_t=audio_t,
+                audio_split=aud_split,
+                audio_end=aud_end,
+            )
+            mask_patch_np = mask_bundle["mask_patch_thw"]
+            mask_lat_np = mask_bundle["mask_latent_thw"][:, :lh, :lw]
+            audio_mask_np = mask_bundle["audio_mask_t"]
+            mask_stats = mask_bundle["stats"]
+            sal_vis = torch.from_numpy(mask_bundle["salience_norm_thw"][t_split : (t_end or lt)])
+            m_vis = torch.from_numpy(mask_patch_np[t_split : (t_end or lt)])
+            # Right panel shows static room lock weight (1 - M_soft): green=locked room, crimson=editable zone
+            preview_img = render_salience_preview_image(
+                sal_vis.max(dim=0).values if sal_vis.numel() > 0 else None,
+                (1.0 - m_vis.mean(dim=0)) if m_vis.numel() > 0 else None,
+            )
+        else:
+            # Graceful temporal-only fallback when no salience handle is wired
+            t1_eff = lt if t_end is None else t_end
+            mask_patch_np = np.zeros((lt, hp, wp), dtype=np.float32)
+            mask_patch_np[t_split:t1_eff] = 1.0
+            mask_lat_np = np.repeat(np.repeat(mask_patch_np, 2, axis=1), 2, axis=2)[:, :lh, :lw]
+            audio_mask_np = build_audio_temporal_mask_np(
+                audio_t=audio_t,
+                audio_split=aud_split,
+                audio_end=aud_end,
+                ramp_tokens=0 if eff["hard_binary"] else 6,
+            )
+            mask_stats = {
+                "t_split_lat": t_split,
+                "t_end_lat": t1_eff,
+                "hard_binary": bool(eff["hard_binary"]),
+                "min_component_ratio": eff["min_component_ratio"],
+                "satellite_area_pruned_pct": 0.0,
+                "opening_max_val": float(mask_patch_np[:t_split].max()) if t_split > 0 else 0.0,
+                "active_mean_coverage": 1.0,
+                "active_frac_strict_zero_room": 0.0,
+                "unique_level_count": 2,
+                "salience_fallback_temporal_only": True,
+            }
+            preview_img = render_salience_preview_image(None, None)
+
+        v_mask_t = torch.from_numpy(mask_lat_np.copy()).unsqueeze(0).unsqueeze(0).to(dtype=torch.float32)
+        a_mask_t = (
+            torch.from_numpy(audio_mask_np.copy()).view(1, 1, 1, -1).to(dtype=torch.float32)
+            if a_lat is not None
+            else None
+        )
+
+        # 3. Slice flow-matching sigmas for creator stiffness preset
+        if sigmas is not None and torch.is_tensor(sigmas) and sigmas.numel() >= 2:
+            full_sig_np = sigmas.detach().float().cpu().numpy().reshape(-1)
+        else:
+            full_sig_np = compute_h3_flow_sigmas_np(steps=total_steps, shift=flow_shift)
+        sched = slice_flow_sigmas_for_t_edit(full_sig_np, eff["t_edit"])
+        sliced_sigmas_t = torch.from_numpy(sched["sigmas"].copy()).to(dtype=torch.float32)
+
+        # 4. Optional 1-pass Self-Pinned Clean-Clip Room KV (capture or reuse bank!)
+        out_model = model
+        out_bank = room_kv_bank
+        kv_desc = "room_kv=off"
+        kv_tel: Optional[Dict[str, Any]] = None
+        cap_tel: Optional[Dict[str, Any]] = None
+
+        if eff["use_room_kv"]:
+            dm = model.get_model_object("diffusion_model") if hasattr(model, "get_model_object") else None
+            h3_blocks = getattr(dm, "blocks", None)
+            if h3_blocks and hasattr(h3_blocks[0], "attn") and hasattr(h3_blocks[0].attn, "qkv_proj"):
+                chosen_kv = parse_block_ranges(kv_blocks, max_blocks=len(h3_blocks))
+                if not chosen_kv:
+                    chosen_kv = [b for b in DIT_KEYSTONE_TOP8_STRIDED_BLOCKS if 0 <= b < len(h3_blocks)]
+
+                if out_bank is None or not out_bank.is_ready:
+                    if base_conditioning is not None:
+                        out_bank, cap_tel = capture_h3_clean_clip_room_kv(
+                            model,
+                            base_latent,
+                            base_conditioning,
+                            blocks=chosen_kv,
+                            storage_device=kv_storage_device,
+                        )
+                    else:
+                        kv_desc = "room_kv=skipped(wire base_conditioning or room_kv_bank to enable)"
+
+                if out_bank is not None and out_bank.is_ready:
+                    out_model, kv_tel = patch_model_with_h3_surgical_room_kv(
+                        model,
+                        out_bank,
+                        mask_patch_np,
+                        taper_end_frac=eff["room_kv_taper_end_frac"],
+                    )
+                    reused = cap_tel is None
+                    kv_desc = (
+                        f"room_kv=on({'reused' if reused else 'captured'} "
+                        f"{len(out_bank.blocks)}blk={list(out_bank.blocks)}, "
+                        f"{out_bank.memory_bytes() / (1024.0 * 1024.0):.1f}MB@{out_bank.storage_device}, "
+                        f"taper={eff['room_kv_taper_end_frac']:.2f})"
+                    )
+            else:
+                kv_desc = "room_kv=passthrough(non-H3 model)"
+
+        retake_meta = {
+            "schema_version": SURGICAL_RETAKE_SCHEMA_VERSION,
+            "preset": eff["preset"],
+            "t_edit": float(eff["t_edit"]),
+            "schedule": {
+                "total_steps": int(sched["total_steps"]),
+                "start_step": int(sched["start_step"]),
+                "n_edit_steps": int(sched["n_edit_steps"]),
+                "sigma_start": round(float(sched["sigma_start"]), 5),
+                "nominal_speedup": float(sched["nominal_speedup"]),
+            },
+            "boundary": start_bound,
+            "mask_stats": mask_stats,
+            "room_kv_capture": cap_tel,
+            "room_kv_patch": {
+                "patched_blocks": kv_tel["patched_blocks"],
+                "taper_end_frac": kv_tel["taper_end_frac"],
+            }
+            if kv_tel is not None
+            else None,
+        }
+        masked_latent = _pack_h3_av_latent(
+            v_lat,
+            a_lat,
+            v_mask_t,
+            a_mask_t,
+            is_nested_av=is_nested,
+            extra_meta=retake_meta,
+        )
+
+        report = (
+            f"H3 Surgical Re-Take [preset={eff['preset']}] | "
+            f"t_edit={eff['t_edit']:.2f} ({sched['n_edit_steps']}/{sched['total_steps']} steps, "
+            f"{sched['nominal_speedup']:.2f}x nominal, sigma_start={sched['sigma_start']:.4f}) | "
+            f"lock=f0..{start_bound['locked_frames_end']} (lat 0..{t_split - 1}, "
+            f"snapped={start_bound['snapped_frame']}, exact_causal={start_bound['is_exact_causal_chunk_boundary']}) | "
+            f"CC_prune={mask_stats.get('satellite_area_pruned_pct', 0.0):.1f}% "
+            f"(min_ratio={eff['min_component_ratio']:.2f}) | "
+            f"room_zero={mask_stats.get('active_frac_strict_zero_room', 0.0) * 100.0:.1f}% | "
+            f"levels={mask_stats.get('unique_level_count', 0)} | {kv_desc}"
+        )
+        return (out_model, masked_latent, sliced_sigmas_t, out_bank, preview_img, report)
+
+
 NODE_CLASS_MAPPINGS = {
     "MAINodes_H3TextBrickCompile": MAINodes_H3TextBrickCompile,
     "MAINodes_H3SceneBankStore": MAINodes_H3SceneBankStore,
@@ -5249,6 +6084,7 @@ NODE_CLASS_MAPPINGS = {
     "MAINodes_H3RetconShear": MAINodes_H3RetconShear,
     "MAINodes_H3XAttnSalienceTap": MAINodes_H3XAttnSalienceTap,
     "MAINodes_H3DynamicRoomBrick": MAINodes_H3DynamicRoomBrick,
+    "MAINodes_H3SurgicalRetake": MAINodes_H3SurgicalRetake,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -5261,4 +6097,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MAINodes_H3RetconShear": "H3 RetconShear (B10 World-State Excision)",
     "MAINodes_H3XAttnSalienceTap": "H3 XAttn Subject Salience Tap (Zero-Mask)",
     "MAINodes_H3DynamicRoomBrick": "H3 Dynamic Subject Room Brick (Step-0 Auto-Shear)",
+    "MAINodes_H3SurgicalRetake": "H3 Surgical Re-Take (Zero-SAM Variable-Stiffness)",
 }
