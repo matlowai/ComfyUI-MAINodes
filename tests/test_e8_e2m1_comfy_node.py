@@ -537,3 +537,105 @@ def test_hsvd_ldlq_improves_h_sqnr_and_repo_hygiene() -> None:
         assert "/home/" not in src, f"Machine-specific /home/ path found in {rel}"
         assert "torch.load(" not in src, f"Disallowed torch.load found in {rel}"
         assert "import pickle" not in src, f"Disallowed pickle import found in {rel}"
+
+
+# =============================================================================
+# Test 5: Table 211b SM120 Dual-Triton v2 CPU-Safe Invariants & AST Guard
+# =============================================================================
+
+def test_sm120_v2_triton_ast_lut_i32_and_preswizzled_fp8_scales() -> None:
+    """Verify Table 211b SM120 v2 primitives on CPU:
+      1. Compact 1.05 MB `int32 [262144]` nibble LUT bit-exact parity with `e2m1_packed_table_np`.
+      2. Pre-swizzled `float8_e4m3fn` `128x4` `tcgen05` checkpoint scales + CPU expansion parity.
+      3. `get_h16_matrix` orthogonality (`H16 @ H16^T == 16 * I`) and CPU fallback guards.
+      4. AST regression guard confirming ZERO Triton 3.5+ tuple-of-tuples `for` loops in any `@triton.jit` kernel.
+    """
+    import ast
+
+    # 1. Compact 1.05 MB L2-resident int32 [262144] nibble LUT
+    cb = ops.get_e8_e2m1_18b_codebook()
+    lut_i32 = ops.get_e8_e2m1_lut_i32("cpu")
+    assert lut_i32.dtype == torch.int32
+    assert lut_i32.shape == (ops.CODEBOOK_BUDGET,)
+    assert lut_i32.numel() * lut_i32.element_size() == 262_144 * 4
+    lut_u8 = lut_i32[: ops.CODEBOOK_NUM_POINTS].view(torch.uint8).reshape(ops.CODEBOOK_NUM_POINTS, 4)
+    assert torch.equal(lut_u8, cb.get_e2m1_packed_lut("cpu"))
+    assert int(lut_i32[ops.CODEBOOK_NUM_POINTS :].abs().sum().item()) == 0
+
+    # 2. Pre-swizzled float8_e4m3fn 128x4 tcgen05 scales (odd & aligned shapes)
+    def _swizzle_ref(scales: torch.Tensor) -> torch.Tensor:
+        r, kb_dim = scales.shape
+        r_pad = ((r + 127) // 128) * 128
+        kb_pad = ((kb_dim + 3) // 4) * 4
+        out = torch.zeros((r_pad, kb_pad), dtype=scales.dtype, device=scales.device)
+        out[:r, :kb_dim] = scales
+        out = out.view(r_pad // 128, 4, 32, kb_pad // 4, 4).permute(0, 3, 2, 1, 4).contiguous()
+        return out.view(r_pad, kb_pad)
+
+    for out_f, n_groups in ((333, 2), (1024, 21)):
+        gen = torch.Generator().manual_seed(out_f + n_groups)
+        s_f16 = (torch.rand((out_f, n_groups), generator=gen, dtype=torch.float32) * 0.05 + 1e-4).to(torch.float16)
+        ps = ops.pack_preswizzled_fp8_scales(s_f16)
+        out_pad = ((out_f + 127) // 128) * 128
+        assert ps.compact_fp8_sw.dtype == torch.float8_e4m3fn
+        assert ps.tcgen05_sw.dtype == torch.float8_e4m3fn
+        assert ps.compact_fp8_sw.shape == (out_pad // 128, n_groups, 32, 4)
+        assert ps.tcgen05_sw.shape == (out_pad, n_groups * 16)
+        if out_f % 128 == 0:
+            assert ps.compact_nbytes * 2 == s_f16.numel() * 2
+
+        s_rep = s_f16.float().repeat_interleave(16, dim=1)
+        s_f8_ref = torch.clamp(s_rep * (1.0 / ps.alpha_w), max=448.0).to(torch.float8_e4m3fn)
+        sw_ref = _swizzle_ref(s_f8_ref)
+        assert torch.equal(ps.tcgen05_sw.view(torch.uint8), sw_ref.view(torch.uint8))
+
+        exp_cpu = ops.expand_compact_fp8_scales_to_tcgen05(ps.compact_fp8_sw)
+        assert torch.equal(exp_cpu.view(torch.uint8), ps.tcgen05_sw.view(torch.uint8))
+
+    # 3. Kronecker H16 matrix orthogonality & CPU fallback guards
+    h16 = ops.get_h16_matrix("cpu", dtype=torch.float32)
+    assert h16.shape == (16, 16)
+    assert float((h16 @ h16.T - 16.0 * torch.eye(16)).abs().max().item()) == 0.0
+
+    cpu_t = torch.zeros((4, 72), dtype=torch.uint8)
+    assert ops.triton_is_usable(cpu_t) is False
+    assert ops.nvfp4_native_available("cpu") is False
+    if not torch.cuda.is_available():
+        assert ops.nvfp4_native_available() is False
+    lin_auto = ops.E8E2M1Linear(256, 32, bias=False, unpack_backend="auto")
+    assert lin_auto._resolve_backend(cpu_t, run_dtype=torch.bfloat16) == "pytorch_bf16"
+    lin_triton = ops.E8E2M1Linear(256, 32, bias=False, unpack_backend="triton_bf16")
+    assert lin_triton._resolve_backend(cpu_t, run_dtype=torch.bfloat16) == "pytorch_bf16"
+    lin_nvfp4 = ops.E8E2M1Linear(256, 32, bias=False, unpack_backend="nvfp4_e2m1_direct")
+    assert lin_nvfp4._resolve_backend(cpu_t, run_dtype=torch.bfloat16) == "nvfp4_e2m1_direct"
+
+    # 4. AST regression guard: every @triton.jit kernel must be Triton 3.5+ AST-safe (zero tuple-literal loops)
+    tree = ast.parse((PACK_ROOT / "e8_e2m1_ops.py").read_text())
+    jit_kernels = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            is_jit = any(
+                isinstance(d, ast.Attribute)
+                and d.attr == "jit"
+                and isinstance(d.value, ast.Name)
+                and d.value.id == "triton"
+                for d in node.decorator_list
+            )
+            if is_jit:
+                jit_kernels.add(node.name)
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.For):
+                        assert not isinstance(sub.iter, ast.Tuple), (
+                            f"Triton 3.5+ AST-incompatible tuple loop found in @triton.jit kernel {node.name}!"
+                        )
+    expected_kernels = {
+        "_triton_unpack_e8_18b_to_float_kernel",
+        "_triton_unpack_e8_18b_nibbles_v2_kernel",
+        "_triton_unpack_e8_18b_to_nvfp4_kernel",
+        "_swizzle_weight_group256_scales_kernel",
+        "_expand_compact_fp8_sw_kernel",
+        "_triton_rht256_act_kernel",
+        "_triton_rht256_tc_quant_nvfp4_v2_kernel",
+        "_fused_scale_lr_bias_epilogue_kernel",
+    }
+    assert expected_kernels.issubset(jit_kernels), f"Missing SM120 v2 Triton kernels: {expected_kernels - jit_kernels}"

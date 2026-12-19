@@ -27,10 +27,13 @@ Key mathematical & storage invariants:
            `x @ W_q^T == x_rot @ Q_rot^T` where `x_rot = (x_pad_blk * signs) @ H`!
        - Rotating activations `x` instead of inverse-rotating `W` avoids `O(out * in)`
          per-forward weight rotation while staying mathematically identical.
-  4. Pluggable backend seam on `E8E2M1Linear`:
+  4. Pluggable backend seam on `E8E2M1Linear` (with verified SM120 Blackwell Dual-Triton `v2`):
        - `unpack_backend in ("auto", "pytorch_bf16", "triton_bf16", "nvfp4_e2m1_direct")`
-       - Includes `unpack_to_e2m1_nibbles(...)` producing exact SM120 2-nibbles/byte FP4
-         tensors (`0.00000000` cast error) ready for future SM120 W4A4 Tensor Core kernels.
+       - Triton-3.5+ compatible `18b -> BF16/FP16/FP32` unpacker (1.05 MB L2-resident `int32`
+         nibble LUT + branchless IEEE-754 E2M1 decode), `18b -> float4_e2m1fn_x2` nibble
+         unpacker with L2-pinning eviction hints, Kronecker TC-WHT-256 + `torch._scaled_mm`
+         FP4 Tensor Core fast-path with dual-stream Rank-32 overlap & fused epilogue, and
+         automatic clean PyTorch fallback on CPU or older GPUs.
 """
 from __future__ import annotations
 
@@ -575,6 +578,12 @@ class E8E2M1Codebook:
         nib_pairs = nibbles.reshape(CODEBOOK_NUM_POINTS, 4, 2)
         self.e2m1_packed_table_np: np.ndarray = (nib_pairs[:, :, 0] | (nib_pairs[:, :, 1] << np.uint8(4))).astype(np.uint8)
 
+        # Compact 1.05 MB L2-resident little-endian int32 [262144] nibble LUT
+        # (padded to CODEBOOK_BUDGET = 262,144 for safe branchless 18-bit indexing)
+        lut_i32 = np.zeros((CODEBOOK_BUDGET,), dtype=np.int32)
+        lut_i32[:CODEBOOK_NUM_POINTS] = np.ascontiguousarray(self.e2m1_packed_table_np).view("<i4").reshape(-1)
+        self.e2m1_lut_i32_np: np.ndarray = lut_i32
+
         # Bijective x2 -> code index lookup via sorted 40-bit keys (~2.06 MB int64 + ~1.03 MB int32)
         keys_64 = _pack_x2_to_key64_np(self.x2_table_np)
         order = np.argsort(keys_64)
@@ -589,6 +598,7 @@ class E8E2M1Codebook:
         # Lightweight per-device caches
         self._float_lut_cache: Dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
         self._e2m1_lut_cache: Dict[torch.device, torch.Tensor] = {}
+        self._e2m1_lut_i32_cache: Dict[torch.device, torch.Tensor] = {}
         self._encode_cache: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._search_cache: Dict[torch.device, Dict[str, torch.Tensor]] = {}
 
@@ -610,6 +620,15 @@ class E8E2M1Codebook:
         if lut is None:
             lut = torch.from_numpy(self.e2m1_packed_table_np.copy()).to(device=dev, dtype=torch.uint8).contiguous()
             self._e2m1_lut_cache[dev] = lut
+        return lut
+
+    def get_e2m1_lut_i32(self, device: torch.device | str) -> torch.Tensor:
+        """Return cached `[262144]` `int32` (1.05 MB) L2-resident packed-E2M1-nibble LUT on `device`."""
+        dev = torch.device(device)
+        lut = self._e2m1_lut_i32_cache.get(dev)
+        if lut is None:
+            lut = torch.from_numpy(self.e2m1_lut_i32_np.copy()).to(device=dev, dtype=torch.int32).contiguous()
+            self._e2m1_lut_i32_cache[dev] = lut
         return lut
 
     def _get_encode_tables(self, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -759,6 +778,16 @@ def get_e8_e2m1_18b_codebook() -> E8E2M1Codebook:
     return _GLOBAL_CODEBOOK
 
 
+def get_e8_e2m1_lut_i32(
+    device: torch.device | str,
+    *,
+    codebook: Optional[E8E2M1Codebook] = None,
+) -> torch.Tensor:
+    """Return cached `[262144]` `int32` (1.05 MB) L2-resident packed-E2M1-nibble LUT on `device`."""
+    cb = codebook if codebook is not None else get_e8_e2m1_18b_codebook()
+    return cb.get_e2m1_lut_i32(device)
+
+
 # =============================================================================
 # 5. Exact 18-Bit Bit-Packing (`4 x 18 = 72 bits = 9 bytes` per 32 weights)
 # =============================================================================
@@ -831,11 +860,23 @@ def unpack_to_e2m1_nibbles(
     packed_codes: torch.Tensor,
     *,
     codebook: Optional[E8E2M1Codebook] = None,
+    use_triton: bool = True,
 ) -> torch.Tensor:
     """Unpack 18-bit packed `uint8 [out, n_chunks_32 * 9]` directly into exact SM120 Blackwell
     2-nibbles/byte FP4 `E2M1` `uint8 [out, eff_in // 2]` (`max |E2M1 cast err| == 0.00000000`).
+
+    Automatically dispatches to the verified SM120 Triton v2 zero-scale-overhead nibble kernel
+    on CUDA for 2D `group_size=256`-aligned weights (`cols % 72 == 0`), falling back cleanly to
+    exact PyTorch on CPU or arbitrary shapes.
     """
     cb = codebook if codebook is not None else get_e8_e2m1_18b_codebook()
+    if (
+        use_triton
+        and triton_is_usable(packed_codes)
+        and packed_codes.ndim == 2
+        and (int(packed_codes.shape[1]) % 72) == 0
+    ):
+        return triton_unpack_e8_e2m1_nibbles_v2(packed_codes, group_size=256, codebook=cb)
     codes = unpack_18bit_codes(packed_codes)  # [..., n_blocks_8]
     nib_4 = cb.decode_codes_to_e2m1_nibbles(codes)  # [..., n_blocks_8, 4]
     return nib_4.reshape(*codes.shape[:-1], codes.shape[-1] * 4).contiguous()
@@ -918,10 +959,12 @@ def apply_inverse_rht(y: torch.Tensor, h_mat: torch.Tensor, signs: torch.Tensor)
 
 
 # =============================================================================
-# 7. Optional Guarded Triton Fused Unpack Kernel + SM120 NVFP4 GEMM Hook Seam
+# 7. Verified SM120 Blackwell Dual-Triton `v2` Kernels + Native NVFP4 Fast-Path
 # =============================================================================
 
 _NVFP4_E2M1_GEMM_HOOK: Optional[Callable[..., torch.Tensor]] = None
+_H16_CACHE: Dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_AUX_STREAM_CACHE: Dict[torch.device, Tuple[Any, Any, Any]] = {}
 
 
 def register_nvfp4_e2m1_gemm_hook(fn: Optional[Callable[..., torch.Tensor]]) -> None:
@@ -932,7 +975,7 @@ def register_nvfp4_e2m1_gemm_hook(fn: Optional[Callable[..., torch.Tensor]]) -> 
     where:
       - `x_rot`: `[..., eff_in]` rotated activations
       - `packed_e2m1_nibbles`: `uint8 [out_features, eff_in // 2]` exact SM120 E2M1 nibbles
-      - `weight_scale`: `float16 [out_features, eff_in // group_size]`
+      - `weight_scale`: `float16 [out_features, eff_in // group_size]` (or `PreSwizzledFP8Scales`)
       - `bias`: optional `[out_features]` tensor or `None`
     """
     global _NVFP4_E2M1_GEMM_HOOK
@@ -943,58 +986,1168 @@ def get_nvfp4_e2m1_gemm_hook() -> Optional[Callable[..., torch.Tensor]]:
     return _NVFP4_E2M1_GEMM_HOOK
 
 
-if _TRITON_AVAILABLE:
-
-    @triton.jit
-    def _triton_unpack_e8_18b_kernel(
-        packed_ptr,
-        scale_ptr,
-        lut_ptr,
-        out_ptr,
-        n_rows,
-        n_chunks_32,
-        chunks_per_group,
-        stride_p_row,
-        stride_s_row,
-        stride_o_row,
-        BLOCK_CHUNKS: tl.constexpr,
-    ):
-        """Fused 18-bit (9B -> 4x18b) LUT unpack + per-group FP16 scale multiply."""
-        row = tl.program_id(0)
-        chunk_blk = tl.program_id(1)
-        c_offs = chunk_blk * BLOCK_CHUNKS + tl.arange(0, BLOCK_CHUNKS)
-        mask = (row < n_rows) & (c_offs < n_chunks_32)
-
-        p_base = packed_ptr + row * stride_p_row + c_offs * 9
-        b0 = tl.load(p_base + 0, mask=mask, other=0).to(tl.int32)
-        b1 = tl.load(p_base + 1, mask=mask, other=0).to(tl.int32)
-        b2 = tl.load(p_base + 2, mask=mask, other=0).to(tl.int32)
-        b3 = tl.load(p_base + 3, mask=mask, other=0).to(tl.int32)
-        b4 = tl.load(p_base + 4, mask=mask, other=0).to(tl.int32)
-        b5 = tl.load(p_base + 5, mask=mask, other=0).to(tl.int32)
-        b6 = tl.load(p_base + 6, mask=mask, other=0).to(tl.int32)
-        b7 = tl.load(p_base + 7, mask=mask, other=0).to(tl.int32)
-        b8 = tl.load(p_base + 8, mask=mask, other=0).to(tl.int32)
-
-        code0 = b0 | (b1 << 8) | ((b8 & 3) << 16)
-        code1 = b2 | (b3 << 8) | (((b8 >> 2) & 3) << 16)
-        code2 = b4 | (b5 << 8) | (((b8 >> 4) & 3) << 16)
-        code3 = b6 | (b7 << 8) | (((b8 >> 6) & 3) << 16)
-
-        grp = c_offs // chunks_per_group
-        scale = tl.load(scale_ptr + row * stride_s_row + grp, mask=mask, other=0.0).to(tl.float32)
-
-        o_base = out_ptr + row * stride_o_row + c_offs * 32
-        d_offs = tl.arange(0, 8)
-        for idx, code in ((0, code0), (1, code1), (2, code2), (3, code3)):
-            vals = tl.load(lut_ptr + code[:, None] * 8 + d_offs[None, :], mask=mask[:, None], other=0.0).to(tl.float32)
-            scaled = vals * scale[:, None]
-            tl.store(o_base[:, None] + idx * 8 + d_offs[None, :], scaled, mask=mask[:, None])
-
-
 def triton_is_usable(tensor: torch.Tensor) -> bool:
     """Return True iff Triton is installed and `tensor` lives on CUDA."""
     return bool(_TRITON_AVAILABLE and tensor.is_cuda)
+
+
+def nvfp4_native_available(device: Optional[torch.device | str] = None) -> bool:
+    """Return True iff native SM100/SM120 Blackwell `torch._scaled_mm` NVFP4 + Triton are usable."""
+    if not (
+        _TRITON_AVAILABLE
+        and torch.cuda.is_available()
+        and hasattr(torch, "float4_e2m1fn_x2")
+        and hasattr(torch, "float8_e4m3fn")
+        and hasattr(torch, "_scaled_mm")
+    ):
+        return False
+    dev = torch.device(device) if device is not None else torch.device("cuda")
+    if dev.type != "cuda":
+        return False
+    major, _ = torch.cuda.get_device_capability(dev)
+    return major >= 10
+
+
+def get_h16_matrix(device: torch.device | str, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Return cached exact unnormalized `16x16` Sylvester Walsh-Hadamard matrix (`entries in {-1, +1}`)."""
+    dev = torch.device(device)
+    key = (dev, dtype)
+    cached = _H16_CACHE.get(key)
+    if cached is None:
+        h = torch.tensor([[1.0]], dtype=torch.float32)
+        while h.shape[0] < 16:
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        cached = h.to(device=dev, dtype=dtype).contiguous()
+        _H16_CACHE[key] = cached
+    return cached
+
+
+def _get_aux_stream_and_events(device: torch.device | str) -> Tuple[Any, Any, Any]:
+    """Return cached per-device secondary CUDA stream and synchronization events (zero CPU syncs)."""
+    dev = torch.device(device)
+    cached = _AUX_STREAM_CACHE.get(dev)
+    if cached is None:
+        s = torch.cuda.Stream(device=dev)
+        ev_start = torch.cuda.Event()
+        ev_xv_done = torch.cuda.Event()
+        cached = (s, ev_start, ev_xv_done)
+        _AUX_STREAM_CACHE[dev] = cached
+    return cached
+
+
+@dataclass
+class PreSwizzledFP8Scales:
+    """Pre-quantized & pre-swizzled `float8_e4m3fn` weight scales (`128x4` `tcgen05` layout).
+
+    - `compact_fp8_sw`: `float8_e4m3fn [out_pad // 128, n_groups, 32, 4]` (1 byte per 256 weights!)
+    - `tcgen05_sw`: `float8_e4m3fn [out_pad, n_groups * 16]` (`1x16` `tcgen05`-ready scale tensor)
+    - `alpha_w`: float global scale factor such that true weight = `(e2m1 * scale_fp8) * alpha_w`.
+    """
+
+    compact_fp8_sw: torch.Tensor
+    tcgen05_sw: torch.Tensor
+    alpha_w: float
+    out_features: int
+    n_groups: int
+
+    @property
+    def compact_nbytes(self) -> int:
+        return int(self.compact_fp8_sw.numel() * self.compact_fp8_sw.element_size())
+
+    @property
+    def tcgen05_nbytes(self) -> int:
+        return int(self.tcgen05_sw.numel() * self.tcgen05_sw.element_size())
+
+
+@torch.no_grad()
+def pack_compact_preswizzled_fp8_scales(
+    weight_scale_f16: torch.Tensor,
+    *,
+    alpha_w: Optional[float] = None,
+) -> Tuple[torch.Tensor, float]:
+    """Pack FP16 `[out_f, n_groups]` scales into compact `float8_e4m3fn [out_pad//128, n_groups, 32, 4]`.
+
+    Halves scale memory (`2 B -> 1 B` per 256-weight group) and pre-swizzles row order for Blackwell
+    `128x4` `tcgen05` expansion. Works cleanly on both CPU and CUDA.
+    """
+    if weight_scale_f16.ndim != 2:
+        raise ValueError(f"Expected 2D weight_scale [out_f, n_groups], got {tuple(weight_scale_f16.shape)}")
+    out_f, n_groups = int(weight_scale_f16.shape[0]), int(weight_scale_f16.shape[1])
+    out_pad = ((out_f + 127) // 128) * 128
+    dev = weight_scale_f16.device
+
+    s_f32 = weight_scale_f16.float()
+    if alpha_w is None:
+        s_max = float(s_f32.abs().amax().item()) if s_f32.numel() > 0 else 0.0
+        aw = max(s_max / 256.0, 1e-12)
+    else:
+        aw = float(alpha_w)
+
+    s_f8 = torch.clamp(s_f32 * (1.0 / aw), max=448.0).to(torch.float8_e4m3fn)
+    if out_pad > out_f:
+        s_pad = torch.zeros((out_pad, n_groups), device=dev, dtype=torch.float8_e4m3fn)
+        s_pad[:out_f, :] = s_f8
+    else:
+        s_pad = s_f8
+
+    compact_fp8_sw = (
+        s_pad.view(out_pad // 128, 4, 32, n_groups)
+        .permute(0, 3, 2, 1)
+        .contiguous()
+    )
+    return compact_fp8_sw, aw
+
+
+@torch.no_grad()
+def pack_preswizzled_fp8_scales(
+    weight_scale_f16: torch.Tensor,
+    *,
+    alpha_w: Optional[float] = None,
+) -> PreSwizzledFP8Scales:
+    """Pack FP16 `[out_f, n_groups]` weight scales into both compact and full `tcgen05` FP8 layouts."""
+    out_f, n_groups = int(weight_scale_f16.shape[0]), int(weight_scale_f16.shape[1])
+    compact_fp8_sw, aw = pack_compact_preswizzled_fp8_scales(weight_scale_f16, alpha_w=alpha_w)
+    tcgen05_sw = expand_compact_fp8_scales_to_tcgen05(compact_fp8_sw)
+    return PreSwizzledFP8Scales(
+        compact_fp8_sw=compact_fp8_sw,
+        tcgen05_sw=tcgen05_sw,
+        alpha_w=aw,
+        out_features=out_f,
+        n_groups=n_groups,
+    )
+
+
+@torch.no_grad()
+def expand_compact_fp8_scales_to_tcgen05(compact_fp8_sw: torch.Tensor) -> torch.Tensor:
+    """Expand compact pre-swizzled `float8_e4m3fn [r_blk, n_groups, 32, 4]` -> `[out_pad, n_groups*16]`."""
+    r_blk, n_groups, lanes, subs = compact_fp8_sw.shape
+    if lanes != 32 or subs != 4:
+        raise ValueError(f"Expected compact_fp8_sw shape [r_blk, n_groups, 32, 4], got {tuple(compact_fp8_sw.shape)}")
+    out_pad = r_blk * 128
+    if _TRITON_AVAILABLE and compact_fp8_sw.is_cuda:
+        out = torch.empty((out_pad, n_groups * 16), device=compact_fp8_sw.device, dtype=torch.float8_e4m3fn)
+        n_tiles = r_blk * n_groups
+        _expand_compact_fp8_sw_kernel[(n_tiles,)](
+            compact_fp8_sw.view(torch.uint8).reshape(-1),
+            out.view(torch.int32).reshape(-1),
+            n_tiles,
+            num_warps=4,
+        )
+        return out
+    return (
+        compact_fp8_sw.unsqueeze(2)
+        .unsqueeze(-1)
+        .expand(r_blk, n_groups, 4, 32, 4, 4)
+        .reshape(r_blk, n_groups * 4, 32, 4, 4)
+        .contiguous()
+        .view(out_pad, n_groups * 16)
+    )
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _wht256_rows(y, BLOCK_R: tl.constexpr):
+        """Exact normalized 256-point Sylvester WHT on `(BLOCK_R, 256)` fp32 in registers."""
+        for _ in tl.static_range(8):
+            y2 = tl.reshape(y, (BLOCK_R, 128, 2))
+            a, b = tl.split(y2)
+            y = tl.join(a + b, a - b)
+            y = tl.trans(y, (0, 2, 1))
+            y = tl.reshape(y, (BLOCK_R, 256))
+        return y * 0.0625
+
+    @triton.jit
+    def _e2m1_nibble_to_f32(n):
+        """Bit-exact 4-bit Blackwell E2M1 nibble (`0..15`) -> IEEE-754 float32 (4 integer ops, zero LUT)."""
+        mag = n & 7
+        exp = mag >> 1
+        mant = mag & 1
+        f_bits = tl.where(mag <= 1, mag * 0x3F000000, ((exp + 126) << 23) | (mant << 22))
+        f_bits = f_bits | ((n & 8) << 28)
+        return f_bits.to(tl.float32, bitcast=True)
+
+    @triton.jit
+    def _f32_to_e2m1_nibble(v):
+        """Branchless exact float32 -> 4-bit Blackwell E2M1 nibble (`uint8` in `0..15`)."""
+        sign_bit = (v < 0.0).to(tl.uint8) << 3
+        a = tl.abs(v)
+        mag = (
+            (a >= 0.25).to(tl.uint8)
+            + (a >= 0.75).to(tl.uint8)
+            + (a >= 1.25).to(tl.uint8)
+            + (a >= 1.75).to(tl.uint8)
+            + (a >= 2.50).to(tl.uint8)
+            + (a >= 3.50).to(tl.uint8)
+            + (a >= 5.00).to(tl.uint8)
+        )
+        return sign_bit | mag
+
+    @triton.jit
+    def _pack_8d_to_256(q0, q1, q2, q3, q4, q5, q6, q7, BLOCK_R: tl.constexpr):
+        """Pack 8 tensors of shape `(BLOCK_R, 32)` into `(BLOCK_R, 256)` in exact natural order."""
+        q04 = tl.join(q0, q4)
+        q26 = tl.join(q2, q6)
+        q15 = tl.join(q1, q5)
+        q37 = tl.join(q3, q7)
+        even = tl.reshape(tl.join(q04, q26), (BLOCK_R, 32, 4))
+        odd = tl.reshape(tl.join(q15, q37), (BLOCK_R, 32, 4))
+        return tl.reshape(tl.join(even, odd), (BLOCK_R, 256))
+
+    @triton.jit
+    def _unpack_18b_group256_codes(packed_ptr, r_offs, r_mask, g_idx, stride_p_row, BLOCK_R: tl.constexpr):
+        """Unpack one 256-weight group (`8 x 9 = 72` bytes/row) into `(BLOCK_R, 32)` int32 18-bit codes."""
+        c_offs = tl.arange(0, 8)
+        p_base = packed_ptr + r_offs[:, None] * stride_p_row + g_idx * 72 + c_offs[None, :] * 9
+        b0 = tl.load(p_base + 0, mask=r_mask[:, None], other=0).to(tl.int32)
+        b1 = tl.load(p_base + 1, mask=r_mask[:, None], other=0).to(tl.int32)
+        b2 = tl.load(p_base + 2, mask=r_mask[:, None], other=0).to(tl.int32)
+        b3 = tl.load(p_base + 3, mask=r_mask[:, None], other=0).to(tl.int32)
+        b4 = tl.load(p_base + 4, mask=r_mask[:, None], other=0).to(tl.int32)
+        b5 = tl.load(p_base + 5, mask=r_mask[:, None], other=0).to(tl.int32)
+        b6 = tl.load(p_base + 6, mask=r_mask[:, None], other=0).to(tl.int32)
+        b7 = tl.load(p_base + 7, mask=r_mask[:, None], other=0).to(tl.int32)
+        b8 = tl.load(p_base + 8, mask=r_mask[:, None], other=0).to(tl.int32)
+
+        c0 = b0 | (b1 << 8) | ((b8 & 0x03) << 16)
+        c1 = b2 | (b3 << 8) | (((b8 >> 2) & 0x03) << 16)
+        c2 = b4 | (b5 << 8) | (((b8 >> 4) & 0x03) << 16)
+        c3 = b6 | (b7 << 8) | (((b8 >> 6) & 0x03) << 16)
+
+        c02 = tl.join(c0, c2)
+        c13 = tl.join(c1, c3)
+        return tl.reshape(tl.join(c02, c13), (BLOCK_R, 32))
+
+    @triton.jit
+    def _triton_unpack_e8_18b_to_float_kernel(
+        packed_ptr,
+        scale_ptr,
+        lut_i32_ptr,
+        out_ptr,
+        n_rows,
+        stride_p_row,
+        stride_s_row,
+        stride_o_row,
+        BLOCK_R: tl.constexpr,
+        OUT_DTYPE: tl.constexpr,  # 0=bf16, 1=fp16, 2=fp32
+    ):
+        """Triton-3.5+ fused 18b -> 1.05 MB int32 nibble LUT -> E2M1 decode -> scale -> BF16/FP16/FP32."""
+        pid_r = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = r_offs < n_rows
+
+        codes = _unpack_18b_group256_codes(packed_ptr, r_offs, r_mask, pid_g, stride_p_row, BLOCK_R)
+        w = tl.load(lut_i32_ptr + codes, mask=r_mask[:, None], other=0, eviction_policy="evict_last")
+        scale = tl.load(scale_ptr + r_offs * stride_s_row + pid_g, mask=r_mask, other=0.0).to(tl.float32)
+
+        q0 = _e2m1_nibble_to_f32(w & 0xF) * scale[:, None]
+        q1 = _e2m1_nibble_to_f32((w >> 4) & 0xF) * scale[:, None]
+        q2 = _e2m1_nibble_to_f32((w >> 8) & 0xF) * scale[:, None]
+        q3 = _e2m1_nibble_to_f32((w >> 12) & 0xF) * scale[:, None]
+        q4 = _e2m1_nibble_to_f32((w >> 16) & 0xF) * scale[:, None]
+        q5 = _e2m1_nibble_to_f32((w >> 20) & 0xF) * scale[:, None]
+        q6 = _e2m1_nibble_to_f32((w >> 24) & 0xF) * scale[:, None]
+        q7 = _e2m1_nibble_to_f32((w >> 28) & 0xF) * scale[:, None]
+
+        y = _pack_8d_to_256(q0, q1, q2, q3, q4, q5, q6, q7, BLOCK_R)
+        if OUT_DTYPE == 0:
+            y_out = y.to(tl.bfloat16)
+        elif OUT_DTYPE == 1:
+            y_out = y.to(tl.float16)
+        else:
+            y_out = y
+
+        c_offs = tl.arange(0, 256)
+        tl.store(
+            out_ptr + r_offs[:, None] * stride_o_row + (pid_g * 256 + c_offs)[None, :],
+            y_out,
+            mask=r_mask[:, None],
+        )
+
+    @triton.jit
+    def _triton_unpack_e8_18b_nibbles_v2_kernel(
+        packed_ptr,
+        lut_i32_ptr,
+        out_nib_i32_ptr,
+        n_rows,
+        stride_p_row,
+        stride_o_i32_row,
+        BLOCK_R: tl.constexpr,
+    ):
+        """Zero-scale-overhead 18b -> exact SM120 FP4 E2M1 nibbles with L2-pinning eviction hints."""
+        pid_r = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = r_offs < n_rows
+
+        c_offs = tl.arange(0, 8)
+        p_base = packed_ptr + r_offs[:, None] * stride_p_row + pid_g * 72 + c_offs[None, :] * 9
+        b0 = tl.load(p_base + 0, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b1 = tl.load(p_base + 1, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b2 = tl.load(p_base + 2, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b3 = tl.load(p_base + 3, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b4 = tl.load(p_base + 4, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b5 = tl.load(p_base + 5, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b6 = tl.load(p_base + 6, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b7 = tl.load(p_base + 7, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+        b8 = tl.load(p_base + 8, mask=r_mask[:, None], other=0, eviction_policy="evict_first").to(tl.int32)
+
+        c0 = b0 | (b1 << 8) | ((b8 & 0x03) << 16)
+        c1 = b2 | (b3 << 8) | (((b8 >> 2) & 0x03) << 16)
+        c2 = b4 | (b5 << 8) | (((b8 >> 4) & 0x03) << 16)
+        c3 = b6 | (b7 << 8) | (((b8 >> 6) & 0x03) << 16)
+
+        c02 = tl.join(c0, c2)
+        c13 = tl.join(c1, c3)
+        codes = tl.reshape(tl.join(c02, c13), (BLOCK_R, 32))
+
+        w_i32 = tl.load(lut_i32_ptr + codes, mask=r_mask[:, None], other=0, eviction_policy="evict_last")
+        w_offs = tl.arange(0, 32)
+        tl.store(
+            out_nib_i32_ptr + r_offs[:, None] * stride_o_i32_row + (pid_g * 32 + w_offs)[None, :],
+            w_i32,
+            mask=r_mask[:, None],
+            eviction_policy="evict_first",
+        )
+
+    @triton.jit
+    def _triton_unpack_e8_18b_to_nvfp4_kernel(
+        packed_ptr,
+        scale_ptr,
+        lut_i32_ptr,
+        out_nib_i32_ptr,
+        out_sw_scale_ptr,
+        n_rows,
+        n_rows_pad,
+        kb_blocks_div4,
+        stride_p_row,
+        stride_s_row,
+        stride_o_i32_row,
+        inv_alpha_w,
+        BLOCK_R: tl.constexpr,
+        WRITE_SCALES: tl.constexpr,
+    ):
+        """Fused 18b -> exact SM120 FP4 E2M1 nibbles + 128x4 swizzled FP8 scales (legacy FP16 scale input)."""
+        pid_r = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = r_offs < n_rows
+        r_pad_mask = r_offs < n_rows_pad
+
+        codes = _unpack_18b_group256_codes(packed_ptr, r_offs, r_mask, pid_g, stride_p_row, BLOCK_R)
+        w_i32 = tl.load(lut_i32_ptr + codes, mask=r_mask[:, None], other=0, eviction_policy="evict_last")
+        w_offs = tl.arange(0, 32)
+        tl.store(
+            out_nib_i32_ptr + r_offs[:, None] * stride_o_i32_row + (pid_g * 32 + w_offs)[None, :],
+            w_i32,
+            mask=r_mask[:, None],
+            eviction_policy="evict_first",
+        )
+
+        if WRITE_SCALES:
+            s_raw = tl.load(scale_ptr + r_offs * stride_s_row + pid_g, mask=r_mask, other=0.0).to(tl.float32)
+            s_f8 = tl.minimum(s_raw * inv_alpha_w, 448.0).to(tl.float8e4nv)
+            s_u8 = tl.where(r_mask, s_f8.to(tl.uint8, bitcast=True), tl.zeros_like(r_offs).to(tl.uint8)).to(tl.int32)
+            s_i32 = s_u8 | (s_u8 << 8) | (s_u8 << 16) | (s_u8 << 24)
+
+            r_blk = r_offs >> 7
+            r_sub = (r_offs >> 5) & 3
+            r_lane = r_offs & 31
+            for kb_sub in tl.static_range(4):
+                k_blk = pid_g * 4 + kb_sub
+                sw_i32_idx = ((r_blk * kb_blocks_div4 + k_blk) * 32 + r_lane) * 4 + r_sub
+                tl.store(out_sw_scale_ptr + sw_i32_idx, s_i32, mask=r_pad_mask)
+
+    @triton.jit
+    def _swizzle_weight_group256_scales_kernel(
+        scale_ptr,
+        out_sw_scale_ptr,
+        n_rows,
+        n_rows_pad,
+        kb_blocks_div4,
+        stride_s_row,
+        inv_alpha_w,
+        BLOCK_R: tl.constexpr,
+    ):
+        """Standalone fast swizzle of `[n_rows, n_groups]` FP16 weight scales -> `128x4` swizzled FP8."""
+        pid_r = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = r_offs < n_rows
+        r_pad_mask = r_offs < n_rows_pad
+
+        s_raw = tl.load(scale_ptr + r_offs * stride_s_row + pid_g, mask=r_mask, other=0.0).to(tl.float32)
+        s_f8 = tl.minimum(s_raw * inv_alpha_w, 448.0).to(tl.float8e4nv)
+        s_u8 = tl.where(r_mask, s_f8.to(tl.uint8, bitcast=True), tl.zeros_like(r_offs).to(tl.uint8)).to(tl.int32)
+        s_i32 = s_u8 | (s_u8 << 8) | (s_u8 << 16) | (s_u8 << 24)
+
+        r_blk = r_offs >> 7
+        r_sub = (r_offs >> 5) & 3
+        r_lane = r_offs & 31
+        for kb_sub in tl.static_range(4):
+            k_blk = pid_g * 4 + kb_sub
+            sw_i32_idx = ((r_blk * kb_blocks_div4 + k_blk) * 32 + r_lane) * 4 + r_sub
+            tl.store(out_sw_scale_ptr + sw_i32_idx, s_i32, mask=r_pad_mask)
+
+    @triton.jit
+    def _expand_compact_fp8_sw_kernel(
+        compact_u8_ptr,
+        out_i32_ptr,
+        n_tiles,
+    ):
+        """Contiguous zero-math expansion of compact pre-swizzled `float8_e4m3fn` -> `128x4` `tcgen05` layout."""
+        pid = tl.program_id(0)
+        if pid >= n_tiles:
+            return
+        offs = tl.arange(0, 128)
+        s_u8 = tl.load(compact_u8_ptr + pid * 128 + offs).to(tl.int32)
+        s_i32 = s_u8 | (s_u8 << 8) | (s_u8 << 16) | (s_u8 << 24)
+        base_out = out_i32_ptr + pid * 512
+        for kb_sub in tl.static_range(4):
+            tl.store(base_out + kb_sub * 128 + offs, s_i32)
+
+    @triton.jit
+    def _triton_rht256_act_kernel(
+        x_ptr,
+        y_ptr,
+        signs_ptr,
+        n_rows,
+        in_f,
+        stride_xr,
+        stride_yr,
+        BLOCK_R: tl.constexpr,
+        OUT_DTYPE: tl.constexpr,  # 0=bf16, 1=fp16, 2=fp32
+    ):
+        """Fused activation zero-pad + Rademacher sign flip + Stockham WHT-256."""
+        pid_r = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = r_offs < n_rows
+        c_local = tl.arange(0, 256)
+        c_global = pid_g * 256 + c_local
+        c_mask = c_global < in_f
+        x = tl.load(
+            x_ptr + r_offs[:, None] * stride_xr + c_global[None, :],
+            mask=r_mask[:, None] & c_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        s = tl.load(signs_ptr + c_local).to(tl.float32)
+        y = _wht256_rows(x * s[None, :], BLOCK_R)
+        if OUT_DTYPE == 0:
+            y_out = y.to(tl.bfloat16)
+        elif OUT_DTYPE == 1:
+            y_out = y.to(tl.float16)
+        else:
+            y_out = y
+        tl.store(y_ptr + r_offs[:, None] * stride_yr + c_global[None, :], y_out, mask=r_mask[:, None])
+
+    @triton.jit
+    def _triton_rht256_tc_quant_nvfp4_v2_kernel(
+        x_ptr,
+        signs_ptr,
+        h16_ptr,
+        out_fp4_u8_ptr,
+        out_sw_scale_i32_ptr,
+        n_rows,
+        n_rows_pad,
+        in_f,
+        kb_blocks_div4,
+        stride_xr,
+        stride_o_u8_row,
+        alpha_x,
+        inv_alpha_x,
+        BLOCK_R: tl.constexpr,
+        DO_RHT: tl.constexpr,
+    ):
+        """Blackwell Tensor-Core Kronecker `WHT-256 = (H16 x H16)/16` + `1x16` NVFP4 + `int32` Swizzled Scale."""
+        pid_r = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = r_offs < n_rows
+        r_pad_mask = r_offs < n_rows_pad
+
+        c_local = tl.arange(0, 256)
+        c_global = pid_g * 256 + c_local
+        c_mask = c_global < in_f
+        x = tl.load(
+            x_ptr + r_offs[:, None] * stride_xr + c_global[None, :],
+            mask=r_mask[:, None] & c_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        if DO_RHT:
+            s = tl.load(signs_ptr + c_local).to(tl.float32)
+            xs = x * s[None, :]
+            i16 = tl.arange(0, 16)
+            h16 = tl.load(h16_ptr + i16[:, None] * 16 + i16[None, :])
+            t1 = tl.dot(tl.reshape(xs, (BLOCK_R * 16, 16)).to(h16.dtype), h16, out_dtype=tl.float32)
+            t1_t = tl.trans(tl.reshape(t1, (BLOCK_R, 16, 16)), (0, 2, 1))
+            t2 = tl.dot(tl.reshape(t1_t, (BLOCK_R * 16, 16)).to(h16.dtype), h16, out_dtype=tl.float32)
+            y = tl.reshape(tl.trans(tl.reshape(t2, (BLOCK_R, 16, 16)), (0, 2, 1)), (BLOCK_R, 256)) * 0.0625
+        else:
+            y = x
+
+        y_blk = tl.reshape(y, (BLOCK_R, 16, 16))
+        amax = tl.max(tl.abs(y_blk), axis=2)
+        s_raw = amax * (1.0 / 6.0) * inv_alpha_x
+        s_f8 = tl.minimum(s_raw, 448.0).to(tl.float8e4nv)
+        s_eff = s_f8.to(tl.float32) * alpha_x
+        inv_s_eff = tl.where(s_eff > 0.0, 1.0 / s_eff, 0.0)
+
+        y_scaled = y_blk * inv_s_eff[:, :, None]
+        y_pairs = tl.reshape(y_scaled, (BLOCK_R, 128, 2))
+        y_even, y_odd = tl.split(y_pairs)
+        packed_u8 = _f32_to_e2m1_nibble(y_even) | (_f32_to_e2m1_nibble(y_odd) << 4)
+
+        c_u8 = tl.arange(0, 128)
+        tl.store(
+            out_fp4_u8_ptr + r_offs[:, None] * stride_o_u8_row + (pid_g * 128 + c_u8)[None, :],
+            packed_u8,
+            mask=r_mask[:, None],
+        )
+
+        s_u8 = tl.where(
+            r_mask[:, None],
+            s_f8.to(tl.uint8, bitcast=True),
+            tl.zeros((BLOCK_R, 16), dtype=tl.uint8),
+        ).to(tl.int32)
+        s_4 = tl.reshape(s_u8, (BLOCK_R, 4, 4))
+        s_e, s_o = tl.split(tl.reshape(s_4, (BLOCK_R, 4, 2, 2)))
+        s0, s2 = tl.split(s_e)
+        s1, s3 = tl.split(s_o)
+        s_i32 = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24)
+
+        r_blk = r_offs >> 7
+        r_sub = (r_offs >> 5) & 3
+        r_lane = r_offs & 31
+        k_blk = pid_g * 4 + tl.arange(0, 4)
+        sw_i32_idx = ((r_blk[:, None] * kb_blocks_div4 + k_blk[None, :]) * 32 + r_lane[:, None]) * 4 + r_sub[:, None]
+        tl.store(out_sw_scale_i32_ptr + sw_i32_idx, s_i32, mask=r_pad_mask[:, None])
+
+    @triton.jit
+    def _fused_scale_lr_bias_epilogue_kernel(
+        out_ptr,
+        xv_ptr,
+        u_ptr,
+        bias_ptr,
+        M,
+        N,
+        stride_om,
+        stride_xvm,
+        stride_un,
+        scale_tot,
+        HAS_BIAS: tl.constexpr,
+        OUT_DTYPE: tl.constexpr,  # 0=bf16, 1=fp16
+        RANK: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Fused in-place `out = scale_tot * out + (xv @ U^T) (+ bias)` epilogue in one memory pass."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        rk = tl.arange(0, RANK)
+        mm = rm < M
+        mn = rn < N
+
+        xv = tl.load(xv_ptr + rm[:, None] * stride_xvm + rk[None, :], mask=mm[:, None], other=0.0)
+        u = tl.load(u_ptr + rn[:, None] * stride_un + rk[None, :], mask=mn[:, None], other=0.0)
+        acc = tl.dot(xv, tl.trans(u), out_dtype=tl.float32)
+
+        o_ptrs = out_ptr + rm[:, None] * stride_om + rn[None, :]
+        o_mask = mm[:, None] & mn[None, :]
+        o = tl.load(o_ptrs, mask=o_mask, other=0.0).to(tl.float32)
+        res = o * scale_tot + acc
+        if HAS_BIAS:
+            b = tl.load(bias_ptr + rn, mask=mn, other=0.0).to(tl.float32)
+            res += b[None, :]
+        if OUT_DTYPE == 0:
+            tl.store(o_ptrs, res.to(tl.bfloat16), mask=o_mask)
+        else:
+            tl.store(o_ptrs, res.to(tl.float16), mask=o_mask)
+
+
+@torch.no_grad()
+def triton_unpack_e8_e2m1_bf16(
+    packed_codes: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    group_size: int = DEFAULT_GROUP_SIZE,
+    dtype: torch.dtype = torch.bfloat16,
+    block_r: int = 8,
+    num_warps: int = 8,
+    codebook: Optional[E8E2M1Codebook] = None,
+) -> torch.Tensor:
+    """Fast SM120 Triton `18b -> BF16/FP16/FP32` unpack using 1.05 MB L2-resident `int32` nibble LUT."""
+    if group_size != 256:
+        raise ValueError(f"triton_unpack_e8_e2m1_bf16 requires group_size=256, got {group_size}")
+    if not triton_is_usable(packed_codes):
+        raise RuntimeError("triton_unpack_e8_e2m1_bf16 requires CUDA + Triton")
+    out_f, p_cols = int(packed_codes.shape[0]), int(packed_codes.shape[1])
+    if (p_cols % 72) != 0:
+        raise ValueError(f"Packed cols must be multiple of 72 (group_size=256), got {p_cols}")
+    n_groups = p_cols // 72
+    eff_in = n_groups * 256
+
+    if dtype == torch.bfloat16:
+        out_dtype_code = 0
+    elif dtype == torch.float16:
+        out_dtype_code = 1
+    elif dtype == torch.float32:
+        out_dtype_code = 2
+    else:
+        raise ValueError(f"Unsupported output dtype {dtype}")
+
+    lut_i32 = get_e8_e2m1_lut_i32(packed_codes.device, codebook=codebook)
+    out = torch.empty((out_f, eff_in), device=packed_codes.device, dtype=dtype)
+    if out_f == 0 or n_groups == 0:
+        return out
+    grid = (triton.cdiv(out_f, block_r), n_groups)
+    _triton_unpack_e8_18b_to_float_kernel[grid](
+        packed_codes,
+        weight_scale,
+        lut_i32,
+        out,
+        out_f,
+        packed_codes.stride(0),
+        weight_scale.stride(0),
+        out.stride(0),
+        BLOCK_R=block_r,
+        OUT_DTYPE=out_dtype_code,
+        num_warps=num_warps,
+    )
+    return out
+
+
+@torch.no_grad()
+def triton_unpack_e8_e2m1_nibbles_v2(
+    packed_codes: torch.Tensor,
+    *,
+    group_size: int = DEFAULT_GROUP_SIZE,
+    block_r: int = 16,
+    num_warps: int = 8,
+    out_u8: Optional[torch.Tensor] = None,
+    codebook: Optional[E8E2M1Codebook] = None,
+) -> torch.Tensor:
+    """Zero-scale-overhead SM120 Triton `18b -> exact packed FP4 E2M1 nibbles` (`max err == 0.0`)."""
+    if group_size != 256:
+        raise ValueError(f"triton_unpack_e8_e2m1_nibbles_v2 requires group_size=256, got {group_size}")
+    if not triton_is_usable(packed_codes):
+        raise RuntimeError("triton_unpack_e8_e2m1_nibbles_v2 requires CUDA + Triton")
+    out_f, p_cols = int(packed_codes.shape[0]), int(packed_codes.shape[1])
+    if (p_cols % 72) != 0:
+        raise ValueError(f"Packed cols must be multiple of 72 (group_size=256), got {p_cols}")
+    n_groups = p_cols // 72
+    eff_in = n_groups * 256
+
+    lut_i32 = get_e8_e2m1_lut_i32(packed_codes.device, codebook=codebook)
+    if out_u8 is None:
+        out_u8 = torch.empty((out_f, eff_in // 2), device=packed_codes.device, dtype=torch.uint8)
+    if out_f == 0 or n_groups == 0:
+        return out_u8
+    out_i32 = out_u8.view(torch.int32)
+    grid = (triton.cdiv(out_f, block_r), n_groups)
+    _triton_unpack_e8_18b_nibbles_v2_kernel[grid](
+        packed_codes,
+        lut_i32,
+        out_i32,
+        out_f,
+        packed_codes.stride(0),
+        out_i32.stride(0),
+        BLOCK_R=block_r,
+        num_warps=num_warps,
+    )
+    return out_u8
+
+
+@torch.no_grad()
+def triton_unpack_e8_e2m1_to_nvfp4(
+    packed_codes: torch.Tensor,
+    weight_scale: Optional[torch.Tensor] = None,
+    *,
+    group_size: int = DEFAULT_GROUP_SIZE,
+    alpha_w: Optional[float] = None,
+    block_r: int = 8,
+    num_warps: int = 4,
+    codebook: Optional[E8E2M1Codebook] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], float]:
+    """Fused SM120 Triton `18b -> exact packed FP4 E2M1 nibbles + 128x4 swizzled FP8 scale`."""
+    if group_size != 256:
+        raise ValueError(f"triton_unpack_e8_e2m1_to_nvfp4 requires group_size=256, got {group_size}")
+    if not triton_is_usable(packed_codes):
+        raise RuntimeError("triton_unpack_e8_e2m1_to_nvfp4 requires CUDA + Triton")
+
+    out_f, p_cols = int(packed_codes.shape[0]), int(packed_codes.shape[1])
+    if (p_cols % 72) != 0:
+        raise ValueError(f"Packed cols must be multiple of 72 (group_size=256), got {p_cols}")
+    n_groups = p_cols // 72
+    eff_in = n_groups * 256
+    kb = eff_in // 16
+    kb_div4 = kb // 4
+    out_pad = ((out_f + 127) // 128) * 128
+
+    lut_i32 = get_e8_e2m1_lut_i32(packed_codes.device, codebook=codebook)
+    out_u8 = torch.empty((out_f, eff_in // 2), device=packed_codes.device, dtype=torch.uint8)
+    out_i32 = out_u8.view(torch.int32)
+
+    if weight_scale is not None:
+        if alpha_w is None:
+            s_max = float(weight_scale.float().abs().amax().item()) if weight_scale.numel() > 0 else 0.0
+            alpha_w_used = max(s_max / 256.0, 1e-12)
+        else:
+            alpha_w_used = float(alpha_w)
+        inv_alpha_w = 1.0 / alpha_w_used
+        scale_sw = torch.empty((out_pad, kb), device=packed_codes.device, dtype=torch.float8_e4m3fn)
+        scale_in = weight_scale
+        write_scales = True
+    else:
+        alpha_w_used = 1.0
+        inv_alpha_w = 1.0
+        scale_sw = None
+        scale_in = out_i32
+        write_scales = False
+
+    if out_f == 0 or n_groups == 0:
+        return out_u8, scale_sw, alpha_w_used
+
+    grid = (triton.cdiv(out_pad if write_scales else out_f, block_r), n_groups)
+    scale_sw_i32 = scale_sw.view(torch.int32) if scale_sw is not None else out_i32
+    _triton_unpack_e8_18b_to_nvfp4_kernel[grid](
+        packed_codes,
+        scale_in,
+        lut_i32,
+        out_i32,
+        scale_sw_i32,
+        out_f,
+        out_pad,
+        kb_div4,
+        packed_codes.stride(0),
+        scale_in.stride(0) if write_scales else 1,
+        out_i32.stride(0),
+        inv_alpha_w,
+        BLOCK_R=block_r,
+        WRITE_SCALES=write_scales,
+        num_warps=num_warps,
+    )
+    return out_u8, scale_sw, alpha_w_used
+
+
+@torch.no_grad()
+def triton_rht256_activation(
+    x: torch.Tensor,
+    *,
+    seed: int = DEFAULT_RHT_SEED,
+    signs: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    block_r: int = 8,
+) -> torch.Tensor:
+    """Fast SM120 Triton activation-side RHT-256 with automatic zero-padding to multiple of 256."""
+    if not triton_is_usable(x):
+        raise RuntimeError("triton_rht256_activation requires CUDA + Triton")
+    orig_lead = x.shape[:-1]
+    in_f = int(x.shape[-1])
+    pad_in = (256 - (in_f % 256)) % 256
+    eff_in = in_f + pad_in
+    n_groups = eff_in // 256
+    dtype = out_dtype if out_dtype is not None else x.dtype
+    if dtype == torch.bfloat16:
+        dtype_code = 0
+    elif dtype == torch.float16:
+        dtype_code = 1
+    elif dtype == torch.float32:
+        dtype_code = 2
+    else:
+        raise ValueError(f"Unsupported out_dtype {dtype}")
+
+    x2d = x.reshape(-1, in_f).contiguous()
+    n_rows = int(x2d.shape[0])
+    out = torch.empty((n_rows, eff_in), device=x.device, dtype=dtype)
+    if n_rows == 0 or n_groups == 0:
+        return out.reshape(*orig_lead, eff_in)
+    s = (
+        signs.to(device=x.device, dtype=torch.float32).contiguous()
+        if signs is not None
+        else build_rht_matrix_and_signs(256, seed=seed, device=x.device, dtype=torch.float32)[1]
+    )
+    grid = (triton.cdiv(n_rows, block_r), n_groups)
+    _triton_rht256_act_kernel[grid](
+        x2d,
+        out,
+        s,
+        n_rows,
+        in_f,
+        x2d.stride(0),
+        out.stride(0),
+        BLOCK_R=block_r,
+        OUT_DTYPE=dtype_code,
+        num_warps=4,
+    )
+    return out.reshape(*orig_lead, eff_in)
+
+
+@torch.no_grad()
+def triton_rht256_quantize_nvfp4_v2(
+    x: torch.Tensor,
+    *,
+    do_rht: bool = True,
+    seed: int = DEFAULT_RHT_SEED,
+    signs: Optional[torch.Tensor] = None,
+    alpha_x: Optional[float] = None,
+    tc_precision: str = "tf32",
+    block_r: int = 16,
+    num_warps: int = 4,
+) -> Tuple[torch.Tensor, torch.Tensor, float]:
+    """Blackwell Tensor-Core Kronecker `WHT-256` + `1x16` NVFP4 Quant + `int32` Swizzled FP8 Scale."""
+    if not triton_is_usable(x):
+        raise RuntimeError("triton_rht256_quantize_nvfp4_v2 requires CUDA + Triton")
+    in_f = int(x.shape[-1])
+    pad_in = (256 - (in_f % 256)) % 256
+    eff_in = in_f + pad_in
+    n_groups = eff_in // 256
+    kb = eff_in // 16
+    kb_div4 = kb // 4
+
+    x2d = x.reshape(-1, in_f).contiguous()
+    n_rows = int(x2d.shape[0])
+    n_rows_pad = ((n_rows + 127) // 128) * 128
+
+    if alpha_x is None:
+        x_amax = float(x2d.abs().amax().item()) if x2d.numel() > 0 else 0.0
+        alpha_x_used = max(x_amax / (6.0 * 64.0), 1e-12)
+    else:
+        alpha_x_used = float(alpha_x)
+    inv_alpha_x = 1.0 / alpha_x_used
+
+    s = (
+        signs.to(device=x.device, dtype=torch.float32).contiguous()
+        if signs is not None
+        else build_rht_matrix_and_signs(256, seed=seed, device=x.device, dtype=torch.float32)[1]
+    )
+    h16_dtype = torch.bfloat16 if tc_precision == "bf16" else torch.float32
+    h16 = get_h16_matrix(x.device, dtype=h16_dtype)
+
+    out_u8 = torch.empty((n_rows, eff_in // 2), device=x.device, dtype=torch.uint8)
+    out_sw = torch.empty((n_rows_pad, kb), device=x.device, dtype=torch.float8_e4m3fn)
+    if n_rows == 0 or n_groups == 0:
+        return out_u8, out_sw, alpha_x_used
+
+    grid = (triton.cdiv(n_rows_pad, block_r), n_groups)
+    _triton_rht256_tc_quant_nvfp4_v2_kernel[grid](
+        x2d,
+        s,
+        h16,
+        out_u8,
+        out_sw.view(torch.int32),
+        n_rows,
+        n_rows_pad,
+        in_f,
+        kb_div4,
+        x2d.stride(0),
+        out_u8.stride(0),
+        alpha_x_used,
+        inv_alpha_x,
+        BLOCK_R=block_r,
+        DO_RHT=bool(do_rht),
+        num_warps=num_warps,
+    )
+    return out_u8, out_sw, alpha_x_used
+
+
+@torch.no_grad()
+def _apply_lr_scale_bias_epilogue(
+    out: torch.Tensor,
+    xv: torch.Tensor,
+    u: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    scale_tot: float,
+) -> torch.Tensor:
+    """In-place `out = scale_tot * out + xv @ U^T (+ bias)` using fused Triton epilogue for rank in {16, 32, 64}."""
+    m, n = int(out.shape[0]), int(out.shape[1])
+    rank = int(u.shape[1])
+    if (
+        _TRITON_AVAILABLE
+        and out.is_cuda
+        and rank in (16, 32, 64)
+        and out.dtype in (torch.bfloat16, torch.float16)
+        and xv.dtype == out.dtype
+        and u.dtype == out.dtype
+        and m >= 64
+        and n >= 128
+    ):
+        out_dtype_code = 0 if out.dtype == torch.bfloat16 else 1
+        bm, bn = 64, 128
+        has_bias = bias is not None
+        bias_arg = bias.to(device=out.device, dtype=out.dtype).contiguous() if has_bias else out
+        grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
+        _fused_scale_lr_bias_epilogue_kernel[grid](
+            out,
+            xv.contiguous(),
+            u.contiguous(),
+            bias_arg,
+            m,
+            n,
+            out.stride(0),
+            xv.stride(0),
+            u.stride(0),
+            float(scale_tot),
+            HAS_BIAS=has_bias,
+            OUT_DTYPE=out_dtype_code,
+            RANK=rank,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            num_warps=4,
+        )
+        return out
+
+    out.addmm_(xv, u.T, beta=scale_tot, alpha=1.0)
+    if bias is not None:
+        out.add_(bias.to(device=out.device, dtype=out.dtype))
+    return out
+
+
+@torch.no_grad()
+def nvfp4_e2m1_gemm_hook_sm120_v2(
+    x_rot: torch.Tensor,
+    packed_e2m1_nibbles: torch.Tensor,
+    weight_scale: torch.Tensor | PreSwizzledFP8Scales,
+    bias: Optional[torch.Tensor],
+    *,
+    group_size: int = DEFAULT_GROUP_SIZE,
+    compute_dtype: torch.dtype = torch.bfloat16,
+    alpha_x: Optional[float] = None,
+    alpha_w: Optional[float] = None,
+) -> torch.Tensor:
+    """Drop-in SM120 v2 NVFP4 GEMM Hook for `register_nvfp4_e2m1_gemm_hook(...)`."""
+    if group_size != 256:
+        raise ValueError(f"nvfp4_e2m1_gemm_hook_sm120_v2 requires group_size=256, got {group_size}")
+    if not nvfp4_native_available(x_rot.device):
+        raise RuntimeError("Native SM120 Blackwell NVFP4 (`torch._scaled_mm` + `float4_e2m1fn_x2`) not available")
+
+    orig_lead = x_rot.shape[:-1]
+    eff_in = int(x_rot.shape[-1])
+    out_f = int(packed_e2m1_nibbles.shape[0])
+    if x_rot.numel() == 0:
+        return torch.empty((*orig_lead, out_f), device=x_rot.device, dtype=compute_dtype)
+
+    n_groups = eff_in // 256
+    kb = eff_in // 16
+    kb_div4 = kb // 4
+    out_pad = ((out_f + 127) // 128) * 128
+
+    x_u8, sa_sw, ax = triton_rht256_quantize_nvfp4_v2(x_rot, do_rht=False, alpha_x=alpha_x)
+
+    if isinstance(weight_scale, PreSwizzledFP8Scales):
+        sb_sw = weight_scale.tcgen05_sw
+        aw = weight_scale.alpha_w
+    elif weight_scale.dtype == torch.float8_e4m3fn and weight_scale.ndim == 4:
+        sb_sw = expand_compact_fp8_scales_to_tcgen05(weight_scale)
+        aw = float(alpha_w) if alpha_w is not None else 1.0
+    elif weight_scale.dtype == torch.float8_e4m3fn and weight_scale.shape == (out_pad, kb):
+        sb_sw = weight_scale
+        aw = float(alpha_w) if alpha_w is not None else 1.0
+    else:
+        if alpha_w is None:
+            s_max = float(weight_scale.float().abs().amax().item()) if weight_scale.numel() > 0 else 0.0
+            aw = max(s_max / 256.0, 1e-12)
+        else:
+            aw = float(alpha_w)
+        sb_sw = torch.empty((out_pad, kb), device=weight_scale.device, dtype=torch.float8_e4m3fn)
+        grid_w = (triton.cdiv(out_pad, 16), n_groups)
+        _swizzle_weight_group256_scales_kernel[grid_w](
+            weight_scale,
+            sb_sw.view(torch.int32),
+            out_f,
+            out_pad,
+            kb_div4,
+            weight_scale.stride(0),
+            1.0 / aw,
+            BLOCK_R=16,
+            num_warps=4,
+        )
+
+    mm_dtype = compute_dtype if compute_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    scale_tot = ax * aw
+    a_fp4 = x_u8.view(torch.float4_e2m1fn_x2)
+    pad_n = (16 - (out_f % 16)) % 16
+    b_u8 = (
+        F.pad(packed_e2m1_nibbles.contiguous(), (0, 0, 0, pad_n), value=0)
+        if pad_n > 0
+        else packed_e2m1_nibbles.contiguous()
+    )
+    b_fp4 = b_u8.view(torch.float4_e2m1fn_x2).T
+
+    fold_bias = bias is not None and scale_tot > 1e-20
+    if fold_bias and bias is not None:
+        bias_arg = (bias.to(device=x_rot.device, dtype=torch.float32) * (1.0 / scale_tot)).to(mm_dtype)
+        if pad_n > 0:
+            bias_arg = F.pad(bias_arg, (0, pad_n), value=0.0)
+    else:
+        bias_arg = None
+
+    out_mm = torch._scaled_mm(a_fp4, b_fp4, scale_a=sa_sw, scale_b=sb_sw, bias=bias_arg, out_dtype=mm_dtype)
+    if pad_n > 0:
+        out_mm = out_mm[:, :out_f].contiguous()
+    if scale_tot != 1.0:
+        out_mm = out_mm * scale_tot
+    if bias is not None and not fold_bias:
+        out_mm = out_mm + bias.to(device=out_mm.device, dtype=mm_dtype)
+    if mm_dtype != compute_dtype:
+        out_mm = out_mm.to(compute_dtype)
+    return out_mm.reshape(*orig_lead, out_f)
+
+
+@torch.no_grad()
+def forward_e8_e2m1_nvfp4_sm120_v2(
+    x: torch.Tensor,
+    packed_codes: torch.Tensor,
+    weight_scale: torch.Tensor | PreSwizzledFP8Scales,
+    *,
+    weight_lr_u: Optional[torch.Tensor] = None,
+    weight_lr_v: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    rht_seed: int = DEFAULT_RHT_SEED,
+    rht_signs: Optional[torch.Tensor] = None,
+    group_size: int = DEFAULT_GROUP_SIZE,
+    alpha_x: Optional[float] = None,
+    alpha_w: Optional[float] = None,
+    dual_stream: bool = True,
+    use_fused_epilogue: bool = True,
+    tc_precision: str = "tf32",
+    pre_unpacked_nibbles: Optional[torch.Tensor] = None,
+    pre_quantized_act: Optional[Tuple[torch.Tensor, torch.Tensor, float]] = None,
+    codebook: Optional[E8E2M1Codebook] = None,
+) -> torch.Tensor:
+    """Full end-to-end SM120 Blackwell NVFP4 v2 forward: TC-WHT + Dual-Triton + `torch._scaled_mm` + Dual-Stream LR."""
+    if group_size != 256:
+        raise ValueError(f"forward_e8_e2m1_nvfp4_sm120_v2 requires group_size=256, got {group_size}")
+    if not nvfp4_native_available(x.device):
+        raise RuntimeError("Native SM120 Blackwell NVFP4 (`torch._scaled_mm` + `float4_e2m1fn_x2`) not available")
+
+    orig_lead = x.shape[:-1]
+    in_f = int(x.shape[-1])
+    out_f = int(packed_codes.shape[0])
+    run_dtype = x.dtype
+    dev = x.device
+    if x.numel() == 0:
+        return torch.empty((*orig_lead, out_f), device=dev, dtype=run_dtype)
+
+    mm_dtype = run_dtype if run_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    x2d = x.reshape(-1, in_f)
+    has_lr = weight_lr_u is not None and weight_lr_v is not None
+
+    main_stream = torch.cuda.current_stream(dev)
+    aux_stream, ev_start, ev_xv_done = _get_aux_stream_and_events(dev)
+
+    u_mm = weight_lr_u.to(device=dev, dtype=mm_dtype) if has_lr and weight_lr_u is not None else None
+    v_mm = weight_lr_v.to(device=dev, dtype=mm_dtype) if has_lr and weight_lr_v is not None else None
+    x2d_mm = x2d if x2d.dtype == mm_dtype else x2d.to(dtype=mm_dtype)
+
+    if isinstance(weight_scale, PreSwizzledFP8Scales):
+        sb_sw = weight_scale.tcgen05_sw
+        aw = weight_scale.alpha_w
+        need_legacy_scale_swizzle = False
+    elif weight_scale.dtype == torch.float8_e4m3fn and weight_scale.ndim == 4:
+        sb_sw = expand_compact_fp8_scales_to_tcgen05(weight_scale)
+        aw = float(alpha_w) if alpha_w is not None else 1.0
+        need_legacy_scale_swizzle = False
+    else:
+        sb_sw = None
+        aw = float(alpha_w) if alpha_w is not None else 1.0
+        need_legacy_scale_swizzle = True
+
+    if pre_quantized_act is not None:
+        x_u8, sa_sw, ax = pre_quantized_act
+    else:
+        x_u8, sa_sw, ax = triton_rht256_quantize_nvfp4_v2(
+            x2d,
+            do_rht=True,
+            seed=rht_seed,
+            signs=rht_signs,
+            alpha_x=alpha_x,
+            tc_precision=tc_precision,
+        )
+
+    if pre_unpacked_nibbles is not None:
+        w_u8 = pre_unpacked_nibbles
+        if need_legacy_scale_swizzle:
+            _, sb_sw, aw = triton_unpack_e8_e2m1_to_nvfp4(
+                packed_codes, weight_scale, group_size=group_size, alpha_w=alpha_w, codebook=codebook
+            )
+    elif not need_legacy_scale_swizzle:
+        w_u8 = triton_unpack_e8_e2m1_nibbles_v2(packed_codes, group_size=group_size, codebook=codebook)
+    else:
+        w_u8, sb_sw, aw = triton_unpack_e8_e2m1_to_nvfp4(
+            packed_codes, weight_scale, group_size=group_size, alpha_w=alpha_w, codebook=codebook
+        )
+    assert sb_sw is not None
+
+    xv: Optional[torch.Tensor] = None
+    if has_lr and v_mm is not None and dual_stream:
+        ev_start.record(main_stream)
+        with torch.cuda.stream(aux_stream):
+            aux_stream.wait_event(ev_start)
+            xv = torch.matmul(x2d_mm, v_mm)
+            ev_xv_done.record(aux_stream)
+        x2d_mm.record_stream(aux_stream)
+        v_mm.record_stream(aux_stream)
+
+    scale_tot = ax * aw
+    pad_n = (16 - (out_f % 16)) % 16
+    w_u8_mm = F.pad(w_u8, (0, 0, 0, pad_n), value=0) if pad_n > 0 else w_u8
+
+    can_fuse_bias_in_epilogue = (
+        has_lr
+        and use_fused_epilogue
+        and u_mm is not None
+        and int(u_mm.shape[1]) in (16, 32, 64)
+        and int(x2d.shape[0]) >= 64
+        and out_f >= 128
+    )
+    fold_bias_in_mm = bias is not None and (not can_fuse_bias_in_epilogue) and scale_tot > 1e-20
+    if fold_bias_in_mm and bias is not None:
+        bias_arg = (bias.to(device=dev, dtype=torch.float32) * (1.0 / scale_tot)).to(mm_dtype)
+        if pad_n > 0:
+            bias_arg = F.pad(bias_arg, (0, pad_n), value=0.0)
+    else:
+        bias_arg = None
+
+    out = torch._scaled_mm(
+        x_u8.view(torch.float4_e2m1fn_x2),
+        w_u8_mm.view(torch.float4_e2m1fn_x2).T,
+        scale_a=sa_sw,
+        scale_b=sb_sw,
+        bias=bias_arg,
+        out_dtype=mm_dtype,
+    )
+    if pad_n > 0:
+        out = out[:, :out_f].contiguous()
+
+    if has_lr and u_mm is not None and v_mm is not None:
+        if dual_stream:
+            main_stream.wait_event(ev_xv_done)
+            assert xv is not None
+            xv.record_stream(main_stream)
+        else:
+            xv = torch.matmul(x2d_mm, v_mm)
+
+        epilogue_bias = bias if (bias is not None and not fold_bias_in_mm) else None
+        if use_fused_epilogue:
+            _apply_lr_scale_bias_epilogue(out, xv, u_mm, epilogue_bias, scale_tot)
+        else:
+            out.addmm_(xv, u_mm.T, beta=scale_tot, alpha=1.0)
+            if epilogue_bias is not None:
+                out.add_(epilogue_bias.to(device=dev, dtype=mm_dtype))
+    else:
+        if scale_tot != 1.0:
+            out.mul_(scale_tot)
+        if bias is not None and not fold_bias_in_mm:
+            out.add_(bias.to(device=dev, dtype=mm_dtype))
+
+    if mm_dtype != run_dtype:
+        out = out.to(run_dtype)
+    return out.reshape(*orig_lead, out_f)
 
 
 @torch.no_grad()
@@ -1010,6 +2163,9 @@ def unpack_e8_rotated_weight(
     """Unpack 18-bit packed `E8 ∩ E2M1` codes + FP16 scales into rotated weight `Q_rot [out, eff_in]`.
 
     Never performs inverse RHT; used directly with rotated activations `x_rot`!
+    Dispatches to the verified Triton-3.5+ `18b -> BF16/FP16/FP32` kernel on CUDA when
+    `backend == "triton_bf16"` and `group_size == 256`, with automatic clean PyTorch fallback
+    on CPU or unsupported configurations.
     """
     cb = codebook if codebook is not None else get_e8_e2m1_18b_codebook()
     out_f, p_cols = int(packed_codes.shape[0]), int(packed_codes.shape[1])
@@ -1017,26 +2173,20 @@ def unpack_e8_rotated_weight(
     eff_in = n_chunks_32 * 32
     n_groups = eff_in // group_size
 
-    if backend == "triton_bf16" and triton_is_usable(packed_codes):
-        lut_fp32 = cb.get_float_lut(packed_codes.device, torch.float32)
-        out = torch.empty((out_f, eff_in), device=packed_codes.device, dtype=dtype)
-        chunks_per_group = group_size // 32
-        block_chunks = 8
-        grid = (out_f, (n_chunks_32 + block_chunks - 1) // block_chunks)
-        _triton_unpack_e8_18b_kernel[grid](
+    if (
+        backend == "triton_bf16"
+        and triton_is_usable(packed_codes)
+        and group_size == 256
+        and (p_cols % 72) == 0
+        and dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return triton_unpack_e8_e2m1_bf16(
             packed_codes,
             weight_scale,
-            lut_fp32,
-            out,
-            out_f,
-            n_chunks_32,
-            chunks_per_group,
-            packed_codes.stride(0),
-            weight_scale.stride(0),
-            out.stride(0),
-            BLOCK_CHUNKS=block_chunks,
+            group_size=group_size,
+            dtype=dtype,
+            codebook=cb,
         )
-        return out
 
     if backend == "nvfp4_e2m1_direct":
         nibbles = unpack_to_e2m1_nibbles(packed_codes, codebook=cb)
@@ -1475,6 +2625,8 @@ class E8E2M1Linear(nn.Module):
         self.register_parameter("weight_lr_v", None)
         self.register_buffer("rht_signs", None, persistent=False)
         self.is_quantized: bool = False
+        # Non-persistent compact pre-swizzled FP8 scale cache: (data_ptr, version, device, compact_fp8_sw, alpha_w)
+        self._preswizzled_compact_cache: Optional[Tuple[int, int, torch.device, torch.Tensor, float]] = None
 
     def reset_parameters(self) -> None:
         return None
@@ -1526,6 +2678,7 @@ class E8E2M1Linear(nn.Module):
         else:
             self.register_buffer("rht_signs", None, persistent=False)
         self.is_quantized = True
+        self._preswizzled_compact_cache = None
 
     def _load_from_state_dict(
         self,
@@ -1576,6 +2729,7 @@ class E8E2M1Linear(nn.Module):
 
         # Dense spine layer path
         self.is_quantized = False
+        self._preswizzled_compact_cache = None
         self.weight_scale = None
         self.weight_lr_u = None
         self.weight_lr_v = None
@@ -1600,14 +2754,42 @@ class E8E2M1Linear(nn.Module):
             if k.startswith(prefix):
                 unexpected_keys.append(k)
 
-    def _resolve_backend(self, tensor: torch.Tensor) -> str:
+    def _resolve_backend(
+        self,
+        tensor: torch.Tensor,
+        *,
+        run_dtype: Optional[torch.dtype] = None,
+        for_dequantize: bool = False,
+    ) -> str:
         if self.unpack_backend == "auto":
-            if self.use_triton_if_available and triton_is_usable(tensor):
+            if (
+                not for_dequantize
+                and self.use_triton_if_available
+                and self.group_size == 256
+                and nvfp4_native_available(tensor.device)
+                and (run_dtype is None or run_dtype in (torch.bfloat16, torch.float16))
+            ):
+                return "nvfp4_e2m1_direct"
+            if self.use_triton_if_available and self.group_size == 256 and triton_is_usable(tensor):
                 return "triton_bf16"
             return "pytorch_bf16"
-        if self.unpack_backend == "triton_bf16" and not triton_is_usable(tensor):
+        if self.unpack_backend == "triton_bf16" and not (triton_is_usable(tensor) and self.group_size == 256):
             return "pytorch_bf16"
         return self.unpack_backend
+
+    def _get_preswizzled_compact_scales(self, w_scale: torch.Tensor) -> Tuple[torch.Tensor, float]:
+        """Return compact pre-swizzled `float8_e4m3fn` scales (cached only when resident on `w_scale.device`)."""
+        if self.weight_scale is not None and self.weight_scale.device == w_scale.device:
+            ptr = int(w_scale.data_ptr())
+            ver = int(getattr(w_scale, "_version", 0))
+            cached = self._preswizzled_compact_cache
+            if cached is not None and cached[0] == ptr and cached[1] == ver and cached[2] == w_scale.device:
+                return cached[3], cached[4]
+            compact_fp8_sw, alpha_w = pack_compact_preswizzled_fp8_scales(w_scale)
+            self._preswizzled_compact_cache = (ptr, ver, w_scale.device, compact_fp8_sw, alpha_w)
+            return compact_fp8_sw, alpha_w
+        # Transient offload (--lowvram): compute without retaining a lingering GPU cache tensor
+        return pack_compact_preswizzled_fp8_scales(w_scale)
 
     def _get_rht(self, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
         h_mat, default_signs = build_rht_matrix_and_signs(
@@ -1660,7 +2842,7 @@ class E8E2M1Linear(nn.Module):
         assert self.weight_scale is not None
         w_packed = self.weight.to(device=out_dev)
         w_scale = self.weight_scale.to(device=out_dev)
-        backend = self._resolve_backend(w_packed)
+        backend = self._resolve_backend(w_packed, run_dtype=out_dtype, for_dequantize=True)
         q_rot = unpack_e8_rotated_weight(
             w_packed,
             w_scale,
@@ -1705,16 +2887,47 @@ class E8E2M1Linear(nn.Module):
 
         # Fast unpatched path: rotate activations x (NEVER inverse-rotate W!)
         assert self.weight is not None and self.weight_scale is not None
-        eff_in, _ = packed_code_cols(self.in_features, group_size=self.group_size)
-        pad_in = eff_in - self.in_features
-        x_pad = F.pad(x, (0, pad_in), value=0.0) if pad_in > 0 else x
-        # Compute 256-wide orthogonal RHT in FP32 to avoid BF16/FP16 cancellation, then cast to run_dtype
-        h_mat, signs = self._get_rht(dev, torch.float32)
-        x_rot = apply_rht(x_pad.float(), h_mat, signs).to(dtype=run_dtype)
-
         w_packed = self.weight.to(device=dev)
         w_scale = self.weight_scale.to(device=dev)
-        backend = self._resolve_backend(w_packed)
+        backend = self._resolve_backend(w_packed, run_dtype=run_dtype)
+
+        # Native SM120 Blackwell Dual-Triton v2 W4A4 FP4 Tensor Core fast-path
+        # (fused Kronecker TC-WHT + 18b->E2M1 nibbles + torch._scaled_mm + dual-stream LR + fused epilogue)
+        if (
+            backend == "nvfp4_e2m1_direct"
+            and _NVFP4_E2M1_GEMM_HOOK is None
+            and self.group_size == 256
+            and nvfp4_native_available(dev)
+        ):
+            compact_fp8_sw, alpha_w = self._get_preswizzled_compact_scales(w_scale)
+            return forward_e8_e2m1_nvfp4_sm120_v2(
+                x,
+                w_packed,
+                compact_fp8_sw,
+                weight_lr_u=self.weight_lr_u,
+                weight_lr_v=self.weight_lr_v,
+                bias=bias,
+                rht_seed=self.rht_seed,
+                rht_signs=self.rht_signs,
+                group_size=self.group_size,
+                alpha_w=alpha_w,
+            )
+
+        # Compute activation-side RHT-256 (fused Triton on CUDA when available, exact PyTorch on CPU/older GPUs)
+        if (
+            backend in ("triton_bf16", "nvfp4_e2m1_direct")
+            and self.group_size == 256
+            and triton_is_usable(x)
+            and run_dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            x_rot = triton_rht256_activation(x, seed=self.rht_seed, signs=self.rht_signs, out_dtype=run_dtype)
+        else:
+            eff_in, _ = packed_code_cols(self.in_features, group_size=self.group_size)
+            pad_in = eff_in - self.in_features
+            x_pad = F.pad(x, (0, pad_in), value=0.0) if pad_in > 0 else x
+            # Compute 256-wide orthogonal RHT in FP32 to avoid BF16/FP16 cancellation, then cast to run_dtype
+            h_mat, signs = self._get_rht(dev, torch.float32)
+            x_rot = apply_rht(x_pad.float(), h_mat, signs).to(dtype=run_dtype)
 
         if backend == "nvfp4_e2m1_direct" and _NVFP4_E2M1_GEMM_HOOK is not None:
             nibbles = unpack_to_e2m1_nibbles(w_packed)
