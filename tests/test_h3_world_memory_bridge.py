@@ -461,6 +461,7 @@ def test_comfyui_node_registration_and_contracts():
         "MAINodes_PlatoReadR512Projector",
         "MAINodes_PlatoKeyVLV4Bridge",
         "MAINodes_Step4HolonomyGate",
+        "MAINodes_SnapWorldMemoryRecord",
     )
 
     for node_id in expected_nodes:
@@ -473,7 +474,7 @@ def test_comfyui_node_registration_and_contracts():
         assert hasattr(cls, cls.FUNCTION)
         assert len(cls.RETURN_TYPES) == len(cls.RETURN_NAMES)
 
-    # Also verify package-level __init__.py registers all 3 nodes cleanly
+    # Also verify package-level __init__.py registers all 4 nodes cleanly
     pkg_dir = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
         "comfyui_mainodes_pkg_check",
@@ -484,3 +485,354 @@ def test_comfyui_node_registration_and_contracts():
     # Check __init__.py lists our module in its loader tuple
     init_src = (pkg_dir / "__init__.py").read_text(encoding="utf-8")
     assert '"nodes_h3_world_memory_bridge"' in init_src
+
+
+# =============================================================================
+# 7. MAINodes_SnapWorldMemoryRecord: Atomic Round-Trip & Fail-Closed Tamper
+# =============================================================================
+
+class _DummyBrick:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _DummySlot:
+    def __init__(self, brick_name: str, has_latent: bool, ref_metadata: dict) -> None:
+        self.text_brick = _DummyBrick(brick_name)
+        self.visual_latent = {"samples": torch.zeros(1, 16, 1, 8, 8)} if has_latent else None
+        self.ref_metadata = ref_metadata
+
+
+class _DummySceneBank:
+    def __init__(self) -> None:
+        self.active_location_id = "room_a"
+        self.pinned_t0 = [_DummyBrick("world_kyoto_night"), _DummyBrick("cast_protagonist")]
+        self.locations_t1 = {
+            "room_a": _DummySlot("room_a_study", True, {"set": "Room A Study", "lighting": "brass desk lamp"})
+        }
+
+
+def test_snap_world_memory_record_atomic_roundtrip_and_versioning(tmp_path: Path):
+    pr_ckpt = _make_synthetic_platoread(tmp_path / "pr_rec.safetensors", d_in=32, rank=8, d_out=16)
+    pr_node = wm.MAINodes_PlatoReadR512Projector()
+    gate_node = wm.MAINodes_Step4HolonomyGate()
+    rec_node = wm.MAINodes_SnapWorldMemoryRecord()
+
+    x_s1 = torch.randn(10, 32, dtype=torch.bfloat16)
+    emb_s1, vit_s1, _ = pr_node.project(str(pr_ckpt), x_s1, heads="all", keep_loaded=False)
+    bank = _DummySceneBank()
+
+    # Save Shot 1 (v1) with snap_faces / snap_voice / snap_iris identity payloads
+    rec_dir = tmp_path / "snap_world"
+    face_payload = json.dumps({"arcface_cos": 0.74, "dino_char": 0.89})
+    voice_payload = json.dumps({"wavlm_cos": 0.94, "pitch_hz": 212.5})
+    iris_sha = "a" * 64
+
+    body_v1_json, ref_v1, hash_v1, ok_v1, path_v1 = rec_node.execute(
+        mode="save",
+        record_dir=str(rec_dir),
+        record_kind="set_snapshot",
+        record_id="room_a_study",
+        scene_bank=bank,
+        plato_read_emb=emb_s1,
+        vit_emb=vit_s1,
+        snap_faces_hash=face_payload,
+        snap_voice_hash=voice_payload,
+        snap_iris_hash=iris_sha,
+        shot_label="shot_1",
+        note="Shot 1 canonical world anchor",
+    )
+    assert ok_v1 is True
+    assert ref_v1 == "set_snapshot:room_a_study@1"
+    assert len(hash_v1) == 64
+    assert Path(path_v1).is_file()
+
+    body_v1 = json.loads(body_v1_json)
+    assert body_v1["schema"] == wm.SNAP_WORLD_MEMORY_SCHEMA
+    assert body_v1["compute_dtype"] == "bf16"
+    assert body_v1["fp16_forbidden"] is True
+    assert body_v1["scene_bank_ref"]["active_location_id"] == "room_a"
+    assert body_v1["scene_bank_ref"]["pinned_t0_names"] == ["world_kyoto_night", "cast_protagonist"]
+    assert body_v1["platoread_vit_summary"]["dtype"] == "bf16"
+    assert body_v1["platoread_vit_summary"]["shape"] == [10, 16]
+    assert body_v1["identity_hashes"]["snap_iris_sha256"] == iris_sha
+    assert len(body_v1["identity_hashes"]["snap_faces_sha256"]) == 64
+    assert len(body_v1["identity_hashes"]["snap_voice_sha256"]) == 64
+
+    # Idempotent save with identical body must stay at @1 (matching snap_world.py)
+    _, ref_dedup, hash_dedup, ok_dedup, _ = rec_node.execute(
+        mode="save",
+        record_dir=str(rec_dir),
+        record_kind="set_snapshot",
+        record_id="room_a_study",
+        scene_bank=bank,
+        plato_read_emb=emb_s1,
+        vit_emb=vit_s1,
+        snap_faces_hash=face_payload,
+        snap_voice_hash=voice_payload,
+        snap_iris_hash=iris_sha,
+        shot_label="shot_1",
+        note="duplicate save",
+    )
+    assert ok_dedup is True
+    assert ref_dedup == "set_snapshot:room_a_study@1"
+    assert hash_dedup == hash_v1
+
+    # Shot 2: append v2 with H3DynamicRoomBrick report + Step-4 Holonomy status
+    x_s2 = x_s1 + 0.01 * torch.randn_like(x_s1)
+    emb_s2, vit_s2, _ = pr_node.project(str(pr_ckpt), x_s2, heads="all", keep_loaded=False)
+    _, _, passed, hol_json = gate_node.evaluate(vit_s1, vit_s2, cos_dist_threshold=0.05)
+    assert passed is True
+
+    body_v2_json, ref_v2, hash_v2, ok_v2, _ = rec_node.execute(
+        mode="save",
+        record_dir=str(rec_dir),
+        record_kind="set_snapshot",
+        record_id="room_a_study",
+        scene_bank=bank,
+        room_brick_report="H3DynamicRoomBrick: wide_lock_free_subject ok",
+        plato_read_emb=emb_s2,
+        vit_emb=vit_s2,
+        holonomy_status_json=hol_json,
+        snap_faces_hash=face_payload,
+        snap_voice_hash=voice_payload,
+        snap_iris_hash=iris_sha,
+        shot_label="shot_2",
+        note="Shot 2 return verified",
+    )
+    assert ok_v2 is True
+    assert ref_v2 == "set_snapshot:room_a_study@2"
+    assert hash_v2 != hash_v1
+    assert json.loads(body_v2_json)["step4_holonomy"]["pass_gate"] is True
+
+    # Shot 3: load @1 explicitly and verify head (@2) cleanly
+    loaded_v1_json, loaded_ref_v1, loaded_hash_v1, loaded_ok_v1, _ = rec_node.execute(
+        mode="load",
+        record_dir=str(rec_dir),
+        record_kind="set_snapshot",
+        record_id="room_a_study",
+        version_n=1,
+    )
+    assert loaded_ok_v1 is True
+    assert loaded_ref_v1 == "set_snapshot:room_a_study@1"
+    assert loaded_hash_v1 == hash_v1
+    assert json.loads(loaded_v1_json)["shot_label"] == "shot_1"
+
+    _, ver_ref_head, ver_hash_head, ver_ok_head, _ = rec_node.execute(
+        mode="verify",
+        record_dir=str(rec_dir),
+        record_kind="set_snapshot",
+        record_id="room_a_study",
+        version_n=0,
+    )
+    assert ver_ok_head is True
+    assert ver_ref_head == "set_snapshot:room_a_study@2"
+    assert ver_hash_head == hash_v2
+
+
+def test_snap_world_memory_record_fails_closed_on_tamper_and_fp16(tmp_path: Path):
+    rec_node = wm.MAINodes_SnapWorldMemoryRecord()
+    rec_dir = tmp_path / "snap_tamper"
+    vit = torch.randn(6, 16, dtype=torch.bfloat16)
+
+    # FP16 vit_emb or compute_dtype must fail closed
+    with pytest.raises(ValueError, match="float16"):
+        rec_node.execute(
+            mode="save",
+            record_dir=str(rec_dir),
+            record_kind="set_snapshot",
+            record_id="room_fp16",
+            vit_emb=torch.randn(6, 16, dtype=torch.float16),
+        )
+    with pytest.raises(ValueError, match="FP16"):
+        rec_node.execute(
+            mode="save",
+            record_dir=str(rec_dir),
+            record_kind="set_snapshot",
+            record_id="room_fp16",
+            vit_emb=vit,
+            compute_dtype="fp16",
+        )
+
+    # Save valid v1
+    _, _, _, _, rec_path_str = rec_node.execute(
+        mode="save",
+        record_dir=str(rec_dir),
+        record_kind="set_snapshot",
+        record_id="room_tamper",
+        vit_emb=vit,
+        shot_label="shot_1",
+    )
+    rec_path = Path(rec_path_str)
+
+    # Tamper body field without updating hash -> load, verify, and subsequent save MUST fail closed
+    raw = json.loads(rec_path.read_text(encoding="utf-8"))
+    raw["versions"][0]["body"]["shot_label"] = "shot_999_tampered"
+    rec_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    for mode in ("load", "verify"):
+        with pytest.raises(ValueError, match="SHA-256 integrity mismatch"):
+            rec_node.execute(
+                mode=mode,
+                record_dir=str(rec_dir),
+                record_kind="set_snapshot",
+                record_id="room_tamper",
+            )
+    with pytest.raises(ValueError, match="SHA-256 integrity mismatch"):
+        rec_node.execute(
+            mode="save",
+            record_dir=str(rec_dir),
+            record_kind="set_snapshot",
+            record_id="room_tamper",
+            vit_emb=vit,
+            shot_label="shot_2",
+        )
+
+    # Even if an attacker recomputes the hash after setting compute_dtype='fp16', BF16 policy fails closed
+    raw["versions"][0]["body"]["compute_dtype"] = "fp16"
+    raw["versions"][0]["hash"] = wm.snap_world_canonical_digest(raw["versions"][0]["body"])
+    rec_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="FP16"):
+        rec_node.execute(
+            mode="verify",
+            record_dir=str(rec_dir),
+            record_kind="set_snapshot",
+            record_id="room_tamper",
+        )
+
+
+# =============================================================================
+# 8. Drag-and-Drop 3-Shot Workflow JSON & Companion README Validation
+# =============================================================================
+
+STOCK_COMFYUI_NODE_CONTRACTS = {
+    "UNETLoader": {"outputs": ("MODEL",)},
+    "CLIPLoader": {"outputs": ("CLIP",)},
+    "VAELoader": {"outputs": ("VAE",)},
+    "LoadLatent": {"outputs": ("LATENT",)},
+    "Note": {"outputs": ()},
+}
+
+
+def test_multishot_prior_scene_memory_workflow_json_contracts():
+    repo_root = Path(__file__).resolve().parent.parent
+    wf_path = repo_root / "examples" / "kvdeck_multishot_prior_scene_memory.json"
+    readme_path = repo_root / "examples" / "README_MULTISHOT_WORLD_MEMORY.md"
+    assert wf_path.is_file(), f"Missing workflow JSON: {wf_path}"
+    assert readme_path.is_file(), f"Missing companion README: {readme_path}"
+
+    readme_text = readme_path.read_text(encoding="utf-8")
+    assert "comfy_kitchen" in readme_text
+    assert "Alpha v0.4" in readme_text
+    assert "BF16" in readme_text
+
+    wf = json.loads(wf_path.read_text(encoding="utf-8"))
+    assert isinstance(wf.get("nodes"), list) and len(wf["nodes"]) >= 10
+    assert isinstance(wf.get("links"), list) and len(wf["links"]) >= 10
+
+    # Gather real registered ComfyUI-MAINodes classes (CPU-safe imports only)
+    import kvdeck_text_bricks as ktb
+
+    mainodes_registry = {}
+    mainodes_registry.update(ktb.NODE_CLASS_MAPPINGS)
+    mainodes_registry.update(wm.NODE_CLASS_MAPPINGS)
+
+    nodes_by_id = {}
+    seen_types = set()
+    for node in wf["nodes"]:
+        nid = node["id"]
+        assert nid not in nodes_by_id, f"Duplicate node id {nid}"
+        nodes_by_id[nid] = node
+        ntype = node["type"]
+        seen_types.add(ntype)
+
+        is_mainode = ntype in mainodes_registry
+        is_stock = ntype in STOCK_COMFYUI_NODE_CONTRACTS
+        assert is_mainode or is_stock, f"Unregistered node class_type={ntype!r} in workflow JSON"
+
+        if is_mainode:
+            cls = mainodes_registry[ntype]
+            spec = cls.INPUT_TYPES()
+            all_inputs = {}
+            all_inputs.update(spec.get("required", {}))
+            all_inputs.update(spec.get("optional", {}))
+
+            # Validate every declared input slot against real INPUT_TYPES
+            for inp in node.get("inputs", []):
+                iname = inp["name"]
+                itype = inp["type"]
+                assert iname in all_inputs, f"Node #{nid} ({ntype}) unknown input {iname!r}"
+                expected_type = all_inputs[iname][0]
+                if isinstance(expected_type, str):
+                    assert itype == expected_type, (
+                        f"Node #{nid} ({ntype}) input {iname!r} type {itype!r} != {expected_type!r}"
+                    )
+
+            # Validate every declared output slot against real RETURN_TYPES
+            outs = node.get("outputs", [])
+            assert len(outs) == len(cls.RETURN_TYPES), (
+                f"Node #{nid} ({ntype}) outputs len {len(outs)} != {len(cls.RETURN_TYPES)}"
+            )
+            for idx, (out, exp_t) in enumerate(zip(outs, cls.RETURN_TYPES)):
+                assert out["type"] == exp_t, (
+                    f"Node #{nid} ({ntype}) output[{idx}] type {out['type']!r} != {exp_t!r}"
+                )
+        else:
+            exp_outs = STOCK_COMFYUI_NODE_CONTRACTS[ntype]["outputs"]
+            outs = node.get("outputs", [])
+            assert len(outs) == len(exp_outs)
+            for out, exp_t in zip(outs, exp_outs):
+                assert out["type"] == exp_t
+
+    assert wf["last_node_id"] == max(nodes_by_id)
+
+    # Verify all links have valid endpoints, matching types, and zero dangling references
+    link_ids = set()
+    for link in wf["links"]:
+        lid, src_id, src_slot, dst_id, dst_slot, ltype = link
+        assert lid not in link_ids, f"Duplicate link id {lid}"
+        link_ids.add(lid)
+        assert src_id in nodes_by_id, f"Link {lid} references missing src node {src_id}"
+        assert dst_id in nodes_by_id, f"Link {lid} references missing dst node {dst_id}"
+
+        src_outs = nodes_by_id[src_id].get("outputs", [])
+        dst_inps = nodes_by_id[dst_id].get("inputs", [])
+        assert 0 <= src_slot < len(src_outs), f"Link {lid} invalid src_slot {src_slot}"
+        assert 0 <= dst_slot < len(dst_inps), f"Link {lid} invalid dst_slot {dst_slot}"
+
+        assert src_outs[src_slot]["type"] == ltype, (
+            f"Link {lid} type {ltype!r} != src output type {src_outs[src_slot]['type']!r}"
+        )
+        assert dst_inps[dst_slot]["type"] == ltype, (
+            f"Link {lid} type {ltype!r} != dst input type {dst_inps[dst_slot]['type']!r}"
+        )
+        assert lid in (src_outs[src_slot].get("links") or []), (
+            f"Link {lid} missing from src node #{src_id} output[{src_slot}].links"
+        )
+        assert dst_inps[dst_slot].get("link") == lid, (
+            f"Link {lid} mismatch on dst node #{dst_id} input[{dst_slot}].link"
+        )
+
+    assert wf["last_link_id"] == max(link_ids)
+
+    # Reverse check: no node input/output references a nonexistent link id
+    for nid, node in nodes_by_id.items():
+        for inp in node.get("inputs", []):
+            if inp.get("link") is not None:
+                assert inp["link"] in link_ids, f"Dangling input link {inp['link']} on node #{nid}"
+        for out in node.get("outputs", []):
+            for lid in out.get("links") or []:
+                assert lid in link_ids, f"Dangling output link {lid} on node #{nid}"
+
+    # Verify full 3-shot Arc 3 loop nodes are present
+    required_loop_nodes = {
+        "MAINodes_H3SceneBankStore",
+        "MAINodes_PlatoReadR512Projector",
+        "MAINodes_SnapWorldMemoryRecord",
+        "MAINodes_H3DynamicRoomBrick",
+        "MAINodes_PlatoKeyVLV4Bridge",
+        "MAINodes_Step4HolonomyGate",
+        "MAINodes_H3SurgicalRetake",
+    }
+    missing_loop = required_loop_nodes - seen_types
+    assert not missing_loop, f"Workflow missing required 3-shot loop nodes: {sorted(missing_loop)}"

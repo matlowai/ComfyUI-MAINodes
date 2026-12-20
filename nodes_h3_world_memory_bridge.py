@@ -28,10 +28,14 @@ Safety & Lifecycle Guarantees:
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import logging
+import os
 from pathlib import Path
+import re
 import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -124,6 +128,18 @@ PLATOKEY_V4_REQUIRED_KEYS: Tuple[str, ...] = (
 
 HOLONOMY_POOL_MODES: Tuple[str, ...] = ("mean", "tokenwise_mean")
 HOLONOMY_T219AA_AUROC_REF: float = 0.998724
+
+SNAP_WORLD_MEMORY_SCHEMA: str = "snap_world_h3_memory_record_v1"
+SNAP_WORLD_RECORD_KINDS: Tuple[str, ...] = (
+    "set_snapshot",
+    "location",
+    "cast",
+    "card",
+    "production",
+)
+SNAP_WORLD_RECORD_MODES: Tuple[str, ...] = ("save", "load", "verify")
+SNAP_WORLD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 FP16_MAX_VALUE: float = 65504.0
 H3_B30_OBSERVED_KAPPA: float = 2107.19
@@ -930,6 +946,387 @@ class MAINodes_Step4HolonomyGate:
 
 
 # =============================================================================
+# Snap World Memory Record Helpers (snap_world.py-compatible, CPU-only, Atomic)
+# =============================================================================
+
+def snap_world_canonical_digest(body: Dict[str, Any]) -> str:
+    """SHA-256 of canonical JSON body, bit-identical to `snap_world.digest(body)`."""
+    if not isinstance(body, dict):
+        raise TypeError(f"snap_world record body must be a dict, got {type(body).__name__}")
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_bf16_tensor_summary(tensor: torch.Tensor, name: str = "vit_emb") -> Dict[str, Any]:
+    """Summarize and SHA-256 hash a BF16/FP32 world-memory tensor (FP16 strictly forbidden)."""
+    ensure_no_fp16_tensor(tensor, name, allowed_ndims=(1, 2, 3))
+    with torch.no_grad():
+        t_bf16 = tensor.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        raw_bytes = t_bf16.view(torch.uint8).numpy().tobytes()
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        t_f32 = t_bf16.float()
+        return {
+            "sha256": sha256_hex,
+            "shape": [int(d) for d in t_bf16.shape],
+            "dtype": "bf16",
+            "numel": int(t_bf16.numel()),
+            "l2_norm": round(float(torch.linalg.norm(t_f32).item()), 6),
+            "mean_abs": round(float(t_f32.abs().mean().item()), 6),
+            "max_abs": round(float(t_f32.abs().max().item()), 6),
+        }
+
+
+def normalize_identity_hash(value: str, label: str = "identity") -> str:
+    """Normalize a snap_faces / snap_voice / snap_iris hash or JSON/text payload to SHA-256 hex."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise TypeError(f"{label} must be a str, got {type(value).__name__}")
+    s = value.strip()
+    if not s:
+        return ""
+    if _SHA256_HEX_RE.fullmatch(s):
+        return s.lower()
+    # Canonicalize if JSON so key ordering does not alter the digest.
+    try:
+        parsed = json.loads(s)
+        canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        canonical = s
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def extract_scene_bank_ref(
+    scene_bank: Any = None,
+    room_brick_report: str = "",
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Duck-typed extraction of KVDeckSceneBank + H3DynamicRoomBrick metadata (zero heavy imports)."""
+    bank_ref: Dict[str, Any] = {
+        "present": scene_bank is not None,
+        "active_location_id": None,
+        "pinned_t0_names": [],
+        "location_slots": [],
+    }
+    if scene_bank is not None:
+        active_loc = getattr(scene_bank, "active_location_id", None)
+        bank_ref["active_location_id"] = str(active_loc) if active_loc is not None else None
+        pinned_t0 = getattr(scene_bank, "pinned_t0", None) or []
+        bank_ref["pinned_t0_names"] = [
+            str(getattr(b, "name", getattr(b, "brick_name", f"t0_{idx}")))
+            for idx, b in enumerate(pinned_t0)
+        ]
+        locs = getattr(scene_bank, "locations_t1", None) or {}
+        if isinstance(locs, dict):
+            slot_entries: List[Dict[str, Any]] = []
+            for slot_name in sorted(locs.keys()):
+                slot = locs[slot_name]
+                brick = getattr(slot, "text_brick", None)
+                has_latent = getattr(slot, "visual_latent", None) is not None
+                ref_meta = getattr(slot, "ref_metadata", None) or {}
+                slot_entries.append(
+                    {
+                        "slot_name": str(slot_name),
+                        "brick_name": str(getattr(brick, "name", "")) if brick is not None else "",
+                        "has_visual_latent": bool(has_latent),
+                        "ref_metadata_sha256": (
+                            snap_world_canonical_digest(ref_meta)
+                            if isinstance(ref_meta, dict) and ref_meta
+                            else ""
+                        ),
+                    }
+                )
+            bank_ref["location_slots"] = slot_entries
+
+    room_ref: Dict[str, Any] = {
+        "present": bool(room_brick_report and room_brick_report.strip()),
+        "report_sha256": normalize_identity_hash(room_brick_report, "room_brick_report"),
+        "report_excerpt": room_brick_report.strip()[:240] if room_brick_report else "",
+    }
+    return bank_ref, room_ref
+
+
+def _validate_snap_world_record_id(record_kind: str, record_id: str) -> None:
+    if record_kind not in SNAP_WORLD_RECORD_KINDS:
+        raise ValueError(
+            f"Unsupported record_kind={record_kind!r}; expected one of {SNAP_WORLD_RECORD_KINDS}."
+        )
+    if not isinstance(record_id, str) or not SNAP_WORLD_ID_RE.fullmatch(record_id):
+        raise ValueError(
+            f"Invalid record_id={record_id!r}; must match {SNAP_WORLD_ID_RE.pattern!r}."
+        )
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def verify_snap_world_memory_record(
+    record: Dict[str, Any],
+    *,
+    version_n: int = 0,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Fail-closed SHA-256 + schema + BF16 verification of a versioned snap_world memory record.
+
+    Verifies every version in `record["versions"]` so silent tampering of any historical version
+    or the active head immediately raises `ValueError`.
+    Returns `(selected_version_entry, record)`.
+    """
+    if not isinstance(record, dict):
+        raise ValueError("snap_world memory record must be a JSON object.")
+    kind = record.get("kind")
+    rid = record.get("id")
+    _validate_snap_world_record_id(str(kind), str(rid))
+
+    versions = record.get("versions")
+    if not isinstance(versions, list) or not versions:
+        raise ValueError(f"snap_world record {kind}:{rid} has no versions.")
+
+    by_n: Dict[int, Dict[str, Any]] = {}
+    for v in versions:
+        if not isinstance(v, dict):
+            raise ValueError(f"snap_world record {kind}:{rid} contains non-dict version entry.")
+        vn = v.get("n")
+        vhash = v.get("hash")
+        vbody = v.get("body")
+        if not isinstance(vn, int) or vn <= 0:
+            raise ValueError(f"snap_world record {kind}:{rid} has invalid version number {vn!r}.")
+        if vn in by_n:
+            raise ValueError(f"snap_world record {kind}:{rid} has duplicate version number {vn}.")
+        if not isinstance(vhash, str) or not _SHA256_HEX_RE.fullmatch(vhash):
+            raise ValueError(f"snap_world record {kind}:{rid}@{vn} has invalid SHA-256 hash {vhash!r}.")
+        if not isinstance(vbody, dict):
+            raise ValueError(f"snap_world record {kind}:{rid}@{vn} body must be a JSON object.")
+
+        actual_hash = snap_world_canonical_digest(vbody)
+        if actual_hash != vhash.lower():
+            raise ValueError(
+                f"SHA-256 integrity mismatch on {kind}:{rid}@{vn}: "
+                f"expected {vhash.lower()}, computed {actual_hash} (tamper detected)."
+            )
+
+        schema = vbody.get("schema")
+        if schema != SNAP_WORLD_MEMORY_SCHEMA:
+            raise ValueError(
+                f"Invalid snap_world memory schema on {kind}:{rid}@{vn}: "
+                f"got {schema!r}, expected {SNAP_WORLD_MEMORY_SCHEMA!r}."
+            )
+        cdtype = str(vbody.get("compute_dtype", "")).strip().lower()
+        ensure_bf16_compute_dtype(cdtype)
+        if vbody.get("fp16_forbidden") is not True:
+            raise ValueError(
+                f"snap_world record {kind}:{rid}@{vn} missing mandatory fp16_forbidden=True metadata."
+            )
+        by_n[vn] = v
+
+    target_n = int(version_n) if int(version_n) > 0 else int(record.get("head", 0))
+    if target_n not in by_n:
+        raise ValueError(
+            f"snap_world record {kind}:{rid} has no version {target_n} (available: {sorted(by_n)})."
+        )
+    return by_n[target_n], record
+
+
+# =============================================================================
+# ComfyUI Node 4: MAINodes_SnapWorldMemoryRecord
+# =============================================================================
+
+class MAINodes_SnapWorldMemoryRecord:
+    """Atomic, versioned snap_world JSON record binding Shot-1 scene/world/identity memory.
+
+    Zero-GPU, CPU-only node that bridges `KVDeckSceneBank` / `H3DynamicRoomBrick` +
+    `PlatoRead r=512` `vit_emb` summary hash + `Step-4 Holonomy` gate status +
+    `snap_faces` / `snap_voice` / `snap_iris` identity hashes into a `snap_world.py`-compatible
+    versioned JSON record, and reloads/verifies it fail-closed for Shot 2 & Shot 3.
+    """
+
+    CATEGORY = CATEGORY_WORLD_MEMORY
+    FUNCTION = "execute"
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "BOOLEAN", "STRING")
+    RETURN_NAMES = ("record_json", "record_ref", "version_hash", "verified_ok", "record_path")
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "mode": (list(SNAP_WORLD_RECORD_MODES), {"default": "save"}),
+                "record_dir": ("STRING", {"default": "snap/world_memory", "multiline": False}),
+                "record_kind": (list(SNAP_WORLD_RECORD_KINDS), {"default": "set_snapshot"}),
+                "record_id": ("STRING", {"default": "scene_room_a", "multiline": False}),
+            },
+            "optional": {
+                "scene_bank": ("KVDECK_SCENE_BANK",),
+                "room_brick_report": ("STRING", {"default": "", "multiline": True}),
+                "plato_read_emb": ("PLATO_READ_EMB",),
+                "vit_emb": ("TENSOR",),
+                "holonomy_status_json": ("STRING", {"default": "", "multiline": True}),
+                "snap_faces_hash": ("STRING", {"default": "", "multiline": False}),
+                "snap_voice_hash": ("STRING", {"default": "", "multiline": False}),
+                "snap_iris_hash": ("STRING", {"default": "", "multiline": False}),
+                "shot_label": ("STRING", {"default": "shot_1", "multiline": False}),
+                "note": ("STRING", {"default": "", "multiline": False}),
+                "version_n": ("INT", {"default": 0, "min": 0, "max": 100000, "step": 1}),
+                "compute_dtype": (["bf16"], {"default": "bf16"}),
+            },
+        }
+
+    def execute(
+        self,
+        mode: str,
+        record_dir: str,
+        record_kind: str,
+        record_id: str,
+        scene_bank: Any = None,
+        room_brick_report: str = "",
+        plato_read_emb: Optional[Dict[str, Any]] = None,
+        vit_emb: Optional[torch.Tensor] = None,
+        holonomy_status_json: str = "",
+        snap_faces_hash: str = "",
+        snap_voice_hash: str = "",
+        snap_iris_hash: str = "",
+        shot_label: str = "shot_1",
+        note: str = "",
+        version_n: int = 0,
+        compute_dtype: str = "bf16",
+    ) -> Tuple[str, str, str, bool, str]:
+        ensure_bf16_compute_dtype(compute_dtype)
+        if mode not in SNAP_WORLD_RECORD_MODES:
+            raise ValueError(f"Unsupported mode={mode!r}; expected one of {SNAP_WORLD_RECORD_MODES}.")
+        _validate_snap_world_record_id(record_kind, record_id)
+
+        base_dir = Path(record_dir)
+        record_path = base_dir / record_kind / f"{record_id}.json"
+
+        if mode in ("load", "verify"):
+            if not record_path.is_file():
+                raise FileNotFoundError(
+                    f"snap_world memory record not found: {record_path} ({record_kind}:{record_id})."
+                )
+            with open(record_path, "r", encoding="utf-8") as f:
+                raw_record = json.load(f)
+            selected_ver, verified_rec = verify_snap_world_memory_record(raw_record, version_n=version_n)
+            ref = f"{verified_rec['kind']}:{verified_rec['id']}@{selected_ver['n']}"
+            return (
+                json.dumps(selected_ver["body"], sort_keys=True),
+                ref,
+                selected_ver["hash"],
+                True,
+                str(record_path),
+            )
+
+        # mode == "save": build canonical BF16-only body and append version atomically
+        scene_bank_ref, room_brick_ref = extract_scene_bank_ref(scene_bank, room_brick_report)
+
+        # Resolve vit_emb from explicit tensor or PLATO_READ_EMB dict
+        vit_tensor = vit_emb
+        platoread_meta: Dict[str, Any] = {}
+        if isinstance(plato_read_emb, dict):
+            if vit_tensor is None and isinstance(plato_read_emb.get("vit_emb"), torch.Tensor):
+                vit_tensor = plato_read_emb["vit_emb"]
+            platoread_meta = {
+                "schema": str(plato_read_emb.get("schema", "")),
+                "rank": int(plato_read_emb.get("rank", 0)) if plato_read_emb.get("rank") is not None else 0,
+                "selected_heads": list(plato_read_emb.get("selected_heads", [])),
+                "dtype": str(plato_read_emb.get("dtype", "bf16")),
+            }
+            if platoread_meta["dtype"].lower() in ("fp16", "float16", "f16", "half"):
+                raise ValueError("PLATO_READ_EMB declares forbidden FP16 dtype; native BF16 is required.")
+
+        vit_summary: Optional[Dict[str, Any]] = None
+        if vit_tensor is not None:
+            vit_summary = compute_bf16_tensor_summary(vit_tensor, name="vit_emb")
+
+        holonomy_obj: Optional[Dict[str, Any]] = None
+        if holonomy_status_json and holonomy_status_json.strip():
+            parsed_hol = json.loads(holonomy_status_json)
+            if not isinstance(parsed_hol, dict):
+                raise ValueError("holonomy_status_json must decode to a JSON object.")
+            holonomy_obj = parsed_hol
+
+        identity_hashes = {
+            "snap_faces_sha256": normalize_identity_hash(snap_faces_hash, "snap_faces_hash"),
+            "snap_voice_sha256": normalize_identity_hash(snap_voice_hash, "snap_voice_hash"),
+            "snap_iris_sha256": normalize_identity_hash(snap_iris_hash, "snap_iris_hash"),
+        }
+
+        body: Dict[str, Any] = {
+            "schema": SNAP_WORLD_MEMORY_SCHEMA,
+            "compute_dtype": "bf16",
+            "fp16_forbidden": True,
+            "shot_label": str(shot_label or "shot_1"),
+            "scene_bank_ref": scene_bank_ref,
+            "room_brick_ref": room_brick_ref,
+            "platoread_meta": platoread_meta,
+            "platoread_vit_summary": vit_summary,
+            "step4_holonomy": holonomy_obj,
+            "identity_hashes": identity_hashes,
+        }
+        body_hash = snap_world_canonical_digest(body)
+        now_ms = int(time.time() * 1000)
+
+        if record_path.is_file():
+            with open(record_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            # Fail-closed verification of existing file before appending a new version
+            head_ver, record = verify_snap_world_memory_record(existing, version_n=0)
+            if head_ver["hash"] == body_hash:
+                ref = f"{record['kind']}:{record['id']}@{head_ver['n']}"
+                return (
+                    json.dumps(head_ver["body"], sort_keys=True),
+                    ref,
+                    head_ver["hash"],
+                    True,
+                    str(record_path),
+                )
+            next_n = max(v["n"] for v in record["versions"]) + 1
+        else:
+            record = {
+                "id": record_id,
+                "kind": record_kind,
+                "created": now_ms,
+                "by": "mainodes_h3_world_memory",
+                "head": 0,
+                "archived": None,
+                "versions": [],
+            }
+            next_n = 1
+
+        new_ver = {
+            "n": next_n,
+            "hash": body_hash,
+            "at": now_ms,
+            "by": "mainodes_h3_world_memory",
+            "note": str(note or ""),
+            "body": body,
+        }
+        record["versions"].append(new_ver)
+        record["head"] = next_n
+        record["updated"] = now_ms
+        _atomic_write_json(record_path, record)
+
+        ref = f"{record['kind']}:{record['id']}@{next_n}"
+        return (
+            json.dumps(body, sort_keys=True),
+            ref,
+            body_hash,
+            True,
+            str(record_path),
+        )
+
+
+# =============================================================================
 # ComfyUI Registration Mappings
 # =============================================================================
 
@@ -937,10 +1334,12 @@ NODE_CLASS_MAPPINGS: Dict[str, type] = {
     "MAINodes_PlatoReadR512Projector": MAINodes_PlatoReadR512Projector,
     "MAINodes_PlatoKeyVLV4Bridge": MAINodes_PlatoKeyVLV4Bridge,
     "MAINodes_Step4HolonomyGate": MAINodes_Step4HolonomyGate,
+    "MAINodes_SnapWorldMemoryRecord": MAINodes_SnapWorldMemoryRecord,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
     "MAINodes_PlatoReadR512Projector": "MAINodes PlatoRead r=512 Projector (H3 World Memory)",
     "MAINodes_PlatoKeyVLV4Bridge": "MAINodes PlatoKey-VL v4 Bridge (H3 World Memory)",
     "MAINodes_Step4HolonomyGate": "MAINodes Step-4 Holonomy Gate (H3 World Memory)",
+    "MAINodes_SnapWorldMemoryRecord": "MAINodes Snap World Memory Record (H3 World Memory)",
 }
