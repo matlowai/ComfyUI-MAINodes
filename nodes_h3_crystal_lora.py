@@ -221,6 +221,8 @@ def load_h3_alpha_v03_checkpoint(
     preunpack_fp4: str | bool = "auto",
     use_kconcat_nvfp4: bool = True,
     w4a8_n_strip: int = v03ops.DEFAULT_W4A8_N_STRIP,
+    int8_w8a8_n_strip: Optional[int] = v03ops.DEFAULT_INT8_W8A8_N_STRIP,
+    audio_w4a8_split: bool = False,
 ) -> Any:
     """Load an `8.25 GB` Alpha v0.3 `.safetensors` checkpoint into a ComfyUI `ModelPatcher`."""
     if compute_dtype not in _DTYPE_MAP:
@@ -274,17 +276,24 @@ def load_h3_alpha_v03_checkpoint(
         preunpack_fp4=preunpack_fp4,
         use_kconcat_nvfp4=use_kconcat_nvfp4,
         w4a8_n_strip=w4a8_n_strip,
+        int8_w8a8_n_strip=int8_w8a8_n_strip,
+        audio_w4a8_split=bool(audio_w4a8_split),
     )
 
     model_options: Dict[str, Any] = {
         "custom_operations": ops_cls,
         "dtype": torch_dtype,
     }
-    model_patcher = comfy.sd.load_diffusion_model_state_dict(
-        sd,
-        model_options=model_options,
-        metadata=metadata,
-    )
+    try:
+        model_patcher = comfy.sd.load_diffusion_model_state_dict(
+            sd,
+            model_options=model_options,
+            metadata=metadata,
+        )
+    finally:
+        # Immediately release caller `sd` references to eliminate 2x host-RAM spikes on 16 GB PCs.
+        sd.clear()
+        del sd
     if model_patcher is None:
         raise RuntimeError(f"ComfyUI could not detect diffusion model architecture for {path.name!r}.")
 
@@ -336,6 +345,7 @@ class MAINodes_H3AlphaV03Loader:
                 "early_sigma_steps": ("INT", {"default": 4, "min": 0, "max": 20, "step": 1}),
                 "early_sigma_cutoff": ("FLOAT", {"default": 0.965, "min": 0.0, "max": 1.0, "step": 0.005}),
                 "verify_crystal_integrity": ("BOOLEAN", {"default": False}),
+                "audio_w4a8_split": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -348,6 +358,7 @@ class MAINodes_H3AlphaV03Loader:
         early_sigma_steps: int = 4,
         early_sigma_cutoff: float = 0.965,
         verify_crystal_integrity: bool = False,
+        audio_w4a8_split: bool = False,
     ) -> Tuple[Any]:
         ckpt_path = _resolve_diffusion_path(unet_name)
         model_patcher = load_h3_alpha_v03_checkpoint(
@@ -358,6 +369,7 @@ class MAINodes_H3AlphaV03Loader:
             early_sigma_steps=early_sigma_steps,
             early_sigma_cutoff=early_sigma_cutoff,
             verify_crystal_integrity=verify_crystal_integrity,
+            audio_w4a8_split=audio_w4a8_split,
         )
         return (model_patcher,)
 

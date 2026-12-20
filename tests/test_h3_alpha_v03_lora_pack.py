@@ -2167,5 +2167,236 @@ def test_preunpack_auto_recovers_after_lowvram_probe_and_w4a8_rank96_slab_parity
     assert torch.equal(y_slab, y_full)
 
 
+# =============================================================================
+# Test 19: Table 219j `forward_int8_w8a8_safe` L2-Slab Parity & `<= 8.5 GiB` Auto-Drop
+# =============================================================================
+
+def test_int8_w8a8_l2_slab_bit_exact_parity_and_lowvram_auto_drop() -> None:
+    """Verify (1) `_choose_int8_strip_n` resolves `3584` on >= 12 GiB GPUs and auto-drops to `1792`
+    when device total VRAM <= 8.5 GiB, and (2) `forward_int8_w8a8_safe` slabbing (`n_strip=3584`,
+    `1792`, `128`, `64`) is 100% bit-exact (`torch.equal == True`, `max_abs_err == 0.0`) vs un-slabbed
+    (`n_strip=None`) across both RHT-INT8 and ConvRot double-RHT-INT8 and edge-case batch sizes `M`."""
+    fake_cuda = torch.device("cuda", 0)
+    orig_total_fn = v03ops._get_cuda_total_memory_bytes
+    try:
+        # 6 GiB & 8 GiB consumer GPUs -> auto-drop 3584 -> 1792!
+        for vram_gib in (6.0, 8.0, 8.5):
+            v03ops._get_cuda_total_memory_bytes = lambda _d, g=vram_gib: int(g * (1024 ** 3))
+            assert v03ops._choose_int8_strip_n(28672, 3584, device=fake_cuda) == 1792
+            assert v03ops._choose_int8_strip_n(21504, 3584, device=fake_cuda) == 1792
+            assert v03ops._choose_int8_strip_n(5376, 3584, device=fake_cuda) == 1792
+        # 12 GiB / 32 GiB / 96 GiB GPUs -> stay at 3584!
+        for vram_gib in (12.0, 32.0, 96.0):
+            v03ops._get_cuda_total_memory_bytes = lambda _d, g=vram_gib: int(g * (1024 ** 3))
+            assert v03ops._choose_int8_strip_n(28672, 3584, device=fake_cuda) == 3584
+            assert v03ops._choose_int8_strip_n(21504, 3584, device=fake_cuda) == 3584
+            assert v03ops._choose_int8_strip_n(5376, 3584, device=fake_cuda) == 3584
+        # Explicit n_strip=None disables slabbing!
+        assert v03ops._choose_int8_strip_n(28672, None, device=fake_cuda) == 28672
+    finally:
+        v03ops._get_cuda_total_memory_bytes = orig_total_fn
+
+    # Bit-exact parity on CPU across RHT-INT8 & ConvRot double-RHT-INT8 and edge-case M
+    gen = torch.Generator().manual_seed(21910)
+    k_in = 256
+    for n_out, convrot in ((512, False), (256, True)):
+        w_bf16 = (torch.randn((n_out, k_in), generator=gen, dtype=torch.float32) * 0.04).to(torch.bfloat16)
+        w_rot = (
+            v03ops.convrot_weight_forward_ref(w_bf16.float())
+            if convrot
+            else v03ops.rht256_rows_ref(w_bf16.float(), inverse=False)
+        )
+        w_i8, s_w = v03ops.quantize_rowwise_int8(w_rot, use_triton=False)
+
+        for m_rows in (1, 7, 15, 16, 17, 37):
+            x2d = (torch.randn((m_rows, k_in), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+            y_ref = v03ops.forward_int8_w8a8_safe(
+                x2d, w_i8, s_w, n_strip=None, do_rht_in=True, do_rht_out_inv=convrot, use_triton=False
+            )
+            for strip_w in (3584, 1792, 128, 64):
+                y_sl = v03ops.forward_int8_w8a8_safe(
+                    x2d, w_i8, s_w, n_strip=strip_w, do_rht_in=True, do_rht_out_inv=convrot, use_triton=False
+                )
+                assert torch.equal(y_sl, y_ref), (
+                    f"INT8 slab mismatch (convrot={convrot}, M={m_rows}, n_strip={strip_w}): "
+                    f"max_err={(y_sl.float() - y_ref.float()).abs().max().item()}"
+                )
+
+
+# =============================================================================
+# Test 20: Table 219j `16 GB` PC Loader Bombs #1, #2, #3 (`0 B` Init + Zero-Clone `_pop` + `sd.clear`)
+# =============================================================================
+
+def test_16gb_pc_loader_zero_byte_init_and_zero_clone_pop_assign_false(tmp_path: Path) -> None:
+    """Verify ALL 3 Table 219j `16 GB` PC host-RAM loader fixes:
+      1. `AlphaV03CrystalLinear.__init__` allocates **0 bytes** on CPU across all 200 full-size
+         MiniMax-H3 DiT linears (eliminating the `+35.89 GiB` Windows VirtualAlloc commit bomb)
+         while preserving `dtype`, `in_features`, `out_features`, and `.to('cpu')` compatibility!
+      2. `_load_from_state_dict._pop()` preserves exact `data_ptr()` with ZERO `.clone()` when
+         `assign=False` across `lambda16`, `lambda16_head_patch`, `corotated_int8`, and `dense`!
+      3. `load_h3_alpha_v03_checkpoint` clears `sd.clear(); del sd` immediately after
+         `load_diffusion_model_state_dict` so zero caller references survive.
+    """
+    # 1. Zero-byte init across 200 full-scale MiniMax-H3 DiT linears (50 blocks x 4 linears!)
+    h3_shapes = [(5376, 21504), (7168, 5376), (5376, 28672), (14336, 5376)] * 50
+    total_init_bytes = 0
+    for in_f, out_f in h3_shapes:
+        lin = v03ops.AlphaV03CrystalLinear(in_f, out_f, bias=True, dtype=torch.bfloat16)
+        assert lin.weight is not None and lin.weight.numel() == 0 and lin.weight.nbytes == 0
+        assert lin.weight.dtype == torch.bfloat16
+        assert lin.bias is not None and lin.bias.numel() == 0 and lin.bias.nbytes == 0
+        assert lin.in_features == in_f and lin.out_features == out_f
+        total_init_bytes += lin.weight.nbytes + lin.bias.nbytes
+    assert total_init_bytes == 0
+
+    # Verify `.to("cpu")` works cleanly on freshly initialized module (no meta-tensor crash!)
+    lin_check = v03ops.AlphaV03CrystalLinear(5376, 28672, bias=True, dtype=torch.bfloat16)
+    lin_check.to("cpu")
+    assert lin_check.weight is not None and lin_check.weight.nbytes == 0
+
+    # Explicit `device="meta"` preserves full shape with 0 bytes
+    lin_meta = v03ops.AlphaV03CrystalLinear(5376, 28672, bias=True, device="meta", dtype=torch.bfloat16)
+    assert lin_meta.weight is not None and lin_meta.weight.device.type == "meta"
+    assert tuple(lin_meta.weight.shape) == (28672, 5376)
+
+    # 2. Zero-clone `_pop()` preserves exact `data_ptr()` even when `assign=False` (default PyTorch!)
+    sd, meta = _build_synthetic_alpha_v03_state_dict_and_meta()
+    orig_ptrs = {k: int(v.data_ptr()) for k, v in sd.items()}
+    ops_cls = v03ops.make_alpha_v03_ops(
+        compute_dtype=torch.bfloat16,
+        runtime_mode="balanced_w4a8_early_sigma",
+        use_triton_if_available=False,
+        bits=int(meta["bits_per_16d"]),
+        algo=str(meta["unpacker_algo"]),
+        group_size=int(meta["group_size"]),
+        rht_seed_in=int(meta["rht_seed_in"]),
+        rht_seed_out=int(meta["rht_seed_out"]),
+        full_int8_modes=json.loads(meta["full_int8_layers_json"]),
+        qkv_head_patches=json.loads(meta["qkv_head_patches_json"]),
+        out_head_patches=json.loads(meta["out_head_patches_json"]),
+    )
+    dit = _SyntheticAlphaV03DiT(ops_cls)
+    # Explicitly invoke PyTorch `load_state_dict(..., assign=False)`!
+    sd_for_load = dict(sd)
+    incomp = dit.load_state_dict(sd_for_load, strict=True, assign=False)
+    assert not incomp.missing_keys and not incomp.unexpected_keys
+
+    # Check exact `data_ptr()` preservation across ALL 4 crystal kinds!
+    qkv0 = dit.blocks["0"].attn.qkv_proj  # lambda16_head_patch
+    assert qkv0.weight is not None and int(qkv0.weight.data_ptr()) == orig_ptrs["blocks.0.attn.qkv_proj.weight"]
+    assert qkv0.weight_scale is not None and int(qkv0.weight_scale.data_ptr()) == orig_ptrs["blocks.0.attn.qkv_proj.weight_scale"]
+    assert qkv0.head_patch_w_i8 is not None and int(qkv0.head_patch_w_i8.data_ptr()) == orig_ptrs["blocks.0.attn.qkv_proj.head_patch_w_i8"]
+
+    fc1_25 = dit.blocks["25"].mlp.fc1  # lambda16
+    assert fc1_25.weight is not None and int(fc1_25.weight.data_ptr()) == orig_ptrs["blocks.25.mlp.fc1.weight"]
+    assert fc1_25.weight_lr_u is not None and int(fc1_25.weight_lr_u.data_ptr()) == orig_ptrs["blocks.25.mlp.fc1.weight_lr_u"]
+
+    qkv48 = dit.blocks["48"].attn.qkv_proj  # corotated_int8
+    assert qkv48.weight is not None and int(qkv48.weight.data_ptr()) == orig_ptrs["blocks.48.attn.qkv_proj.weight_i8"]
+    assert qkv48.weight_scale is not None and int(qkv48.weight_scale.data_ptr()) == orig_ptrs["blocks.48.attn.qkv_proj.weight_scale_i8"]
+
+    dense_fc1 = dit.token_refiner.blocks["0"].mlp.fc1  # dense
+    assert dense_fc1.weight is not None and int(dense_fc1.weight.data_ptr()) == orig_ptrs["token_refiner.blocks.0.mlp.fc1.weight"]
+
+    # Non-contiguous tensor is safely materialized contiguous when popped
+    lin_nc = v03ops.AlphaV03CrystalLinear(32, 16, bias=False)
+    w_nc = torch.randn((32, 16), dtype=torch.bfloat16).t()
+    assert not w_nc.is_contiguous()
+    lin_nc.load_state_dict({"weight": w_nc}, strict=True, assign=False)
+    assert lin_nc.weight is not None and lin_nc.weight.is_contiguous()
+    assert torch.equal(lin_nc.weight, w_nc)
+
+    # 3. `load_h3_alpha_v03_checkpoint` clears `sd` immediately after `load_diffusion_model_state_dict`!
+    import types
+
+    ckpt_p = tmp_path / "mini_clear_sd.safetensors"
+    save_file(sd, str(ckpt_p), metadata=meta)
+    captured_sd_refs: List[Dict[str, torch.Tensor]] = []
+
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy_sd = types.ModuleType("comfy.sd")
+    fake_comfy_ops = types.ModuleType("comfy.ops")
+
+    def _fake_load_diff(in_sd, model_options=None, metadata=None):
+        captured_sd_refs.append(in_sd)
+        w_mod = _MockComfyModelWrapper(dit)
+        return _MockComfyModelPatcher(w_mod, torch.device("cpu"), torch.device("cpu"))
+
+    fake_comfy_sd.load_diffusion_model_state_dict = _fake_load_diff  # type: ignore[attr-defined]
+    fake_comfy_ops.disable_weight_init = object  # type: ignore[attr-defined]
+    fake_comfy.sd = fake_comfy_sd  # type: ignore[attr-defined]
+    fake_comfy.ops = fake_comfy_ops  # type: ignore[attr-defined]
+
+    orig_comfy = sys.modules.get("comfy")
+    orig_comfy_sd = sys.modules.get("comfy.sd")
+    orig_comfy_ops = sys.modules.get("comfy.ops")
+    try:
+        sys.modules["comfy"] = fake_comfy
+        sys.modules["comfy.sd"] = fake_comfy_sd
+        sys.modules["comfy.ops"] = fake_comfy_ops
+        mp_loaded = nodes_mod.load_h3_alpha_v03_checkpoint(ckpt_p, use_triton_if_available=False)
+        assert mp_loaded is not None
+        assert len(captured_sd_refs) == 1
+        assert len(captured_sd_refs[0]) == 0, "Expected load_h3_alpha_v03_checkpoint to call sd.clear()!"
+    finally:
+        for mod_name, orig_mod in (("comfy", orig_comfy), ("comfy.sd", orig_comfy_sd), ("comfy.ops", orig_comfy_ops)):
+            if orig_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = orig_mod
+
+
+# =============================================================================
+# Test 21: Optional `Alpha v0.4` In-Place `Aud=W4A8 / Vid=W4A4` Modality-Split Hook
+# =============================================================================
+
+def test_optional_alpha_v04_modality_split_hook_and_widget_order_compat() -> None:
+    """Verify (1) `MAINodes_H3AlphaV03Loader.INPUT_TYPES()` preserves the exact 7-widget order of
+    `workflow_alpha_v03_crystal.json` with `audio_w4a8_split` appended as optional default=False,
+    and (2) `forward_modality_split_inplace` & `audio_w4a8_split=True` match pure `fast` on
+    non-audio tokens and pure `w4a8` on the audio slice `[a0:a1]` with zero tier leakage."""
+    inp = nodes_mod.MAINodes_H3AlphaV03Loader.INPUT_TYPES()
+    req_keys = list(inp["required"].keys())
+    opt_keys = list(inp["optional"].keys())
+    assert req_keys == ["unet_name", "runtime_mode", "compute_dtype", "use_triton_if_available"]
+    assert opt_keys[:3] == ["early_sigma_steps", "early_sigma_cutoff", "verify_crystal_integrity"]
+    assert opt_keys[3] == "audio_w4a8_split"
+    assert inp["optional"]["audio_w4a8_split"][1]["default"] is False
+
+    dit, _meta = _build_loaded_synthetic_dit(runtime_mode="fast_w4a4_w8a8")
+    fc1 = dit.blocks["25"].mlp.fc1
+    assert fc1.audio_w4a8_split is False
+
+    gen = torch.Generator().manual_seed(21911)
+    x = torch.randn((1, 20, SYNTH_HIDDEN), generator=gen, dtype=torch.bfloat16) * 0.5
+    a0, a1 = 4, 10  # [text(0:4) | audio(4:10) | video(10:20)]
+
+    with torch.no_grad():
+        fc1.set_precision_tier("fast")
+        y_fast = fc1(x).clone()
+        fc1.set_precision_tier("w4a8")
+        y_w4a8_aud = fc1(x[:, a0:a1, :]).clone()
+
+        # 1. Explicit helper `forward_modality_split_inplace`
+        fc1.set_precision_tier("fast")
+        y_split_fn = v03ops.forward_modality_split_inplace(fc1, x, (a0, a1), base_tier="fast", audio_tier="w4a8")
+        assert fc1.active_precision_tier == "fast"
+        assert torch.equal(y_split_fn[:, :a0, :], y_fast[:, :a0, :])
+        assert torch.equal(y_split_fn[:, a0:a1, :], y_w4a8_aud)
+        assert torch.equal(y_split_fn[:, a1:, :], y_fast[:, a1:, :])
+
+        # 2. Automatic forward hook via `set_model_audio_token_slice(..., enable_split=True)`
+        n_cfg = v03ops.set_model_audio_token_slice(dit, (a0, a1), enable_split=True)
+        assert n_cfg > 0
+        y_split_auto = fc1(x)
+        assert fc1.active_precision_tier == "fast"
+        assert torch.equal(y_split_auto, y_split_fn)
+
+        # Disabling restores pure `fast` behavior
+        v03ops.set_model_audio_token_slice(dit, None, enable_split=False)
+        assert torch.equal(fc1(x), y_fast)
+
+
+
 
 

@@ -472,6 +472,9 @@ def get_bw16_subblock4x4_tables_gpu(bits: int, device: torch.device | str) -> BW
 
 
 DEFAULT_W4A8_N_STRIP: int = 3584
+DEFAULT_INT8_W8A8_N_STRIP: int = 3584
+LOWVRAM_INT8_W8A8_N_STRIP: int = 1792
+LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB: float = 8.5
 DEFAULT_W4A8_MAX_SLAB_BYTES: int = 24 * 1024 * 1024
 DEFAULT_PREUNPACK_AUTO_FREE_GB: float = 20.0
 DEFAULT_PREUNPACK_MIN_HEADROOM_GB: float = 6.0
@@ -1066,6 +1069,47 @@ if _TRITON_AVAILABLE:
         sw = tl.load(sw_ptr + rn, mask=rn < n, other=0.0).to(tl.float32)
         y = acc * (sx[:, None] * sw[None, :])
         tl.store(out_bf16_ptr + rm[:, None] * stride_om + rn[None, :], y.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _triton_i32_rowcol_rescale_bf16_slice_evict_kernel(
+        in_i32_ptr,
+        sx_ptr,
+        sw_ptr,
+        out_bf16_ptr,
+        m,
+        n_strip,
+        col_offset,
+        stride_im,
+        stride_om,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Bit-exact streaming `evict_first` slab epilogue:
+        `out_bf16[:, col_offset : col_offset + n_strip] = (in_i32 * (sx[:, None] * sw[None, :])).to(bf16)`.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = rm < m
+        n_mask = rn < n_strip
+        mask = m_mask[:, None] & n_mask[None, :]
+
+        acc = tl.load(
+            in_i32_ptr + rm[:, None] * stride_im + rn[None, :],
+            mask=mask,
+            other=0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        sx = tl.load(sx_ptr + rm, mask=m_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        sw = tl.load(sw_ptr + col_offset + rn, mask=n_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+        y = acc * (sx[:, None] * sw[None, :])
+        tl.store(
+            out_bf16_ptr + rm[:, None] * stride_om + (col_offset + rn)[None, :],
+            y.to(tl.bfloat16),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
 
     @triton.jit
     def _triton_dequant_rowwise_to_bf16_kernel(
@@ -2265,47 +2309,178 @@ def dequantize_rowwise_bf16(w_q: torch.Tensor, s_w: torch.Tensor, *, use_triton:
     return (w_q.float() * s_w.float()[:, None]).to(torch.bfloat16)
 
 
+def _get_cuda_total_memory_bytes(device: torch.device) -> int:
+    """Query total CUDA VRAM via ComfyUI `model_management` (preferred) or `torch.cuda.get_device_properties`."""
+    if device.type != "cuda":
+        return 0
+    mm = sys.modules.get("comfy.model_management")
+    if mm is not None and hasattr(mm, "get_total_memory"):
+        try:
+            return int(mm.get_total_memory(device))
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        return int(torch.cuda.get_device_properties(device).total_memory)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _choose_int8_strip_n(
+    n_out: int,
+    n_strip: Optional[int],
+    *,
+    device: Optional[torch.device] = None,
+    auto_lowvram_strip: bool = True,
+) -> int:
+    """Resolve an `8`-aligned (prefer `64`-aligned) column strip width for L2-slabbed `torch._int_mm`.
+
+    Auto-drops `n_strip` to `LOWVRAM_INT8_W8A8_N_STRIP` (`1792`) when CUDA device total VRAM
+    `<= LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB` (`8.5 GiB`) so large `mlp.fc1` layers stay `< 3.0 GiB`
+    even at long 720p sequences. Pass `n_strip=None` to disable slabbing explicitly.
+    """
+    if n_strip is None or int(n_strip) <= 0:
+        return n_out
+    eff_strip = int(n_strip)
+    if auto_lowvram_strip and device is not None and device.type == "cuda":
+        total_b = _get_cuda_total_memory_bytes(device)
+        if 0 < total_b <= int(LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB * (1024 ** 3)):
+            eff_strip = min(eff_strip, LOWVRAM_INT8_W8A8_N_STRIP)
+    if eff_strip >= n_out:
+        return n_out
+    align = 64 if (n_out % 64 == 0 and eff_strip >= 64) else 8
+    sn = max(align, (eff_strip // align) * align)
+    if sn >= n_out:
+        return n_out
+    # Ensure final tail strip is also 8-aligned for `torch._int_mm`
+    rem = n_out % sn
+    if rem != 0 and (rem % 8 != 0):
+        sn = max(8, (eff_strip // 8) * 8)
+    return min(sn, n_out)
+
+
 @torch.no_grad()
 def forward_int8_w8a8_safe(
     x2d: torch.Tensor,
     w_i8: torch.Tensor,
     s_w: torch.Tensor,
     *,
+    n_strip: Optional[int] = DEFAULT_INT8_W8A8_N_STRIP,
+    auto_lowvram_strip: bool = True,
     do_rht_in: bool = False,
     seed_in: int = DEFAULT_RHT_SEED,
     do_rht_out_inv: bool = False,
     seed_out: int = DEFAULT_OUT_RHT_SEED,
     use_triton: bool = True,
+    eager_free: bool = True,
 ) -> torch.Tensor:
-    """`W8A8` INT8 Tensor Core forward (`torch._int_mm` + fused rescale) safe for ANY `M` & `K`, plus exact CPU fallback."""
-    xr = rht256_bf16(x2d, seed=seed_in, inverse=False, use_triton=use_triton) if do_rht_in else x2d
-    x_i8, s_x = quantize_rowwise_int8(xr, use_triton=use_triton)
+    """L2-Slabbed `W8A8` INT8 Tensor Core forward (`torch._int_mm` + streaming `evict_first` rescale).
+
+    Bit-exact (`max_abs_err == 0.0`, `torch.equal == True`) to un-slabbed `torch._int_mm` while
+    cutting the `[M, N]` `int32` accumulator `8x` (`n_strip=3584`) or `16x` (`n_strip=1792` on
+    `<= 8.5 GiB` GPUs), slicing row-major `w_i8[c0:c1]` zero-copy, and freeing `xr`/`out_i32_sl`
+    eagerly.
+    """
+    if do_rht_in:
+        xr = rht256_bf16(x2d, seed=seed_in, inverse=False, use_triton=use_triton)
+        x_i8, s_x = quantize_rowwise_int8(xr, use_triton=use_triton)
+        if eager_free:
+            del xr
+    else:
+        x_i8, s_x = quantize_rowwise_int8(x2d, use_triton=use_triton)
+
     m, k = int(x_i8.shape[0]), int(x_i8.shape[1])
     n = int(w_i8.shape[0])
+    dev = x_i8.device
 
     if x_i8.is_cuda and (k % 8 == 0) and (n % 8 == 0):
         need_pad = (m <= 16) or (m % 8 != 0)
         if need_pad:
             m_pad = max(24, ((m + 7) // 8) * 8)
-            x_pad = torch.zeros((m_pad, k), device=x_i8.device, dtype=torch.int8)
-            x_pad[:m] = x_i8
-            out_i32 = torch._int_mm(x_pad, w_i8.t())[:m].contiguous()
-            del x_pad
+            x_mm = torch.zeros((m_pad, k), device=dev, dtype=torch.int8)
+            x_mm[:m] = x_i8
+            if eager_free:
+                del x_i8
         else:
-            out_i32 = torch._int_mm(x_i8, w_i8.t())
+            x_mm = x_i8
 
-        y = torch.empty((m, n), device=x_i8.device, dtype=torch.bfloat16)
-        if use_triton and _TRITON_AVAILABLE:
-            grid = (triton.cdiv(m, 64), triton.cdiv(n, 64))
-            _triton_i32_rowcol_rescale_bf16_kernel[grid](
-                out_i32, s_x, s_w, y, m, n, out_i32.stride(0), y.stride(0),
-                BLOCK_M=64, BLOCK_N=64, num_warps=4,
-            )
+        strip_n = _choose_int8_strip_n(n, n_strip, device=dev, auto_lowvram_strip=auto_lowvram_strip)
+        y = torch.empty((m, n), device=dev, dtype=torch.bfloat16)
+
+        if strip_n >= n:
+            out_i32 = torch._int_mm(x_mm, w_i8.t())
+            if need_pad:
+                out_i32 = out_i32[:m].contiguous()
+            if use_triton and _TRITON_AVAILABLE:
+                grid = (triton.cdiv(m, 64), triton.cdiv(n, 64))
+                _triton_i32_rowcol_rescale_bf16_slice_evict_kernel[grid](
+                    out_i32,
+                    s_x,
+                    s_w,
+                    y,
+                    m,
+                    n,
+                    0,
+                    out_i32.stride(0),
+                    y.stride(0),
+                    BLOCK_M=64,
+                    BLOCK_N=64,
+                    num_warps=4,
+                )
+            else:
+                y.copy_((out_i32.float() * (s_x[:, None] * s_w[None, :])).to(torch.bfloat16))
+            if eager_free:
+                del out_i32
         else:
-            y = (out_i32.float() * (s_x[:, None] * s_w[None, :])).to(torch.bfloat16)
+            col_off = 0
+            while col_off < n:
+                n_len = min(strip_n, n - col_off)
+                # Zero-copy contiguous row slice of row-major [N, K] weight matrix!
+                w_sl = w_i8[col_off : col_off + n_len]
+                out_i32_sl = torch._int_mm(x_mm, w_sl.t())
+                if need_pad:
+                    out_i32_sl = out_i32_sl[:m].contiguous()
+                if use_triton and _TRITON_AVAILABLE:
+                    grid = (triton.cdiv(m, 64), triton.cdiv(n_len, 64))
+                    _triton_i32_rowcol_rescale_bf16_slice_evict_kernel[grid](
+                        out_i32_sl,
+                        s_x,
+                        s_w,
+                        y,
+                        m,
+                        n_len,
+                        col_off,
+                        out_i32_sl.stride(0),
+                        y.stride(0),
+                        BLOCK_M=64,
+                        BLOCK_N=64,
+                        num_warps=4,
+                    )
+                else:
+                    sw_sl = s_w[col_off : col_off + n_len]
+                    y[:, col_off : col_off + n_len].copy_(
+                        (out_i32_sl.float() * (s_x[:, None] * sw_sl[None, :])).to(torch.bfloat16)
+                    )
+                if eager_free:
+                    del out_i32_sl
+                col_off += n_len
+
+        if eager_free:
+            del x_mm, s_x
     else:
-        out_i32 = torch.matmul(x_i8.to(torch.int32), w_i8.to(torch.int32).t())
-        y = (out_i32.float() * (s_x[:, None] * s_w[None, :])).to(torch.bfloat16)
+        # Exact CPU / non-8-aligned fallback (also slabbed to keep peak RAM bounded & verify parity)
+        strip_n = _choose_int8_strip_n(n, n_strip, device=dev, auto_lowvram_strip=False)
+        y = torch.empty((m, n), device=dev, dtype=torch.bfloat16)
+        x_i32 = x_i8.to(torch.int32)
+        col_off = 0
+        while col_off < n:
+            n_len = min(strip_n, n - col_off)
+            w_sl = w_i8[col_off : col_off + n_len].to(torch.int32)
+            out_i32_sl = torch.matmul(x_i32, w_sl.t())
+            sw_sl = s_w[col_off : col_off + n_len]
+            y[:, col_off : col_off + n_len].copy_(
+                (out_i32_sl.float() * (s_x[:, None] * sw_sl[None, :])).to(torch.bfloat16)
+            )
+            col_off += n_len
 
     if do_rht_out_inv:
         y = rht256_bf16(y, seed=seed_out, inverse=True, use_triton=use_triton)
@@ -3605,6 +3780,9 @@ class AlphaV03CrystalLinear(nn.Module):
         preunpack_fp4: Union[str, bool] = "auto",
         use_kconcat_nvfp4: bool = True,
         w4a8_n_strip: int = DEFAULT_W4A8_N_STRIP,
+        int8_w8a8_n_strip: Optional[int] = DEFAULT_INT8_W8A8_N_STRIP,
+        audio_w4a8_split: bool = False,
+        audio_w4a8_split_tier: str = "w4a8",
     ) -> None:
         super().__init__()
         if runtime_mode not in VALID_RUNTIME_MODES:
@@ -3625,6 +3803,11 @@ class AlphaV03CrystalLinear(nn.Module):
         self.use_triton_if_available = bool(use_triton_if_available)
         self.use_kconcat_nvfp4: bool = bool(use_kconcat_nvfp4)
         self.w4a8_n_strip: int = int(w4a8_n_strip)
+        self.int8_w8a8_n_strip: Optional[int] = int(int8_w8a8_n_strip) if int8_w8a8_n_strip is not None else None
+        self.audio_w4a8_split: bool = bool(audio_w4a8_split)
+        self.audio_w4a8_split_tier: str = str(audio_w4a8_split_tier)
+        self._audio_token_slice: Optional[Tuple[int, int]] = None
+        self._in_modality_split: bool = False
         self._preunpack_fp4_mode: str = self._normalize_preunpack_mode(preunpack_fp4)
 
         # Metadata hints used during `_load_from_state_dict`
@@ -3646,19 +3829,24 @@ class AlphaV03CrystalLinear(nn.Module):
         self.head_indices: Tuple[int, ...] = ()
         self.head_patch_rht_out: int = -1
 
-        factory_kwargs: Dict[str, Any] = {}
-        if device is not None:
-            factory_kwargs["device"] = device
-        if dtype is not None:
-            factory_kwargs["dtype"] = dtype
+        param_dtype = dtype if dtype is not None else compute_dtype
+        is_meta_init = (device is not None) and (torch.device(device).type == "meta")
+        if is_meta_init:
+            init_w = torch.empty((out_features, in_features), device="meta", dtype=param_dtype)
+            init_b = torch.empty((out_features,), device="meta", dtype=param_dtype) if bias else None
+        else:
+            # Zero-element placeholder eliminates the +35.89 GiB Windows VirtualAlloc commit bomb
+            # across 200 DiT linears while keeping `.to(offload_device)` and
+            # ComfyUI `ModelPatcher` dtype/device inspection 100% compatible!
+            factory_kwargs: Dict[str, Any] = {"dtype": param_dtype}
+            if device is not None:
+                factory_kwargs["device"] = device
+            init_w = torch.empty((0,), **factory_kwargs)
+            init_b = torch.empty((0,), **factory_kwargs) if bias else None
 
-        self.weight: Optional[nn.Parameter] = nn.Parameter(
-            torch.empty((out_features, in_features), **factory_kwargs), requires_grad=False
-        )
-        if bias:
-            self.bias: Optional[nn.Parameter] = nn.Parameter(
-                torch.empty((out_features,), **factory_kwargs), requires_grad=False
-            )
+        self.weight: Optional[nn.Parameter] = nn.Parameter(init_w, requires_grad=False)
+        if init_b is not None:
+            self.bias: Optional[nn.Parameter] = nn.Parameter(init_b, requires_grad=False)
         else:
             self.register_parameter("bias", None)
 
@@ -3905,14 +4093,15 @@ class AlphaV03CrystalLinear(nn.Module):
         unexpected_keys: List[str],
         error_msgs: List[str],
     ) -> None:
-        assign = bool(local_metadata.get("assign_to_params_buffers", False))
-
+        # `_pop()` takes direct ownership from `state_dict` via `pop().detach()` with ZERO `.clone()`
+        # (only materializing `.contiguous()` if non-contiguous). Preserves 100% zero-copy `mmap`
+        # `data_ptr()` even when `assign=False` (ComfyUI `--disable-dynamic-vram` / `16 GB` PCs).
         def _pop(suf: str) -> Optional[torch.Tensor]:
             k = prefix + suf
             if k not in state_dict:
                 return None
-            t = state_dict.pop(k)
-            return t if assign else t.clone()
+            t = state_dict.pop(k).detach()
+            return t if t.is_contiguous() else t.contiguous()
 
         norm_base = e8ops.strip_comfy_prefix(prefix[:-1] if prefix.endswith(".") else prefix)
 
@@ -4704,7 +4893,39 @@ class AlphaV03CrystalLinear(nn.Module):
         out_c = out_f.to(dtype=run_dtype)
         return (out_c, None, None) if return_act_int8 else out_c
 
+    def set_audio_token_slice(self, audio_slice: Optional[Tuple[int, int]]) -> None:
+        """Configure the contiguous `(a0, a1)` audio token slice for optional `Alpha v0.4` in-place
+        `Aud=W4A8 / Vid=W4A4` modality-split execution (active only when `self.audio_w4a8_split=True`).
+        """
+        if audio_slice is None:
+            self._audio_token_slice = None
+            return
+        a0, a1 = int(audio_slice[0]), int(audio_slice[1])
+        if a0 < 0 or a1 <= a0:
+            raise ValueError(f"Invalid audio_slice={audio_slice!r}; expected 0 <= a0 < a1")
+        self._audio_token_slice = (a0, a1)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Optional `Alpha v0.4` in-place `Aud=W4A8 / Vid=W4A4` modality-split hook (default OFF).
+        if (
+            self.audio_w4a8_split
+            and (not self._in_modality_split)
+            and self._audio_token_slice is not None
+            and self.crystal_kind in ("lambda16", "lambda16_head_patch")
+            and self.active_precision_tier == "fast"
+            and x.ndim >= 2
+        ):
+            a0, a1 = self._audio_token_slice
+            seq_len = int(x.shape[-2])
+            if 0 <= a0 < a1 <= seq_len:
+                return forward_modality_split_inplace(
+                    self,
+                    x,
+                    (a0, a1),
+                    base_tier="fast",
+                    audio_tier=self.audio_w4a8_split_tier,
+                )
+
         dev = x.device
         run_dtype = x.dtype
         orig_lead = x.shape[:-1]
@@ -4741,6 +4962,7 @@ class AlphaV03CrystalLinear(nn.Module):
                     x2d,
                     w_i8,
                     s_w,
+                    n_strip=self.int8_w8a8_n_strip,
                     do_rht_in=True,
                     seed_in=self.rht_seed_in,
                     do_rht_out_inv=self.convrot,
@@ -4929,8 +5151,63 @@ class AlphaV03CrystalLinear(nn.Module):
 
 
 # =============================================================================
-# 8. Standalone Builders & Step-Precision Controller (`Early-σ` + Live 3-Mode Switching)
+# 8. Standalone Builders, Modality-Split Helper & Step-Precision Controller
 # =============================================================================
+
+@torch.no_grad()
+def forward_modality_split_inplace(
+    mod: AlphaV03CrystalLinear,
+    x: torch.Tensor,
+    audio_slice: Tuple[int, int],
+    *,
+    base_tier: str = "fast",
+    audio_tier: str = "w4a8",
+) -> torch.Tensor:
+    """In-place contiguous-slice overwrite for `Alpha v0.4` `Aud=W4A8 / Vid=W4A4` modality split.
+
+    Runs the full sequence `[text | audio | video]` at `base_tier` (`"fast"`, W4A4 K-concat),
+    then overwrites `y[..., a0:a1, :]` in-place using `audio_tier` (`"w4a8"`, L2-slabbed)
+    on the EXACT same `8.25 GB` crystal weights (0 B extra disk, 0 token permutation).
+    Always restores `mod.active_precision_tier` before returning.
+    """
+    a0, a1 = int(audio_slice[0]), int(audio_slice[1])
+    if x.ndim < 2:
+        raise ValueError(f"Expected x.ndim >= 2 for modality split, got shape {tuple(x.shape)}")
+    seq_len = int(x.shape[-2])
+    if a0 < 0 or a1 <= a0 or a1 > seq_len:
+        raise ValueError(f"audio_slice=({a0}, {a1}) out of bounds for sequence length {seq_len}")
+    prev_tier = mod.active_precision_tier
+    prev_flag = mod._in_modality_split
+    mod._in_modality_split = True
+    try:
+        mod.set_precision_tier(base_tier)
+        y = mod(x)
+        mod.set_precision_tier(audio_tier)
+        y_aud = mod(x[..., a0:a1, :])
+        y[..., a0:a1, :].copy_(y_aud)
+        return y
+    finally:
+        mod.set_precision_tier(prev_tier)
+        mod._in_modality_split = prev_flag
+
+
+def set_model_audio_token_slice(
+    root_module: nn.Module,
+    audio_slice: Optional[Tuple[int, int]],
+    *,
+    enable_split: Optional[bool] = None,
+) -> int:
+    """Configure the active audio token slice `(a0, a1)` (and optionally `audio_w4a8_split`)
+    across all `AlphaV03CrystalLinear` crystal layers in `root_module`."""
+    count = 0
+    for m in root_module.modules():
+        if isinstance(m, AlphaV03CrystalLinear) and m.crystal_kind in ("lambda16", "lambda16_head_patch"):
+            if enable_split is not None:
+                m.audio_w4a8_split = bool(enable_split)
+            m.set_audio_token_slice(audio_slice)
+            count += 1
+    return count
+
 
 @torch.no_grad()
 def build_corotated_int8_linear_from_bf16(
@@ -5090,6 +5367,8 @@ def make_alpha_v03_ops(
     preunpack_fp4: Union[str, bool] = "auto",
     use_kconcat_nvfp4: bool = True,
     w4a8_n_strip: int = DEFAULT_W4A8_N_STRIP,
+    int8_w8a8_n_strip: Optional[int] = DEFAULT_INT8_W8A8_N_STRIP,
+    audio_w4a8_split: bool = False,
 ) -> type:
     """Build a configured `comfy.ops`-compatible `AlphaV03Ops` class."""
     if runtime_mode not in VALID_RUNTIME_MODES:
@@ -5108,6 +5387,7 @@ def make_alpha_v03_ops(
         _group_size = int(group_size)
         _rht_seed_in = int(rht_seed_in)
         _rht_seed_out = int(rht_seed_out)
+        _audio_w4a8_split = bool(audio_w4a8_split)
 
         class Linear(AlphaV03CrystalLinear):
             def __init__(
@@ -5138,6 +5418,8 @@ def make_alpha_v03_ops(
                     preunpack_fp4=preunpack_fp4,
                     use_kconcat_nvfp4=use_kconcat_nvfp4,
                     w4a8_n_strip=w4a8_n_strip,
+                    int8_w8a8_n_strip=int8_w8a8_n_strip,
+                    audio_w4a8_split=audio_w4a8_split,
                 )
 
     AlphaV03Ops.__name__ = "AlphaV03Ops"
