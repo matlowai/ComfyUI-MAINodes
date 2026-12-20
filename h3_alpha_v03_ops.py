@@ -4359,7 +4359,7 @@ class AlphaV03CrystalLinear(nn.Module):
         elif self.lora_pad_u is not None and self.lora_pad_v is not None:
             self.lora_pad_u.zero_()
             self.lora_pad_v.zero_()
-        self.clear_diff_residual(release_buffer=True)
+        self.clear_diff_residual(release_buffer=release_buffers)
         self.clear_runtime_caches()
         self._lora_active = False
         self._lora_fused_with_base = False

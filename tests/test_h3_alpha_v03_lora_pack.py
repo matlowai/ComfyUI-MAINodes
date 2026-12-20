@@ -2397,6 +2397,169 @@ def test_optional_alpha_v04_modality_split_hook_and_widget_order_compat() -> Non
         assert torch.equal(fc1(x), y_fast)
 
 
+# =============================================================================
+# Test 22: Regression — `clear_lora_overlay(release_buffers=False)` Preserves `diff_residual` `data_ptr()`
+# =============================================================================
+
+def test_clear_lora_overlay_preserves_diff_residual_data_ptr_and_zeroes() -> None:
+    """Verify `clear_lora_overlay(release_buffers=False)` passes `release_buffer=False` to
+    `clear_diff_residual()` so `crystal_diff_w` preserves its exact `data_ptr()` (CUDA graph safety)
+    and zeroes its contents in-place, while `release_buffers=True` frees the buffer."""
+    dit, _meta = _build_loaded_synthetic_dit(runtime_mode="max_w4a16_w8a16")
+    fc1 = dit.blocks["25"].mlp.fc1
+
+    gen = torch.Generator().manual_seed(22001)
+    x = torch.randn((2, 4, SYNTH_HIDDEN), generator=gen, dtype=torch.float32) * 0.5
+    with torch.no_grad():
+        y_base = fc1(x).clone()
+
+    # Attach both LoRA overlay and additive diff residual
+    u = torch.randn((fc1.out_features, 8), generator=gen, dtype=torch.bfloat16) * 0.05
+    v = torch.randn((fc1.in_features, 8), generator=gen, dtype=torch.bfloat16) * 0.05
+    diff_w1 = (torch.randn((fc1.out_features, fc1.in_features), generator=gen, dtype=torch.float32) * 0.02).to(
+        torch.bfloat16
+    )
+    diff_w2 = (torch.randn((fc1.out_features, fc1.in_features), generator=gen, dtype=torch.float32) * 0.03).to(
+        torch.bfloat16
+    )
+
+    u_ptr, v_ptr = fc1.set_lora_overlay(u, v, pad_rank=64, plan_id="diff-ptr-test")
+    fc1.set_diff_residual(diff_w1)
+    assert fc1._diff_active is True
+    assert fc1.crystal_diff_w is not None
+    diff_ptr = int(fc1.crystal_diff_w.data_ptr())
+    assert int(torch.count_nonzero(fc1.crystal_diff_w).item()) > 0
+
+    with torch.no_grad():
+        y_active = fc1(x)
+    assert not torch.equal(y_active, y_base)
+
+    # 1. `clear_lora_overlay(release_buffers=False)` MUST preserve `crystal_diff_w` `data_ptr()` & zero contents!
+    fc1.clear_lora_overlay(release_buffers=False)
+    assert fc1._lora_active is False
+    assert fc1._diff_active is False
+    assert fc1.lora_pad_u is not None and int(fc1.lora_pad_u.data_ptr()) == u_ptr
+    assert fc1.lora_pad_v is not None and int(fc1.lora_pad_v.data_ptr()) == v_ptr
+    assert fc1.crystal_diff_w is not None, "clear_lora_overlay(release_buffers=False) must NOT release crystal_diff_w!"
+    assert int(fc1.crystal_diff_w.data_ptr()) == diff_ptr
+    assert int(torch.count_nonzero(fc1.crystal_diff_w).item()) == 0
+    with torch.no_grad():
+        assert torch.equal(fc1(x), y_base)
+
+    # 2. Re-attaching a same-shape/dtype diff reuses the exact same `data_ptr()` in-place!
+    fc1.set_diff_residual(diff_w2)
+    assert fc1._diff_active is True
+    assert fc1.crystal_diff_w is not None
+    assert int(fc1.crystal_diff_w.data_ptr()) == diff_ptr
+    assert torch.equal(fc1.crystal_diff_w, diff_w2)
+    with torch.no_grad():
+        y_diff2 = fc1(x)
+        expected_diff2 = y_base + F.linear(x, diff_w2.float())
+        assert float((y_diff2 - expected_diff2).abs().max().item()) < 1e-4
+
+    # 3. `unapply_direct(..., release_buffers=False)` preserves `diff_ptr`; `release_buffers=True` frees it!
+    cleared_keep = pack_eng.CrystalMultiLoRAEngine.unapply_direct(dit, release_buffers=False)
+    assert cleared_keep == 1
+    assert fc1._diff_active is False
+    assert fc1.crystal_diff_w is not None
+    assert int(fc1.crystal_diff_w.data_ptr()) == diff_ptr
+    assert int(torch.count_nonzero(fc1.crystal_diff_w).item()) == 0
+
+    cleared_free = pack_eng.CrystalMultiLoRAEngine.unapply_direct(dit, release_buffers=True)
+    assert cleared_free == 1
+    assert fc1.crystal_diff_w is None
+    assert fc1.lora_pad_u is None
+    assert fc1.lora_pad_v is None
+    assert fc1._diff_active is False
+
+
+# =============================================================================
+# Test 23: Regression — `compile_stack()` Handles `it.anatomy_guard=None` Without `AttributeError`
+# =============================================================================
+
+def test_compile_stack_handles_none_anatomy_guard_cleanly() -> None:
+    """Verify `CrystalMultiLoRAEngine.compile_stack()` treats `LoRAStackItem.anatomy_guard=None`
+    (and `""`) identically to `apply_anatomy_guard_to_uv()` (`'off'`), never crashing with
+    `AttributeError`, while still respecting overrides and rejecting invalid guard names."""
+    lora_sd = _make_lora_sd(2301, rank=4, alpha=4.0, key_style="kohya")
+    item_none = pack_eng.LoRAStackItem(
+        name="none_guard",
+        strength=0.75,
+        anatomy_guard=None,  # type: ignore[arg-type]
+        state_dict=lora_sd,
+    )
+    item_empty = pack_eng.LoRAStackItem(
+        name="empty_guard",
+        strength=0.75,
+        anatomy_guard="",
+        state_dict=lora_sd,
+    )
+    item_off = pack_eng.LoRAStackItem(
+        name="off_guard",
+        strength=0.75,
+        anatomy_guard="off",
+        state_dict=lora_sd,
+    )
+
+    plan_none = pack_eng.CrystalMultiLoRAEngine.compile_stack(
+        [item_none],
+        pack_mode="concat",
+        anatomy_guard_override="per_lora",
+        causal_heads_by_block=None,
+        out_dtype=torch.float32,
+    )
+    plan_empty = pack_eng.CrystalMultiLoRAEngine.compile_stack(
+        [item_empty],
+        pack_mode="concat",
+        anatomy_guard_override="per_lora",
+        causal_heads_by_block=None,
+        out_dtype=torch.float32,
+    )
+    plan_off = pack_eng.CrystalMultiLoRAEngine.compile_stack(
+        [item_off],
+        pack_mode="concat",
+        anatomy_guard_override="per_lora",
+        causal_heads_by_block=None,
+        out_dtype=torch.float32,
+    )
+
+    assert plan_none.anatomy_guard_summary == "off"
+    assert plan_empty.anatomy_guard_summary == "off"
+    assert plan_none.sources[0]["anatomy_guard"] == "off"
+    assert plan_empty.sources[0]["anatomy_guard"] == "off"
+    assert set(plan_none.layers.keys()) == set(plan_off.layers.keys())
+    for k in plan_off.layers:
+        assert torch.equal(plan_none.layers[k].u, plan_off.layers[k].u)
+        assert torch.equal(plan_none.layers[k].v, plan_off.layers[k].v)
+        assert torch.equal(plan_empty.layers[k].u, plan_off.layers[k].u)
+        assert torch.equal(plan_empty.layers[k].v, plan_off.layers[k].v)
+
+    # Explicit override (`"lock"`) still applies cleanly even when item.anatomy_guard is None
+    plan_lock = pack_eng.CrystalMultiLoRAEngine.compile_stack(
+        [item_none],
+        pack_mode="concat",
+        anatomy_guard_override="lock",
+        causal_heads_by_block={0: [1]},
+        num_heads=SYNTH_HEADS,
+        head_dim=SYNTH_HEAD_DIM,
+        out_dtype=torch.float32,
+    )
+    assert plan_lock.anatomy_guard_summary == "lock"
+    assert plan_lock.sources[0]["anatomy_guard"] == "lock"
+    assert plan_lock.guarded_heads_total > 0
+
+    # Invalid guard still fails closed with ValueError
+    item_bad = pack_eng.LoRAStackItem(
+        name="bad_guard",
+        strength=0.75,
+        anatomy_guard="invalid_mode",
+        state_dict=lora_sd,
+    )
+    with pytest.raises(ValueError, match="Unknown anatomy_guard"):
+        pack_eng.CrystalMultiLoRAEngine.compile_stack([item_bad], anatomy_guard_override="per_lora")
+
+
+
 
 
 

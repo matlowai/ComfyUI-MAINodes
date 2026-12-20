@@ -590,8 +590,9 @@ class CrystalMultiLoRAEngine:
         causal_map = {int(k): sorted(set(int(h) for h in v)) for k, v in (causal_heads_by_block or {}).items() if v}
 
         enabled_items = [it for it in stack if it.enabled]
+        override_norm = str(anatomy_guard_override or "per_lora").strip().lower()
         requested_guards = [
-            (it.anatomy_guard if anatomy_guard_override == "per_lora" else str(anatomy_guard_override)).strip().lower()
+            str((it.anatomy_guard if override_norm == "per_lora" else override_norm) or "off").strip().lower()
             for it in enabled_items
         ]
         for g in requested_guards:
@@ -610,9 +611,8 @@ class CrystalMultiLoRAEngine:
         per_layer_guarded: Dict[str, int] = {}
         source_records: List[Dict[str, Any]] = []
 
-        for item in enabled_items:
+        for item, guard in zip(enabled_items, requested_guards):
             eff_strength = float(item.strength) * float(global_strength)
-            guard = item.anatomy_guard if anatomy_guard_override == "per_lora" else str(anatomy_guard_override)
             allowed_blocks = parse_block_scope(item.block_scope, item.custom_block_ranges)
 
             source_records.append(
@@ -832,7 +832,11 @@ class CrystalMultiLoRAEngine:
         for mod in root_module.modules():
             if isinstance(mod, v03ops.AlphaV03CrystalLinear):
                 mod.clear_runtime_caches()
-                if mod._lora_active or mod._diff_active or (release_buffers and mod.lora_pad_u is not None):
+                if (
+                    mod._lora_active
+                    or mod._diff_active
+                    or (release_buffers and (mod.lora_pad_u is not None or mod.crystal_diff_w is not None))
+                ):
                     mod.clear_lora_overlay(release_buffers=release_buffers)
                     cleared += 1
             elif isinstance(mod, e8ops.E8E2M1Linear) and hasattr(mod, "_orig_weight_lr_u"):
