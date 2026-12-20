@@ -5752,6 +5752,19 @@ def patch_model_with_h3_surgical_room_kv(
             return self_attn.out_proj(out)
 
         setattr(forward, "_kvdeck_surgical_retake_kv", True)
+        setattr(
+            forward,
+            "_kvdeck_retake_room_kv_spec",
+            {
+                "block_idx": int(bi),
+                "k_clean_ref": k_clean_ref,
+                "v_clean_ref": v_clean_ref,
+                "pin_base_cpu": pin_base_cpu,
+                "s_vid_expected": int(s_vid_expected),
+                "wrapper_key": SURGICAL_RETAKE_WRAPPER_KEY,
+                "telemetry": tel,
+            },
+        )
         return forward
 
     for bi in kv_bank.blocks:

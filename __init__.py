@@ -60,7 +60,7 @@ for _mod in ("window_loop", "window_expand", "timeline.nodes",
              "h3_capabilities", "h3_extend", "h3_repair", "h3_drift", "h3_color_carry", "dials.nodes", "render", "relayvsr.nodes", "relayvsr.routes", "h3_refs",
              "h3_measure", "h3_mask_conv", "h3_core_compat",
              "h3_guide_anchor", "h3_cond_strength", "h3_fast_antispaghetti", "h3_accel", "flow",
-             "kvdeck_text_bricks", "nodes_e8_e2m1_loader", "nodes_h3_crystal_lora",
+             "kvdeck_text_bricks", "brick_dials_nodes", "nodes_e8_e2m1_loader", "nodes_h3_crystal_lora",
              "nodes_h3_world_memory_bridge", *_snap):
     try:
         _m = __import__(f"{__name__}.{_mod}", fromlist=["*"])
