@@ -29,6 +29,7 @@ import os
 import platform
 import re
 import struct
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -207,14 +208,17 @@ class INT8ConvRotLinear(nn.Module):
         self.register_buffer("h_mat", h, persistent=False)
 
     def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "INT8ConvRotLinear":
-        """Move devices cleanly while guarding precision-critical `float32` `weight_scale` against `.to(fp16)`."""
+        """Move devices cleanly while preserving exact `float32` `weight_scale` bits across `.to(fp16)`."""
+        orig_ws = self._buffers.get("weight_scale")
+        orig_h = self._buffers.get("h_mat")
+        orig_b = self._buffers.get("bias")
         super()._apply(fn, recurse=recurse)
-        if self.weight_scale.dtype != torch.float32:
-            self._buffers["weight_scale"] = self.weight_scale.to(torch.float32)
-        if self.h_mat.dtype != self.compute_dtype:
-            self._buffers["h_mat"] = self.h_mat.to(self.compute_dtype)
-        if self.bias is not None and self.bias.dtype != self.compute_dtype:
-            self._buffers["bias"] = self.bias.to(self.compute_dtype)
+        if orig_ws is not None and orig_ws.device.type != "meta" and self.weight_scale.dtype != torch.float32:
+            self._buffers["weight_scale"] = orig_ws.to(device=self.weight_scale.device, dtype=torch.float32)
+        if orig_h is not None and orig_h.device.type != "meta" and self.h_mat.dtype != self.compute_dtype:
+            self._buffers["h_mat"] = orig_h.to(device=self.h_mat.device, dtype=self.compute_dtype)
+        if orig_b is not None and orig_b.device.type != "meta" and self.bias is not None and self.bias.dtype != self.compute_dtype:
+            self._buffers["bias"] = orig_b.to(device=self.bias.device, dtype=self.compute_dtype)
         return self
 
     def dequantize_weight(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -994,7 +998,8 @@ def export_and_package_aoti_tile(
 
     target_path = Path(pt2_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(".pt2.tmp")
+    # PyTorch 2.13 aoti_compile_and_package strictly asserts package_path ends with ".pt2".
+    tmp_path = target_path.with_name(f".{target_path.stem}.tmp.{os.getpid()}.pt2")
     dev = torch.device(device)
     eff_shape = tile_shape if tile_shape is not None else (
         1,
@@ -1029,6 +1034,62 @@ def load_aoti_tile_package(pt2_path: Path | str) -> Any:
     import torch._inductor as inductor_mod  # noqa: PLC0415
 
     return inductor_mod.aoti_load_package(str(pt2_path))
+
+
+def _export_aoti_tile_in_subprocess(
+    checkpoint_path: Path,
+    pt2_path: Path,
+    *,
+    device: torch.device,
+    tile_shape: Tuple[int, int, int, int, int],
+    compute_dtype: torch.dtype,
+) -> Path:
+    """Run one-time `.pt2` export in an isolated child process.
+
+    PyTorch 2.13's `aoti_compile_and_package` retains internal folded constant `GraphModule`
+    tensors (~4.55 GiB on the 36-layer H3 VAE) until process exit. Running the one-time export
+    in a short-lived child process releases 100% of that compiler VRAM immediately on exit.
+    """
+    dev_idx = device.index if device.index is not None else (torch.cuda.current_device() if torch.cuda.is_available() else 0)
+    dtype_name = "float16" if compute_dtype == torch.float16 else "bfloat16" if compute_dtype == torch.bfloat16 else "float32"
+    module_file = str(Path(__file__).resolve())
+    code = (
+        "import importlib.util, os, sys, torch; "
+        "from pathlib import Path; "
+        "dev_idx = int(sys.argv[4]); "
+        "torch.cuda.set_device(dev_idx); "
+        "frac = os.environ.get('MAINODES_AOTI_VRAM_FRAC', '').strip(); "
+        "torch.cuda.set_per_process_memory_fraction(float(frac), dev_idx) if frac else None; "
+        "spec = importlib.util.spec_from_file_location('_mainodes_aoti_export', sys.argv[1]); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "sys.modules['_mainodes_aoti_export'] = mod; "
+        "spec.loader.exec_module(mod); "
+        "dt = getattr(torch, sys.argv[5]); "
+        "shape = tuple(int(x) for x in sys.argv[6].split(',')); "
+        "dev = torch.device(f'cuda:{dev_idx}'); "
+        "dec = mod.load_decoder_model_from_checkpoint(Path(sys.argv[2]), device=dev, sdpa_mode='default', compute_dtype=dt); "
+        "mod.export_and_package_aoti_tile(dec, Path(sys.argv[3]), device=dev, tile_shape=shape)"
+    )
+    cmd = [
+        sys.executable,
+        "-c",
+        code,
+        module_file,
+        str(checkpoint_path),
+        str(pt2_path),
+        str(dev_idx),
+        dtype_name,
+        ",".join(str(int(x)) for x in tile_shape),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"AOTInductor isolated export subprocess failed (rc={proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    if not pt2_path.is_file():
+        raise RuntimeError(f"AOTInductor isolated export succeeded but did not create {pt2_path}")
+    return pt2_path
 
 
 # =============================================================================
@@ -1199,19 +1260,46 @@ class MiniMaxH3Int8ConvRotVideoVAE(nn.Module):
         )
 
     def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "MiniMaxH3Int8ConvRotVideoVAE":
-        """Move parameters/buffers cleanly, preserve float32 stats, and release AOTI runner on CPU offload."""
+        """Move parameters/buffers cleanly, preserve exact float32 stats bits, and release AOTI runner on CPU offload."""
+        f32_names = ("inv_freq", "latents_mean", "latents_std", "pixel_mean", "pixel_std")
+        rope_names = ("rope_cos_7_16_16", "rope_sin_7_16_16")
+        orig_f32 = {name: self._buffers.get(name) for name in f32_names}
+        orig_rope = {name: self._buffers.get(name) for name in rope_names}
         super()._apply(fn, recurse=recurse)
-        for name in ("inv_freq", "latents_mean", "latents_std", "pixel_mean", "pixel_std"):
+        for name in f32_names:
             buf = self._buffers.get(name)
+            orig = orig_f32[name]
             if buf is not None and buf.dtype != torch.float32:
-                self._buffers[name] = buf.to(torch.float32)
-        for name in ("rope_cos_7_16_16", "rope_sin_7_16_16"):
+                if orig is not None and orig.device.type != "meta":
+                    self._buffers[name] = orig.to(device=buf.device, dtype=torch.float32)
+                else:
+                    self._buffers[name] = buf.to(torch.float32)
+        for name in rope_names:
             buf = self._buffers.get(name)
+            orig = orig_rope[name]
             if buf is not None and buf.dtype != self.compute_dtype:
-                self._buffers[name] = buf.to(self.compute_dtype)
+                if orig is not None and orig.device.type != "meta":
+                    self._buffers[name] = orig.to(device=buf.device, dtype=self.compute_dtype)
+                else:
+                    self._buffers[name] = buf.to(self.compute_dtype)
         # If moved off CUDA, release C++ AOTI package so 0 B remains pinned in VRAM
         if self._aoti_runner is not None and self.post_quant_conv.weight.device.type != "cuda":
             self.unload_aoti_runner()
+        # If AOTInductor .pt2 cache is active on CUDA, keep redundant Python `self.blocks` on CPU
+        # so repeated ModelPatcher.load(cuda) calls never double-allocate ~4.6 GiB VRAM.
+        elif (
+            self.compile_backend == "aot_inductor_cache"
+            and self.post_quant_conv.weight.device.type == "cuda"
+            and (
+                self._aoti_runner is not None
+                or (self._aoti_cache_path is not None and Path(self._aoti_cache_path).is_file())
+            )
+            and len(self.blocks) > 0
+            and self.blocks[0].norm1_weight.device.type == "cuda"
+        ):
+            self.blocks.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return self
 
     def unload_aoti_runner(self) -> None:
@@ -1286,10 +1374,40 @@ class MiniMaxH3Int8ConvRotVideoVAE(nn.Module):
         if pt2_path is None:
             raise RuntimeError("compile_backend='aot_inductor_cache' requires an aot_cache_path.")
         pt2_path = Path(pt2_path)
+
+        # The C++ .pt2 package embeds all ~2.29 GiB of decoder weights inside its own CUDA blob.
+        # Offload redundant Python `self.blocks` to CPU before building or loading so we never
+        # double-allocate ~4.6 GiB VRAM on 6-8 GB GPUs.
+        if device.type == "cuda":
+            self.blocks.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+
         if not pt2_path.is_file():
             log.info("[MiniMaxH3Int8ConvRotVAE] Building AOTInductor cache -> %s", pt2_path)
-            export_and_package_aoti_tile(self, pt2_path, device=device, tile_shape=self.canonical_tile_shape)
+            if (
+                device.type == "cuda"
+                and self._checkpoint_path is not None
+                and self._checkpoint_path.is_file()
+                and export_and_package_aoti_tile.__module__ == __name__
+            ):
+                _export_aoti_tile_in_subprocess(
+                    self._checkpoint_path,
+                    pt2_path,
+                    device=device,
+                    tile_shape=self.canonical_tile_shape,
+                    compute_dtype=self.compute_dtype,
+                )
+            else:
+                if device.type == "cuda":
+                    self.blocks.to(device)
+                export_and_package_aoti_tile(self, pt2_path, device=device, tile_shape=self.canonical_tile_shape)
+                if device.type == "cuda":
+                    self.blocks.to("cpu")
+                    gc.collect()
+                    torch.cuda.empty_cache()
             object.__setattr__(self, "_aoti_build_count", int(self._aoti_build_count) + 1)
+
         log.info("[MiniMaxH3Int8ConvRotVAE] Loading AOTInductor cache <- %s", pt2_path)
         runner = load_aoti_tile_package(pt2_path)
         object.__setattr__(self, "_aoti_runner", runner)
@@ -1320,6 +1438,8 @@ class MiniMaxH3Int8ConvRotVideoVAE(nn.Module):
             self._ensure_compiled()
             h = self._compiled_blocks(h, cos, sin)
         else:
+            if len(self.blocks) > 0 and self.blocks[0].norm1_weight.device != h.device:
+                self.blocks.to(h.device)
             for blk in self.blocks:
                 h = blk(h, cos, sin)
 

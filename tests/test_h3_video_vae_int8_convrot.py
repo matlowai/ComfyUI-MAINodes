@@ -893,3 +893,158 @@ def test_single_frame_causal_conv3d_and_single_tile_export_wrapper_parity(tmp_pa
     assert y_single.shape == (1, 3, 28, 256, 256)
     assert torch.equal(y_single, y_raw)
 
+
+def test_apply_preserves_exact_fp32_buffer_bits_across_half_cast(tmp_path: Path) -> None:
+    """SM120 regression: `.to(dtype=torch.float16)` / `.half()` must NOT destructively downcast
+    `float32` `weight_scale`, `latents_mean`, `latents_std`, `pixel_mean`, `pixel_std`, or `inv_freq`
+    before restoring `float32`."""
+    ckpt = _build_synthetic_h3_vae_checkpoint(
+        tmp_path / "h3_fp32_guard.safetensors",
+        mode="int8_convrot",
+        include_encoder=False,
+        patch_size=4,
+    )
+    vae = vae_mod.load_h3_int8_convrot_vae(
+        ckpt,
+        compile_backend="eager_int8_slow_optin",
+        device="cpu",
+    )
+    model = vae.first_stage_model
+
+    # Inject sub-FP16-precision float32 values that would be visibly corrupted by an FP16 round-trip
+    int8_layers = [m for m in model.modules() if isinstance(m, vae_mod.INT8ConvRotLinear)]
+    assert int8_layers
+    orig_scales = []
+    for idx, layer in enumerate(int8_layers):
+        # 1e-4 + small fp32 mantissa bits that cannot be represented in fp16
+        precise = torch.linspace(1.0001234e-4, 2.0005678e-4, layer.out_features, dtype=torch.float32).reshape(1, -1)
+        layer._buffers["weight_scale"] = precise.clone()
+        orig_scales.append(precise.clone())
+
+    orig_stats = {
+        name: model._buffers[name].clone()
+        for name in ("inv_freq", "latents_mean", "latents_std", "pixel_mean", "pixel_std")
+    }
+    # Verify our test values actually lose precision under fp16 round-trip
+    assert not torch.equal(orig_scales[0].half().float(), orig_scales[0])
+    assert not torch.equal(orig_stats["latents_mean"].half().float(), orig_stats["latents_mean"])
+
+    # Trigger both `.to(dtype=torch.float16)` and `.half()`
+    model.to(dtype=torch.float16)
+    model.half()
+
+    for layer, expected in zip(int8_layers, orig_scales):
+        assert layer.weight_scale.dtype == torch.float32
+        assert torch.equal(layer.weight_scale, expected)
+
+    for name, expected in orig_stats.items():
+        buf = model._buffers[name]
+        assert buf.dtype == torch.float32
+        assert torch.equal(buf, expected)
+
+
+def test_export_and_package_aoti_tile_uses_pt2_temp_suffix_and_atomic_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM120 PyTorch 2.13 regression: `aoti_compile_and_package` asserts `package_path.endswith('.pt2')`."""
+    ckpt = _build_synthetic_h3_vae_checkpoint(
+        tmp_path / "h3_aoti_suffix.safetensors",
+        mode="int8_convrot",
+        include_encoder=False,
+        patch_size=16,
+        patch_size_t=4,
+    )
+    vae = vae_mod.load_h3_int8_convrot_vae(
+        ckpt,
+        compile_backend="eager_int8_slow_optin",
+        device="cpu",
+    )
+    model = vae.first_stage_model
+
+    captured_pkg_paths: List[str] = []
+
+    def _fake_export(mod: torch.nn.Module, args: Tuple[torch.Tensor, ...], strict: bool = False) -> Any:
+        assert not strict
+        assert len(args) == 1
+        return "fake_exported_program"
+
+    def _fake_compile_and_package(ep: Any, package_path: str) -> str:
+        assert ep == "fake_exported_program"
+        # Exact PyTorch 2.13 invariant: temp package_path MUST end in ".pt2"
+        assert package_path.endswith(".pt2"), f"Expected .pt2 suffix, got {package_path}"
+        captured_pkg_paths.append(package_path)
+        Path(package_path).write_bytes(b"fake-aoti-pt2-payload")
+        return package_path
+
+    import torch._inductor as inductor_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(torch.export, "export", _fake_export)
+    monkeypatch.setattr(inductor_mod, "aoti_compile_and_package", _fake_compile_and_package)
+
+    target_pt2 = tmp_path / "cache" / "model_sm_120.pt2"
+    out = vae_mod.export_and_package_aoti_tile(model, target_pt2, device="cpu")
+    assert out == target_pt2
+    assert target_pt2.is_file()
+    assert target_pt2.read_bytes() == b"fake-aoti-pt2-payload"
+    assert len(captured_pkg_paths) == 1
+    assert Path(captured_pkg_paths[0]) != target_pt2
+    assert not Path(captured_pkg_paths[0]).exists()  # atomically replaced & cleaned up
+
+
+def test_aoti_subprocess_export_helper_propagates_error_and_builds_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_export_aoti_tile_in_subprocess` invokes Python cleanly and fails closed on non-zero exit."""
+    ckpt = _build_synthetic_h3_vae_checkpoint(
+        tmp_path / "h3_subproc.safetensors",
+        mode="int8_convrot",
+        include_encoder=False,
+        patch_size=16,
+        patch_size_t=4,
+    )
+    target_pt2 = tmp_path / "aoti_out" / "tile.pt2"
+    seen_cmds: List[List[str]] = []
+
+    class _FakeCompleted:
+        def __init__(self, rc: int, stderr: str = "") -> None:
+            self.returncode = rc
+            self.stdout = ""
+            self.stderr = stderr
+
+    def _fake_run_ok(cmd: List[str], **_kw: Any) -> _FakeCompleted:
+        seen_cmds.append(cmd)
+        target_pt2.parent.mkdir(parents=True, exist_ok=True)
+        target_pt2.write_bytes(b"pt2-ok")
+        return _FakeCompleted(0)
+
+    monkeypatch.setattr(vae_mod.subprocess, "run", _fake_run_ok)
+    out = vae_mod._export_aoti_tile_in_subprocess(
+        ckpt,
+        target_pt2,
+        device=torch.device("cpu"),
+        tile_shape=(1, 24, 7, 16, 16),
+        compute_dtype=torch.float16,
+    )
+    assert out == target_pt2
+    assert target_pt2.read_bytes() == b"pt2-ok"
+    assert len(seen_cmds) == 1
+    assert str(ckpt) in seen_cmds[0]
+    assert str(target_pt2) in seen_cmds[0]
+
+    def _fake_run_fail(cmd: List[str], **_kw: Any) -> _FakeCompleted:
+        return _FakeCompleted(1, stderr="simulated export failure")
+
+    monkeypatch.setattr(vae_mod.subprocess, "run", _fake_run_fail)
+    with pytest.raises(RuntimeError, match="simulated export failure"):
+        vae_mod._export_aoti_tile_in_subprocess(
+            ckpt,
+            tmp_path / "aoti_out" / "missing.pt2",
+            device=torch.device("cpu"),
+            tile_shape=(1, 24, 7, 16, 16),
+            compute_dtype=torch.float16,
+        )
+
+
+
