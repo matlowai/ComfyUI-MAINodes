@@ -1,7 +1,7 @@
 {
   "id": "b6a3d1f0-8c42-4e9b-91d7-3a219ab0c306",
   "revision": 0,
-  "last_node_id": 31,
+  "last_node_id": 32,
   "last_link_id": 50,
   "nodes": [
     {
@@ -912,7 +912,7 @@
         {
           "name": "active_latent",
           "type": "LATENT",
-          "links": [34, 48]
+          "links": [34]
         },
         {
           "name": "summary",
@@ -1455,7 +1455,7 @@
         true,
         "16,20,24,28,32,36,40,44",
         -1,
-        121,
+        124,
         0.35,
         1,
         1,
@@ -1467,6 +1467,30 @@
         true,
         7.0,
         "auto"
+      ]
+    },
+    {
+      "id": 32,
+      "type": "LoadLatent",
+      "title": "Shot 3b · Cached Shot-3A Full Clip Latent (124f / 37 lat)",
+      "pos": [4100, -100],
+      "size": [380, 75],
+      "flags": {},
+      "order": 28,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [48]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadLatent"
+      },
+      "widgets_values": [
+        "shot3a_return_alchemy_sanctum_full_clip_124f.latent"
       ]
     },
     {
@@ -1536,7 +1560,7 @@
     [45, 26, 1, 28, 3, "TENSOR"],
     [46, 27, 3, 28, 4, "STRING"],
     [47, 24, 0, 30, 0, "MODEL"],
-    [48, 20, 2, 30, 1, "LATENT"],
+    [48, 32, 0, 30, 1, "LATENT"],
     [49, 12, 1, 30, 2, "H3_SALIENCE_HANDLE"],
     [50, 21, 0, 30, 3, "CONDITIONING"]
   ],

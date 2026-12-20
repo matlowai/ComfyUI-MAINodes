@@ -933,3 +933,88 @@ def test_h3_salience_handle_summary_no_deadlock():
     assert "H3SalienceHandle(" in summary_str
     assert "cpu_mem=" in summary_str
     assert "count=1" in summary_str
+
+
+def test_astra019_surgical_retake_workflow_provenance_and_17k_plus_5_frames():
+    """ASTRA-019 regression: every MAINodes_H3SurgicalRetake across examples/*.json must:
+    (a) never trace base_latent back to a 1-frame exit_latent / select_exit_frame / RetconShear output,
+    (b) declare an exact 17*k + 5 causal-VAE total_frames count (F >= 22, (F - 5) % 17 == 0), and
+    (c) keep keyframe link 34 (20.active_latent -> 23.keyframe) intact in the 3-shot workflow.
+    """
+    import h3_surgical_retake_math as srm
+
+    repo_root = Path(__file__).resolve().parent.parent
+    examples_dir = repo_root / "examples"
+    wf_paths = sorted(examples_dir.glob("*.json"))
+    assert wf_paths, f"No workflow JSON files found under {examples_dir}"
+
+    retake_nodes_checked = 0
+    for wf_path in wf_paths:
+        raw = json.loads(wf_path.read_text(encoding="utf-8"))
+        nodes = raw.get("nodes")
+        links = raw.get("links")
+        if not isinstance(nodes, list) or not isinstance(links, list):
+            continue
+
+        nodes_by_id = {n["id"]: n for n in nodes if isinstance(n, dict) and "id" in n}
+        links_by_id = {lk[0]: lk for lk in links if isinstance(lk, list) and len(lk) >= 6}
+
+        for node in nodes:
+            if node.get("type") != "MAINodes_H3SurgicalRetake":
+                continue
+            retake_nodes_checked += 1
+            nid = node["id"]
+
+            # (a) Trace base_latent upstream provenance transitively across LATENT edges
+            base_inp = next((i for i in node.get("inputs", []) if i.get("name") == "base_latent"), None)
+            assert base_inp is not None and base_inp.get("link") is not None, (
+                f"{wf_path.name} node #{nid}: base_latent must be wired"
+            )
+            visited_links: set[int] = set()
+            queue = [base_inp["link"]]
+            while queue:
+                lid = queue.pop(0)
+                if lid in visited_links:
+                    continue
+                visited_links.add(lid)
+                lk = links_by_id[lid]
+                _, src_id, src_slot, _, _, ltype = lk
+                src_node = nodes_by_id[src_id]
+                src_type = str(src_node.get("type", ""))
+                src_outs = src_node.get("outputs", [])
+                src_out_name = str(src_outs[src_slot].get("name", "")) if src_slot < len(src_outs) else ""
+
+                assert src_out_name != "exit_latent", (
+                    f"{wf_path.name} node #{nid}: base_latent traces to 1-frame exit_latent on #{src_id} ({src_type})"
+                )
+                assert src_type != "MAINodes_H3RetconShear", (
+                    f"{wf_path.name} node #{nid}: base_latent traces to MAINodes_H3RetconShear (#{src_id})"
+                )
+                assert "select_exit_frame" not in src_type.lower() and "exit_latent" not in src_type.lower(), (
+                    f"{wf_path.name} node #{nid}: base_latent traces to exit-frame slicer #{src_id} ({src_type})"
+                )
+
+                for up_inp in src_node.get("inputs", []):
+                    if up_inp.get("type") == "LATENT" and up_inp.get("link") is not None:
+                        queue.append(up_inp["link"])
+
+            # (b) Exact 17*k + 5 frame count predicate from h3_surgical_retake_math.py
+            wvals = node.get("widgets_values") or []
+            assert len(wvals) > 8, f"{wf_path.name} node #{nid}: missing total_frames widget at index 8"
+            total_frames = int(wvals[8])
+            assert total_frames >= 22 and (total_frames - 5) % 17 == 0, (
+                f"{wf_path.name} node #{nid}: illegal total_frames={total_frames} (must satisfy 17*k + 5, F >= 22)"
+            )
+            n_lat = 2 + 5 * ((total_frames - 5) // 17)
+            assert srm._is_standard_h3_causal_vae_geometry(total_frames, n_lat) is True
+
+    assert retake_nodes_checked >= 1, "Expected at least one MAINodes_H3SurgicalRetake node in examples/*.json"
+
+    # (c) Verify link 34 (20.active_latent -> 23.keyframe) remains intact in 3-shot workflow
+    ms_wf = json.loads((examples_dir / "kvdeck_multishot_prior_scene_memory.json").read_text(encoding="utf-8"))
+    link_34 = next((lk for lk in ms_wf["links"] if lk[0] == 34), None)
+    assert link_34 == [34, 20, 2, 23, 1, "LATENT"], f"Link 34 broken: {link_34!r}"
+    link_48 = next((lk for lk in ms_wf["links"] if lk[0] == 48), None)
+    assert link_48 is not None and link_48[1] != 20 and link_48[3] == 30 and link_48[4] == 1, (
+        f"Link 48 must feed full clip latent into 30.base_latent, got {link_48!r}"
+    )
