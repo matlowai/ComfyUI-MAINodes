@@ -1,8 +1,8 @@
 {
   "id": "b6a3d1f0-8c42-4e9b-91d7-3a219ab0c306",
   "revision": 0,
-  "last_node_id": 22,
-  "last_link_id": 33,
+  "last_node_id": 31,
+  "last_link_id": 50,
   "nodes": [
     {
       "id": 1,
@@ -43,7 +43,7 @@
         {
           "name": "CLIP",
           "type": "CLIP",
-          "links": [2, 3, 4, 5, 6]
+          "links": [2, 3, 4, 5, 6, 19, 22, 25, 31]
         }
       ],
       "properties": {
@@ -111,9 +111,9 @@
         "Node name for S&R": "MAINodes_H3TextBrickCompile"
       },
       "widgets_values": [
-        "world_kyoto_night",
+        "world_alchemy_tale",
         "world",
-        "Rainy Kyoto night, warm paper-lantern glow on wet cobblestones, 35mm anamorphic film grain, subtle mist. ",
+        "Warm candlelit fantasy realism, rich 35mm anamorphic film grain, tactile brass and stone surfaces, crisp acoustic ambience. ",
         "fp8_e4m3fn",
         false,
         true,
@@ -159,9 +159,9 @@
         "Node name for S&R": "MAINodes_H3TextBrickCompile"
       },
       "widgets_values": [
-        "cast_protagonist",
+        "cast_alchemist",
         "cast",
-        "A woman in her late twenties wearing a tailored burgundy wool coat, warm alto voice speaking calmly, dark brown eyes. ",
+        "An apprentice alchemist in a tailored burgundy wool coat, warm alto voice speaking calmly, dark brown eyes. ",
         "fp8_e4m3fn",
         false,
         true,
@@ -173,7 +173,7 @@
     {
       "id": 6,
       "type": "MAINodes_H3TextBrickCompile",
-      "title": "Shot 1 · Compile T1 Room A Study",
+      "title": "Shot 1 · Compile T1 Room A (Alchemy Sanctum)",
       "pos": [460, 620],
       "size": [360, 260],
       "flags": {},
@@ -202,9 +202,9 @@
         "Node name for S&R": "MAINodes_H3TextBrickCompile"
       },
       "widgets_values": [
-        "room_a_study",
+        "room_a_alchemy_sanctum",
         "location",
-        "Inside a quiet cedar-paneled study with tatami mats, low lacquer writing desk, brass desk lamp, rain streaking the shoji window. ",
+        "Inside a vaulted stone alchemy sanctum with oak apothecary shelves, amber glass alembics, flickering tallow candles, and a carved stone pedestal holding a glowing golden chalice. ",
         "fp8_e4m3fn",
         true,
         true,
@@ -216,7 +216,7 @@
     {
       "id": 7,
       "type": "LoadLatent",
-      "title": "Shot 1 · Established Room Keyframe Latent",
+      "title": "Shot 1 · Room A Post-Pickup Clip Latent",
       "pos": [0, 420],
       "size": [400, 70],
       "flags": {},
@@ -227,14 +227,14 @@
         {
           "name": "LATENT",
           "type": "LATENT",
-          "links": [11]
+          "links": [11, 24]
         }
       ],
       "properties": {
         "Node name for S&R": "LoadLatent"
       },
       "widgets_values": [
-        "shot1_room_a_established.latent"
+        "shot1_alchemy_sanctum_pickup.latent"
       ]
     },
     {
@@ -280,7 +280,7 @@
       },
       "widgets_values": [
         "pin_t0",
-        "world_kyoto_night",
+        "world_alchemy_tale",
         "{}",
         true
       ]
@@ -333,7 +333,7 @@
       },
       "widgets_values": [
         "pin_t0",
-        "cast_protagonist",
+        "cast_alchemist",
         "{}",
         true
       ]
@@ -368,7 +368,7 @@
         {
           "name": "scene_bank",
           "type": "KVDECK_SCENE_BANK",
-          "links": [14, 15, 22]
+          "links": [14, 15, 20]
         },
         {
           "name": "active_brick",
@@ -378,7 +378,7 @@
         {
           "name": "active_latent",
           "type": "LATENT",
-          "links": [16, 25]
+          "links": []
         },
         {
           "name": "summary",
@@ -392,14 +392,14 @@
       "widgets_values": [
         "store_location_t1",
         "room_a",
-        "{\"set\": \"Room A Study\", \"lighting\": \"brass desk lamp\", \"shot\": \"shot_1\"}",
+        "{\"set\": \"Alchemy Sanctum\", \"prop_state\": \"chalice_picked_up\", \"shot\": \"shot_1\"}",
         true
       ]
     },
     {
       "id": 11,
       "type": "MAINodes_H3TextBrickAssemble",
-      "title": "Shot 1 · Assemble Conditioning",
+      "title": "Shot 1 · Assemble Conditioning (Pickup + Exit)",
       "pos": [1210, 40],
       "size": [340, 220],
       "flags": {},
@@ -421,7 +421,7 @@
         {
           "name": "conditioning",
           "type": "CONDITIONING",
-          "links": [17, 26]
+          "links": [16]
         },
         {
           "name": "telemetry",
@@ -433,7 +433,7 @@
         "Node name for S&R": "MAINodes_H3TextBrickAssemble"
       },
       "widgets_values": [
-        "She sets her leather satchel beside the brass desk lamp and speaks calmly toward the rain-streaked shoji window.",
+        "She lifts the glowing golden chalice from the carved stone pedestal, leaving the pedestal empty, and walks out through the heavy oak doorway.",
         "mode2b_cacheblend_10pct",
         0.1,
         true,
@@ -444,7 +444,7 @@
     {
       "id": 12,
       "type": "MAINodes_H3XAttnSalienceTap",
-      "title": "Shot 1 · Salience Tap (Read-Only)",
+      "title": "Shot 1 · Salience Tap (Read-Only Subject/Prop)",
       "pos": [1210, 290],
       "size": [340, 250],
       "flags": {},
@@ -464,19 +464,19 @@
         {
           "name": "conditioning",
           "type": "CONDITIONING",
-          "link": 17
+          "link": 16
         }
       ],
       "outputs": [
         {
           "name": "model",
           "type": "MODEL",
-          "links": [18]
+          "links": [35]
         },
         {
           "name": "salience_handle",
           "type": "H3_SALIENCE_HANDLE",
-          "links": [19, 24]
+          "links": [38, 49]
         },
         {
           "name": "report",
@@ -488,13 +488,13 @@
         "Node name for S&R": "MAINodes_H3XAttnSalienceTap"
       },
       "widgets_values": [
-        "woman burgundy coat leather satchel brass desk lamp",
-        "woman,coat,satchel",
+        "apprentice alchemist burgundy coat golden chalice stone pedestal",
+        "alchemist,coat,chalice",
         "16,20,24,28,32,36,40,44",
-        0.0,
-        0.5,
+        0.2,
+        0.8,
         1024,
-        8
+        4
       ]
     },
     {
@@ -517,12 +517,12 @@
         {
           "name": "plato_read_emb",
           "type": "PLATO_READ_EMB",
-          "links": [20]
+          "links": [17]
         },
         {
           "name": "vit_emb",
           "type": "TENSOR",
-          "links": [21, 27, 28]
+          "links": [18, 39, 40]
         },
         {
           "name": "concat_4head",
@@ -558,12 +558,12 @@
         {
           "name": "plato_read_emb",
           "type": "PLATO_READ_EMB",
-          "link": 20
+          "link": 17
         },
         {
           "name": "vit_emb",
           "type": "TENSOR",
-          "link": 21
+          "link": 18
         }
       ],
       "outputs": [
@@ -600,49 +600,490 @@
         "save",
         "snap/world_memory",
         "set_snapshot",
-        "room_a_study",
+        "room_a_alchemy_sanctum",
         "",
         "",
         "",
         "",
         "",
         "shot_1",
-        "Shot 1 canonical Room A + Cast + PlatoRead r=512 BF16 anchor",
+        "Shot 1 canonical Alchemy Sanctum + Cast + PlatoRead r=512 BF16 anchor",
         0,
         "bf16"
       ]
     },
     {
       "id": 15,
-      "type": "MAINodes_H3DynamicRoomBrick",
-      "title": "Shot 2 · Return to Room A (Dynamic Room Brick)",
+      "type": "MAINodes_H3TextBrickCompile",
+      "title": "Shot 2 · Compile T1 Room B (Clown Gift-Wrap Room)",
       "pos": [2020, 40],
-      "size": [360, 320],
+      "size": [360, 260],
       "flags": {},
       "order": 14,
       "mode": 0,
       "inputs": [
         {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [21]
+        },
+        {
+          "name": "info",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "room_b_clown_giftwrap",
+        "location",
+        "Inside a bright festive gift-wrap workshop with pastel polka-dot wallpaper, colorful ribbon spools, stacked wrapped presents, bright daylight, and a cheerful clown tying a giant red bow. ",
+        "fp8_e4m3fn",
+        true,
+        true,
+        1.0,
+        "Scene description and visual continuity notes:\n",
+        true
+      ]
+    },
+    {
+      "id": 16,
+      "type": "MAINodes_H3SceneBankStore",
+      "title": "Shot 2 · SceneBank Store Room B (Yoinks Room A)",
+      "pos": [2020, 330],
+      "size": [360, 195],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 20
+        },
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 21
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [23, 27]
+        },
+        {
+          "name": "active_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": []
+        },
+        {
+          "name": "active_latent",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "store_location_t1",
+        "room_b",
+        "{\"set\": \"Clown Gift-Wrap Room\", \"shot\": \"shot_2\"}",
+        true
+      ]
+    },
+    {
+      "id": 17,
+      "type": "MAINodes_H3TextBrickAssemble",
+      "title": "Shot 2 · Assemble Room B Detour Conditioning",
+      "pos": [2020, 560],
+      "size": [360, 220],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 22
+        },
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 23
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "links": []
+        },
+        {
+          "name": "telemetry",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickAssemble"
+      },
+      "widgets_values": [
+        "She steps into the bright gift-wrap workshop, smiles as the clown hands her a wrapped box with a satin ribbon, and turns back toward the exit.",
+        "mode2b_cacheblend_10pct",
+        0.1,
+        true,
+        "room_b",
+        "{}"
+      ]
+    },
+    {
+      "id": 18,
+      "type": "MAINodes_H3RetconShear",
+      "title": "Shot 3 · RetconShear (Excise Chalice + Select lat_post)",
+      "pos": [2440, 40],
+      "size": [380, 380],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video_latent",
+          "type": "LATENT",
+          "link": 24
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cleaned_prompt",
+          "type": "STRING",
+          "links": [26]
+        },
+        {
+          "name": "exit_latent",
+          "type": "LATENT",
+          "links": [29]
+        },
+        {
+          "name": "ref_metadata_json",
+          "type": "STRING",
+          "links": [30]
+        },
+        {
+          "name": "zero_residual_ok",
+          "type": "BOOLEAN",
+          "links": []
+        },
+        {
+          "name": "diagnostics",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3RetconShear"
+      },
+      "widgets_values": [
+        "room_a",
+        "Inside a vaulted stone alchemy sanctum with oak apothecary shelves, amber glass alembics, flickering tallow candles, and a carved stone pedestal holding a glowing golden chalice.",
+        "glowing golden chalice",
+        "",
+        -1,
+        "Through the heavy oak doorway, warm candlelit shadows stretch across the stone floor toward the carved stone pedestal.",
+        "",
+        0.15,
+        12,
+        0.0,
+        true
+      ]
+    },
+    {
+      "id": 19,
+      "type": "MAINodes_H3TextBrickCompile",
+      "title": "Shot 3 · Compile T1 Room A (Mutated Post-Pickup)",
+      "pos": [2440, 450],
+      "size": [380, 260],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 25
+        },
+        {
+          "name": "text",
+          "type": "STRING",
+          "link": 26,
+          "widget": {
+            "name": "text"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [28]
+        },
+        {
+          "name": "info",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "room_a_alchemy_sanctum_mutated",
+        "location",
+        "",
+        "fp8_e4m3fn",
+        true,
+        true,
+        1.15,
+        "Scene description and visual continuity notes:\n",
+        true
+      ]
+    },
+    {
+      "id": 20,
+      "type": "MAINodes_H3SceneBankStore",
+      "title": "Shot 3 · SceneBank Reload Mutated Room A (lat_post)",
+      "pos": [2440, 740],
+      "size": [380, 200],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 27
+        },
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 28
+        },
+        {
+          "name": "location_latent",
+          "type": "LATENT",
+          "link": 29
+        },
+        {
+          "name": "ref_metadata_json",
+          "type": "STRING",
+          "link": 30,
+          "widget": {
+            "name": "ref_metadata_json"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [32, 42]
+        },
+        {
+          "name": "active_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": []
+        },
+        {
+          "name": "active_latent",
+          "type": "LATENT",
+          "links": [34, 48]
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "store_location_t1",
+        "room_a",
+        "{}",
+        true
+      ]
+    },
+    {
+      "id": 21,
+      "type": "MAINodes_H3TextBrickAssemble",
+      "title": "Shot 3 · Assemble Mutated Room A Return Conditioning",
+      "pos": [2860, 720],
+      "size": [360, 220],
+      "flags": {},
+      "order": 20,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 31
+        },
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 32
+        }
+      ],
+      "outputs": [
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "links": [50]
+        },
+        {
+          "name": "telemetry",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickAssemble"
+      },
+      "widgets_values": [
+        "She steps back through the heavy oak doorway into the alchemy sanctum, glancing at the bare carved stone pedestal beside the flickering tallow candles.",
+        "mode2b_cacheblend_10pct",
+        0.1,
+        true,
+        "room_a",
+        "{}"
+      ]
+    },
+    {
+      "id": 22,
+      "type": "LoadLatent",
+      "title": "Shot 3 · Carried Window AV Latent (Return to Room A)",
+      "pos": [2860, 40],
+      "size": [360, 75],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [33]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadLatent"
+      },
+      "widgets_values": [
+        "shot3_return_alchemy_sanctum_window.latent"
+      ]
+    },
+    {
+      "id": 23,
+      "type": "H3ClownKeyframe",
+      "title": "Shot 3 · H3ClownKeyframe (keystone front · Grafts lat_post)",
+      "pos": [2860, 145],
+      "size": [360, 210],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": 33
+        },
+        {
+          "name": "keyframe",
+          "type": "LATENT",
+          "link": 34
+        },
+        {
           "name": "model",
           "type": "MODEL",
-          "link": 18
+          "link": 35
+        }
+      ],
+      "outputs": [
+        {
+          "name": "av_latent",
+          "type": "LATENT",
+          "links": [37]
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [36]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3ClownKeyframe"
+      },
+      "widgets_values": [
+        true,
+        "keystone front",
+        1,
+        ""
+      ],
+      "widgets_values_named": {
+        "enabled": true,
+        "placement": "keystone front",
+        "source_clip": 1,
+        "latent_folder": ""
+      }
+    },
+    {
+      "id": 24,
+      "type": "MAINodes_H3DynamicRoomBrick",
+      "title": "Shot 3 · H3DynamicRoomBrick (wide_lock_free_subject)",
+      "pos": [3260, 40],
+      "size": [360, 320],
+      "flags": {},
+      "order": 23,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 36
         },
         {
           "name": "latent",
           "type": "LATENT",
-          "link": 16
+          "link": 37
         },
         {
           "name": "salience_handle",
           "type": "H3_SALIENCE_HANDLE",
-          "link": 19
+          "link": 38
         }
       ],
       "outputs": [
         {
           "name": "model",
           "type": "MODEL",
-          "links": [23]
+          "links": [47]
         },
         {
           "name": "salience_preview",
@@ -652,7 +1093,7 @@
         {
           "name": "report",
           "type": "STRING",
-          "links": [29]
+          "links": [43]
         }
       ],
       "properties": {
@@ -660,13 +1101,13 @@
       },
       "widgets_values": [
         "wide_lock_free_subject",
-        10.0,
+        20.0,
         "16,20,24,28,32,36,40,44",
         0.0,
         0.85,
-        0.15,
-        0.9,
-        0.35,
+        0.05,
+        0.99,
+        0.42,
         0.05,
         true,
         -1,
@@ -675,19 +1116,19 @@
       ]
     },
     {
-      "id": 16,
+      "id": 25,
       "type": "MAINodes_PlatoKeyVLV4Bridge",
-      "title": "Shot 2 · PlatoKey-VL v4 Polish Bridge (BF16)",
-      "pos": [2020, 390],
+      "title": "Shot 3 · PlatoKey-VL v4 Polish Bridge (BF16)",
+      "pos": [3260, 390],
       "size": [360, 195],
       "flags": {},
-      "order": 15,
+      "order": 24,
       "mode": 0,
       "inputs": [
         {
           "name": "features",
           "type": "TENSOR",
-          "link": 27
+          "link": 39
         }
       ],
       "outputs": [
@@ -709,13 +1150,13 @@
       ]
     },
     {
-      "id": 17,
+      "id": 26,
       "type": "MAINodes_PlatoReadR512Projector",
-      "title": "Shot 2 · Step-4 Block-30 Readout (z_step4)",
-      "pos": [2020, 615],
+      "title": "Shot 3 · Step-4 Block-30 Readout (z_step4)",
+      "pos": [3260, 615],
       "size": [360, 175],
       "flags": {},
-      "order": 16,
+      "order": 25,
       "mode": 0,
       "inputs": [
         {
@@ -728,12 +1169,12 @@
         {
           "name": "plato_read_emb",
           "type": "PLATO_READ_EMB",
-          "links": [30]
+          "links": [44]
         },
         {
           "name": "vit_emb",
           "type": "TENSOR",
-          "links": [31, 32]
+          "links": [41, 45]
         },
         {
           "name": "concat_4head",
@@ -752,24 +1193,24 @@
       ]
     },
     {
-      "id": 18,
+      "id": 27,
       "type": "MAINodes_Step4HolonomyGate",
-      "title": "Shot 2 · Step-4 Holonomy OOD Guard (AUROC 0.9987)",
-      "pos": [2430, 430],
+      "title": "Shot 3 · Step-4 Holonomy OOD Guard (AUROC 0.9987)",
+      "pos": [3670, 400],
       "size": [360, 195],
       "flags": {},
-      "order": 17,
+      "order": 26,
       "mode": 0,
       "inputs": [
         {
           "name": "z_ref",
           "type": "TENSOR",
-          "link": 28
+          "link": 40
         },
         {
           "name": "z_step4",
           "type": "TENSOR",
-          "link": 31
+          "link": 41
         }
       ],
       "outputs": [
@@ -791,7 +1232,7 @@
         {
           "name": "status_json",
           "type": "STRING",
-          "links": [33]
+          "links": [46]
         }
       ],
       "properties": {
@@ -804,39 +1245,39 @@
       ]
     },
     {
-      "id": 19,
+      "id": 28,
       "type": "MAINodes_SnapWorldMemoryRecord",
-      "title": "Shot 2 · Append Holonomy + RoomBrick Record (v2)",
-      "pos": [2430, 660],
+      "title": "Shot 3 · Append Mutated Return + Holonomy Record (v2)",
+      "pos": [3670, 630],
       "size": [360, 310],
       "flags": {},
-      "order": 18,
+      "order": 27,
       "mode": 0,
       "inputs": [
         {
           "name": "scene_bank",
           "type": "KVDECK_SCENE_BANK",
-          "link": 22
+          "link": 42
         },
         {
           "name": "room_brick_report",
           "type": "STRING",
-          "link": 29
+          "link": 43
         },
         {
           "name": "plato_read_emb",
           "type": "PLATO_READ_EMB",
-          "link": 30
+          "link": 44
         },
         {
           "name": "vit_emb",
           "type": "TENSOR",
-          "link": 32
+          "link": 45
         },
         {
           "name": "holonomy_status_json",
           "type": "STRING",
-          "link": 33
+          "link": 46
         }
       ],
       "outputs": [
@@ -873,24 +1314,24 @@
         "save",
         "snap/world_memory",
         "set_snapshot",
-        "room_a_study",
+        "room_a_alchemy_sanctum",
         "",
         "",
         "",
-        "shot_2",
-        "Shot 2 return-to-room verified by Step-4 Holonomy Gate",
+        "shot_3",
+        "Shot 3 mutated Room A return verified by RetconShear + H3ClownKeyframe + H3DynamicRoomBrick + Step-4 Holonomy",
         0,
         "bf16"
       ]
     },
     {
-      "id": 20,
+      "id": 29,
       "type": "MAINodes_SnapWorldMemoryRecord",
-      "title": "Shot 3 · Fail-Closed SHA-256 World Record Verify",
-      "pos": [2860, 420],
-      "size": [360, 260],
+      "title": "Shot 3b (Optional) · Fail-Closed SHA-256 World Record Verify",
+      "pos": [4100, 420],
+      "size": [380, 260],
       "flags": {},
-      "order": 19,
+      "order": 28,
       "mode": 0,
       "inputs": [],
       "outputs": [
@@ -927,47 +1368,47 @@
         "verify",
         "snap/world_memory",
         "set_snapshot",
-        "room_a_study",
+        "room_a_alchemy_sanctum",
         "",
         "",
         "",
         "",
         "",
-        "shot_3",
-        "Verify canonical Room A record before Shot 3 surgical retake",
+        "shot_3b",
+        "Verify canonical Alchemy Sanctum record before optional Shot-3b intra-clip retake",
         0,
         "bf16"
       ]
     },
     {
-      "id": 21,
+      "id": 30,
       "type": "MAINodes_H3SurgicalRetake",
-      "title": "Shot 3 · Surgical Retake (Prop/Action Edit)",
-      "pos": [2860, 40],
+      "title": "Shot 3b (Optional) · Intra-Clip Director Surgical Retake",
+      "pos": [4100, 40],
       "size": [380, 340],
       "flags": {},
-      "order": 20,
+      "order": 29,
       "mode": 0,
       "inputs": [
         {
           "name": "model",
           "type": "MODEL",
-          "link": 23
+          "link": 47
         },
         {
           "name": "base_latent",
           "type": "LATENT",
-          "link": 25
+          "link": 48
         },
         {
           "name": "salience_handle",
           "type": "H3_SALIENCE_HANDLE",
-          "link": 24
+          "link": 49
         },
         {
           "name": "base_conditioning",
           "type": "CONDITIONING",
-          "link": 26
+          "link": 50
         }
       ],
       "outputs": [
@@ -1029,13 +1470,13 @@
       ]
     },
     {
-      "id": 22,
+      "id": 31,
       "type": "Note",
       "title": "Arc 3 P06 · 3-Shot Prior-Scene World-Memory Guide",
-      "pos": [2860, 710],
-      "size": [480, 270],
+      "pos": [4100, 710],
+      "size": [480, 290],
       "flags": {},
-      "order": 21,
+      "order": 30,
       "mode": 0,
       "inputs": [],
       "outputs": [],
@@ -1043,7 +1484,7 @@
         "text": ""
       },
       "widgets_values": [
-        "ARC 3 P06 · 3-SHOT PRIOR-SCENE WORLD-MEMORY LOOP\n\n1. SHOT 1 (Establish): Stock INT8 ConvRot (20.97 GB) + stock comfy_kitchen Video VAE (Rule #9) or MAINodes_H3AlphaV03Loader for Alpha v0.4 hardware tiers. Compile T0/T1 bricks -> SceneBank -> PlatoRead r=512 (native BF16) -> Save canonical snap_world JSON (v1).\n2. SHOT 2 (Return to Room): H3DynamicRoomBrick locks Room A geometry + PlatoKey-VL v4 bridges prior vit_emb into 5120-d conditioning + Step-4 Holonomy Gate guards against OOD drift (AUROC 0.9987) -> Append v2 to snap_world JSON.\n3. SHOT 3 (Surgical Retake): Fail-closed SHA-256 verify of snap_world JSON -> H3SurgicalRetake edits prop/action while preserving Shot-1 room & character continuity.\n\nSAFETY: Native BF16 ONLY on PlatoRead/PlatoKey/Holonomy (FP16 overflows H3 Block-30 kappa=2,107, max|x|=164,155 > 65,504)."
+        "ARC 3 P06 · 3-SHOT PRIOR-SCENE WORLD-MEMORY LOOP\n\n1. SHOT 1 (Room A Establish + Prop Mutation + Exit): Stock INT8 ConvRot (20.97 GB) + stock comfy_kitchen Video VAE (Rule #9). Compile T0 World/Cast + T1 Alchemy Sanctum -> attach MAINodes_H3XAttnSalienceTap -> PlatoRead r=512 (native BF16) -> Save canonical snap_world JSON (v1).\n2. SHOT 2 (Room B Detour): Compile T1 Clown Gift-Wrap Room -> SceneBank yoinks Room A to CPU RAM -> generate completely different Room B with zero Room-A bleed.\n3. SHOT 3 (Return to Mutated Room A): MAINodes_H3RetconShear excises the picked-up golden chalice and selects post-pickup exit latent lat_post -> H3ClownKeyframe (placement='keystone front') MUST wire BEFORE MAINodes_H3DynamicRoomBrick(preset='wide_lock_free_subject') so clown_keyframe_slots are active (avoiding silent passthrough!) -> Step-4 Holonomy OOD Guard (AUROC 0.9987) -> Append v2 to snap_world JSON.\n4. SHOT 3b (Optional Intra-Clip Director Retake): Fail-closed SHA-256 verify -> MAINodes_H3SurgicalRetake.\n\nSAFETY: Native BF16 ONLY on PlatoRead/PlatoKey/Holonomy (FP16 overflows H3 Block-30 kappa=2,107, max|x|=164,155 > 65,504)."
       ]
     }
   ],
@@ -1063,24 +1504,41 @@
     [13, 9, 0, 10, 0, "KVDECK_SCENE_BANK"],
     [14, 10, 0, 11, 1, "KVDECK_SCENE_BANK"],
     [15, 10, 0, 14, 0, "KVDECK_SCENE_BANK"],
-    [16, 10, 2, 15, 1, "LATENT"],
-    [17, 11, 0, 12, 2, "CONDITIONING"],
-    [18, 12, 0, 15, 0, "MODEL"],
-    [19, 12, 1, 15, 2, "H3_SALIENCE_HANDLE"],
-    [20, 13, 0, 14, 1, "PLATO_READ_EMB"],
-    [21, 13, 1, 14, 2, "TENSOR"],
-    [22, 10, 0, 19, 0, "KVDECK_SCENE_BANK"],
-    [23, 15, 0, 21, 0, "MODEL"],
-    [24, 12, 1, 21, 2, "H3_SALIENCE_HANDLE"],
-    [25, 10, 2, 21, 1, "LATENT"],
-    [26, 11, 0, 21, 3, "CONDITIONING"],
-    [27, 13, 1, 16, 0, "TENSOR"],
-    [28, 13, 1, 18, 0, "TENSOR"],
-    [29, 15, 2, 19, 1, "STRING"],
-    [30, 17, 0, 19, 2, "PLATO_READ_EMB"],
-    [31, 17, 1, 18, 1, "TENSOR"],
-    [32, 17, 1, 19, 3, "TENSOR"],
-    [33, 18, 3, 19, 4, "STRING"]
+    [16, 11, 0, 12, 2, "CONDITIONING"],
+    [17, 13, 0, 14, 1, "PLATO_READ_EMB"],
+    [18, 13, 1, 14, 2, "TENSOR"],
+    [19, 2, 0, 15, 0, "CLIP"],
+    [20, 10, 0, 16, 0, "KVDECK_SCENE_BANK"],
+    [21, 15, 0, 16, 1, "KVDECK_TEXT_BRICK"],
+    [22, 2, 0, 17, 0, "CLIP"],
+    [23, 16, 0, 17, 1, "KVDECK_SCENE_BANK"],
+    [24, 7, 0, 18, 0, "LATENT"],
+    [25, 2, 0, 19, 0, "CLIP"],
+    [26, 18, 0, 19, 1, "STRING"],
+    [27, 16, 0, 20, 0, "KVDECK_SCENE_BANK"],
+    [28, 19, 0, 20, 1, "KVDECK_TEXT_BRICK"],
+    [29, 18, 1, 20, 2, "LATENT"],
+    [30, 18, 2, 20, 3, "STRING"],
+    [31, 2, 0, 21, 0, "CLIP"],
+    [32, 20, 0, 21, 1, "KVDECK_SCENE_BANK"],
+    [33, 22, 0, 23, 0, "LATENT"],
+    [34, 20, 2, 23, 1, "LATENT"],
+    [35, 12, 0, 23, 2, "MODEL"],
+    [36, 23, 1, 24, 0, "MODEL"],
+    [37, 23, 0, 24, 1, "LATENT"],
+    [38, 12, 1, 24, 2, "H3_SALIENCE_HANDLE"],
+    [39, 13, 1, 25, 0, "TENSOR"],
+    [40, 13, 1, 27, 0, "TENSOR"],
+    [41, 26, 1, 27, 1, "TENSOR"],
+    [42, 20, 0, 28, 0, "KVDECK_SCENE_BANK"],
+    [43, 24, 2, 28, 1, "STRING"],
+    [44, 26, 0, 28, 2, "PLATO_READ_EMB"],
+    [45, 26, 1, 28, 3, "TENSOR"],
+    [46, 27, 3, 28, 4, "STRING"],
+    [47, 24, 0, 30, 0, "MODEL"],
+    [48, 20, 2, 30, 1, "LATENT"],
+    [49, 12, 1, 30, 2, "H3_SALIENCE_HANDLE"],
+    [50, 21, 0, 30, 3, "CONDITIONING"]
   ],
   "groups": [
     {
@@ -1093,7 +1551,7 @@
     },
     {
       "id": 2,
-      "title": "1. Shot 1 — Establish Room + Character + Voice & Save Canonical snap_world Record",
+      "title": "1. Shot 1 — Room A (Alchemy Sanctum) Establish + Prop Pickup & Exit + Save v1",
       "bounding": [440, -20, 1540, 920],
       "color": "#2a5d46",
       "font_size": 20,
@@ -1101,16 +1559,24 @@
     },
     {
       "id": 3,
-      "title": "2. Shot 2 — Return to Room (H3DynamicRoomBrick + PlatoKey-VL v4 + Step-4 Holonomy)",
-      "bounding": [2000, -20, 810, 1010],
-      "color": "#6e3d8b",
+      "title": "2. Shot 2 — Room B Detour (Clown Gift-Wrap Room · Zero Room A)",
+      "bounding": [2000, -20, 400, 820],
+      "color": "#8b5e3c",
       "font_size": 20,
       "flags": {}
     },
     {
       "id": 4,
-      "title": "3. Shot 3 — Fail-Closed Verify + H3SurgicalRetake Prop/Action Edit",
-      "bounding": [2840, -20, 520, 1020],
+      "title": "3. Shot 3 — Return to Mutated Room A (RetconShear + H3ClownKeyframe + H3DynamicRoomBrick + Holonomy)",
+      "bounding": [2420, -20, 1630, 1000],
+      "color": "#6e3d8b",
+      "font_size": 20,
+      "flags": {}
+    },
+    {
+      "id": 5,
+      "title": "4. Shot 3b (Optional) — Fail-Closed Verify + Intra-Clip Director Surgical Retake",
+      "bounding": [4080, -20, 520, 1040],
       "color": "#5c4a2a",
       "font_size": 20,
       "flags": {}
@@ -1119,7 +1585,7 @@
   "config": {},
   "extra": {
     "ds": {
-      "scale": 0.45,
+      "scale": 0.35,
       "offset": [40, 60]
     }
   },

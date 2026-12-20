@@ -711,6 +711,10 @@ STOCK_COMFYUI_NODE_CONTRACTS = {
     "VAELoader": {"outputs": ("VAE",)},
     "LoadLatent": {"outputs": ("LATENT",)},
     "Note": {"outputs": ()},
+    "H3ClownKeyframe": {
+        "inputs": {"latent": "LATENT", "keyframe": "LATENT", "model": "MODEL"},
+        "outputs": ("LATENT", "MODEL"),
+    },
 }
 
 
@@ -725,6 +729,8 @@ def test_multishot_prior_scene_memory_workflow_json_contracts():
     assert "comfy_kitchen" in readme_text
     assert "Alpha v0.4" in readme_text
     assert "BF16" in readme_text
+    assert "H3ClownKeyframe" in readme_text
+    assert "MAINodes_H3RetconShear" in readme_text
 
     wf = json.loads(wf_path.read_text(encoding="utf-8"))
     assert isinstance(wf.get("nodes"), list) and len(wf["nodes"]) >= 10
@@ -778,7 +784,13 @@ def test_multishot_prior_scene_memory_workflow_json_contracts():
                     f"Node #{nid} ({ntype}) output[{idx}] type {out['type']!r} != {exp_t!r}"
                 )
         else:
-            exp_outs = STOCK_COMFYUI_NODE_CONTRACTS[ntype]["outputs"]
+            contract = STOCK_COMFYUI_NODE_CONTRACTS[ntype]
+            if "inputs" in contract:
+                for inp in node.get("inputs", []):
+                    iname = inp["name"]
+                    assert iname in contract["inputs"], f"Node #{nid} ({ntype}) unknown input {iname!r}"
+                    assert inp["type"] == contract["inputs"][iname]
+            exp_outs = contract["outputs"]
             outs = node.get("outputs", [])
             assert len(outs) == len(exp_outs)
             for out, exp_t in zip(outs, exp_outs):
@@ -824,15 +836,100 @@ def test_multishot_prior_scene_memory_workflow_json_contracts():
             for lid in out.get("links") or []:
                 assert lid in link_ids, f"Dangling output link {lid} on node #{nid}"
 
-    # Verify full 3-shot Arc 3 loop nodes are present
+    # Verify full 3-shot Arc 3 loop nodes are present (including RetconShear + H3ClownKeyframe)
     required_loop_nodes = {
         "MAINodes_H3SceneBankStore",
-        "MAINodes_PlatoReadR512Projector",
-        "MAINodes_SnapWorldMemoryRecord",
+        "MAINodes_H3XAttnSalienceTap",
+        "MAINodes_H3RetconShear",
+        "H3ClownKeyframe",
         "MAINodes_H3DynamicRoomBrick",
+        "MAINodes_PlatoReadR512Projector",
         "MAINodes_PlatoKeyVLV4Bridge",
         "MAINodes_Step4HolonomyGate",
+        "MAINodes_SnapWorldMemoryRecord",
         "MAINodes_H3SurgicalRetake",
     }
     missing_loop = required_loop_nodes - seen_types
     assert not missing_loop, f"Workflow missing required 3-shot loop nodes: {sorted(missing_loop)}"
+
+    # Regression: H3ClownKeyframe MUST use keystone/capstone front placement and wire BEFORE
+    # MAINodes_H3DynamicRoomBrick on both MODEL and LATENT (otherwise DynamicRoomBrick falls back
+    # to silent passthrough because clown_keyframe_slots is empty).
+    clown_nodes = [n for n in wf["nodes"] if n["type"] == "H3ClownKeyframe"]
+    room_brick_nodes = [n for n in wf["nodes"] if n["type"] == "MAINodes_H3DynamicRoomBrick"]
+    retcon_nodes = [n for n in wf["nodes"] if n["type"] == "MAINodes_H3RetconShear"]
+    assert len(clown_nodes) >= 1
+    assert len(room_brick_nodes) >= 1
+    assert len(retcon_nodes) >= 1
+
+    clown_node = clown_nodes[0]
+    room_brick_node = room_brick_nodes[0]
+    retcon_node = retcon_nodes[0]
+
+    clown_vals = clown_node.get("widgets_values") or []
+    assert any(
+        isinstance(v, str) and v.strip().lower() in ("keystone front", "capstone front")
+        for v in clown_vals
+    ), f"H3ClownKeyframe must use 'keystone front' or 'capstone front' placement, got {clown_vals!r}"
+    assert room_brick_node["widgets_values"][0] == "wide_lock_free_subject"
+
+    clown_to_brick_types = {
+        ltype
+        for _, src_id, _, dst_id, _, ltype in wf["links"]
+        if src_id == clown_node["id"] and dst_id == room_brick_node["id"]
+    }
+    assert {"MODEL", "LATENT"}.issubset(clown_to_brick_types), (
+        f"H3ClownKeyframe (#{clown_node['id']}) must wire BOTH MODEL and LATENT into "
+        f"MAINodes_H3DynamicRoomBrick (#{room_brick_node['id']}), got {clown_to_brick_types!r}"
+    )
+
+    # Verify RetconShear wires cleaned_prompt and exit_latent (lat_post) into the return shot
+    retcon_out_types = {
+        ltype
+        for _, src_id, _, _, _, ltype in wf["links"]
+        if src_id == retcon_node["id"]
+    }
+    assert {"STRING", "LATENT"}.issubset(retcon_out_types), (
+        f"MAINodes_H3RetconShear must wire cleaned_prompt (STRING) and exit_latent (LATENT), "
+        f"got {retcon_out_types!r}"
+    )
+
+    # Verify Room B detour slot exists in SceneBank stores (true 3-shot Room A -> Room B -> Room A loop)
+    scene_bank_slots = {
+        n["widgets_values"][1]
+        for n in wf["nodes"]
+        if n["type"] == "MAINodes_H3SceneBankStore" and len(n.get("widgets_values") or []) >= 2
+    }
+    assert "room_a" in scene_bank_slots and "room_b" in scene_bank_slots, (
+        f"Workflow must model Room A -> Room B -> Mutated Room A loop, got slots {sorted(scene_bank_slots)}"
+    )
+
+
+def test_h3_salience_handle_summary_no_deadlock():
+    """Regression: H3SalienceHandle.summary() calls memory_bytes() under self._lock (must be RLock)."""
+    import concurrent.futures
+    import time
+    import kvdeck_text_bricks as ktb
+
+    handle = ktb.H3SalienceHandle(
+        prompt="apprentice alchemist golden chalice",
+        entity_keywords=("alchemist", "chalice"),
+        entity_match={"matched_keywords": {"alchemist": [1], "chalice": [3]}},
+    )
+    handle.accumulate_cpu(
+        torch.rand(4, 8, 8, dtype=torch.float32),
+        grid_thw=(4, 8, 8),
+        block_idx=16,
+        step_idx=0,
+    )
+
+    t0 = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(handle.summary)
+        summary_str = fut.result(timeout=1.0)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 1.0, f"H3SalienceHandle.summary() took {elapsed:.3f}s"
+    assert "H3SalienceHandle(" in summary_str
+    assert "cpu_mem=" in summary_str
+    assert "count=1" in summary_str
