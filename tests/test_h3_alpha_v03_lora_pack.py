@@ -488,6 +488,21 @@ class _MockComfyModelPatcher:
             for cb in cb_list:
                 cb(self, timestep, model_options)
 
+    def detach(self, unpatch_all: bool = True) -> nn.Module:
+        self.eject_model()
+        if unpatch_all:
+            self.unpatch_model(self.offload_device, unpatch_weights=True)
+        else:
+            for cb_list in self.callbacks.get("on_detach_after", {}).values():
+                for cb in cb_list:
+                    cb(self, unpatch_all)
+        return self.model
+
+    def cleanup(self) -> None:
+        for cb_list in self.callbacks.get("on_cleanup", {}).values():
+            for cb in cb_list:
+                cb(self)
+
 
 # =============================================================================
 # Test 1: Λ_16 subblock_4x4 Bijection, Safetensors Round-Trip & All 3 Runtime Modes
@@ -2641,6 +2656,394 @@ def test_p1_4_alpha_v04_surgical_12gb_strip_widget_and_audit_causal_heads() -> N
     assert audit_attached["causal_heads_by_block"] == {0: [SYNTH_CAUSAL_HEAD], 48: [3]}
     # Ensure `_h3_alpha_v03_metadata` is invisible to state_dict()
     assert "_h3_alpha_v03_metadata" not in dit.state_dict()
+
+
+# =============================================================================
+# Test 25: P0 #1 — `blocks.0` INT8 `detect_unet_config` Zero-Copy Alias (`Alpha v0.4-Surgical`)
+# =============================================================================
+
+def test_p0_1_blocks0_int8_detect_unet_config_zero_copy_alias(tmp_path: Path) -> None:
+    """Verify `load_h3_alpha_v03_checkpoint` aliases `blocks.0.{attn.qkv_proj,mlp.fc1,attn.to_gate_compress}.weight`
+    to `*.weight_i8` strictly during `comfy.model_detection.detect_unet_config`:
+      1. Stock `detect_unet_config` fails with `KeyError` on `blocks.0.*weight_i8`-only state dicts without alias.
+      2. Through `load_h3_alpha_v03_checkpoint`, detection succeeds with exact shapes and ZERO tensor copies
+         (same tensor object & `data_ptr()`).
+      3. Zero aliased `.weight` keys leak into the caller `state_dict` or loaded model (`blocks.0` loads as
+         `corotated_int8` with 0 missing / 0 unexpected keys).
+      4. `comfy.model_detection.detect_unet_config` is unconditionally restored on both normal return and exception.
+    """
+    import types
+
+    # Build a synthetic Alpha v0.4-Surgical state dict where `blocks.0` is purely Co-Rotated INT8 (`weight_i8` only!)
+    sd_raw: Dict[str, torch.Tensor] = {}
+    full_int8_modes: Dict[str, str] = {}
+
+    for sub, (out_f, in_f, convrot), seed in (
+        ("blocks.0.attn.qkv_proj", (3 * SYNTH_INNER, SYNTH_HIDDEN, False), 9101),
+        ("blocks.0.attn.out_proj", (SYNTH_HIDDEN, SYNTH_INNER, True), 9102),
+        ("blocks.0.mlp.fc1", (2 * SYNTH_MLP, SYNTH_HIDDEN, False), 9103),
+        ("blocks.0.mlp.fc2", (SYNTH_HIDDEN, SYNTH_MLP, False), 9104),
+    ):
+        for k, v in _make_corotated_int8_tensors(out_f, in_f, convrot=convrot, seed=seed).items():
+            sd_raw[f"{sub}.{k}"] = v
+        full_int8_modes[sub] = "convrot_lr" if convrot else "rht_in"
+
+    # Optional VSA gate_compress promoted to INT8 on blocks.0
+    sd_raw["blocks.0.attn.to_gate_compress.weight_i8"] = torch.zeros((SYNTH_HEADS, SYNTH_HIDDEN), dtype=torch.int8)
+    sd_raw["blocks.0.attn.to_gate_compress.weight_scale_i8"] = torch.ones((SYNTH_HEADS,), dtype=torch.float32)
+
+    # Spine keys expected by stock `comfy/model_detection.py:401-435`
+    sd_raw["video_patch_proj.weight"] = torch.zeros((SYNTH_HIDDEN, 16), dtype=torch.bfloat16)
+    sd_raw["audio_patch_proj.weight"] = torch.zeros((SYNTH_HIDDEN, 16), dtype=torch.bfloat16)
+    sd_raw["condition_proj.weight"] = torch.zeros((SYNTH_HIDDEN, 64), dtype=torch.bfloat16)
+    sd_raw["final_layer.video_out.weight"] = torch.zeros((4 * 24, SYNTH_HIDDEN), dtype=torch.bfloat16)
+    sd_raw["final_layer.audio_out.weight"] = torch.zeros((32, SYNTH_HIDDEN), dtype=torch.bfloat16)
+    sd_raw["blocks.0.attn.q_norm.weight"] = torch.ones((SYNTH_HEAD_DIM,), dtype=torch.bfloat16)
+    sd_raw["adaln_t_table"] = torch.zeros((16, 32), dtype=torch.float32)
+    sd_raw["rope.inv_freq"] = torch.zeros((8,), dtype=torch.float32)
+
+    # Confirm zero `.weight` keys exist for blocks.0 qkv_proj / mlp.fc1
+    assert "blocks.0.attn.qkv_proj.weight" not in sd_raw
+    assert "blocks.0.mlp.fc1.weight" not in sd_raw
+
+    # Also verify prefixed alias view works with `model.diffusion_model.` prefix
+    prefixed_sd = {f"model.diffusion_model.{k}": v for k, v in sd_raw.items()}
+    prefixed_view = nodes_mod._build_detect_unet_int8_alias_view(prefixed_sd, "model.diffusion_model.")
+    assert prefixed_view["model.diffusion_model.blocks.0.attn.qkv_proj.weight"] is prefixed_sd["model.diffusion_model.blocks.0.attn.qkv_proj.weight_i8"]
+    assert prefixed_view["model.diffusion_model.blocks.0.mlp.fc1.weight"] is prefixed_sd["model.diffusion_model.blocks.0.mlp.fc1.weight_i8"]
+    assert "model.diffusion_model.blocks.0.attn.qkv_proj.weight" not in prefixed_sd
+
+    meta = {
+        "format": v03ops.ALPHA_V03_FORMAT_VERSION,
+        "bits_per_16d": "36",
+        "unpacker_algo": v03ops.DEFAULT_ALGO,
+        "group_size": str(v03ops.DEFAULT_GROUP_SIZE),
+        "rht_seed_in": str(v03ops.DEFAULT_RHT_SEED),
+        "rht_seed_out": str(v03ops.DEFAULT_OUT_RHT_SEED),
+        "full_int8_layers_json": json.dumps(full_int8_modes),
+        "qkv_head_patches_json": "{}",
+        "out_head_patches_json": "{}",
+        "causal_heads_json": json.dumps([[0, SYNTH_CAUSAL_HEAD]]),
+    }
+    ckpt_p = tmp_path / "alpha_v04_surgical_b0_i8.safetensors"
+    save_file(sd_raw, str(ckpt_p), metadata=meta)
+
+    detected_records: List[Dict[str, Any]] = []
+    loader_sd_keys_seen: List[set] = []
+
+    def _stock_detect_unet_config(state_dict: Any, key_prefix: str, metadata: Any = None) -> Dict[str, Any]:
+        # Mirrors stock `comfy/model_detection.py:401-435`
+        keys = list(state_dict.keys())
+        assert f"{key_prefix}video_patch_proj.weight" in keys
+        head_dim = state_dict[f"{key_prefix}blocks.0.attn.q_norm.weight"].shape[0]
+        qkv = state_dict[f"{key_prefix}blocks.0.attn.qkv_proj.weight"]
+        fc1 = state_dict[f"{key_prefix}blocks.0.mlp.fc1.weight"]
+        gate_c = f"{key_prefix}blocks.0.attn.to_gate_compress.weight" in keys
+        detected_records.append(
+            {
+                "qkv_tensor": qkv,
+                "qkv_i8_tensor": state_dict[f"{key_prefix}blocks.0.attn.qkv_proj.weight_i8"],
+                "fc1_tensor": fc1,
+                "fc1_i8_tensor": state_dict[f"{key_prefix}blocks.0.mlp.fc1.weight_i8"],
+                "num_attention_heads": qkv.shape[0] // (3 * head_dim),
+                "ffn_hidden_size": fc1.shape[0] // 2,
+                "gate_compress": gate_c,
+            }
+        )
+        return {
+            "image_model": "minimax_h3",
+            "attention_head_dim": head_dim,
+            "num_attention_heads": qkv.shape[0] // (3 * head_dim),
+            "ffn_hidden_size": fc1.shape[0] // 2,
+            "gate_compress": gate_c,
+        }
+
+    # 1. Confirm stock detection FAILS with KeyError without the alias
+    with pytest.raises(KeyError, match=r"blocks\.0\.attn\.qkv_proj\.weight"):
+        _stock_detect_unet_config(sd_raw, "")
+
+    class _MiniB0Model(nn.Module):
+        def __init__(self, ops_cls: type):
+            super().__init__()
+            b0 = nn.Module()
+            b0.attn = _SyntheticAttn(ops_cls)
+            b0.mlp = nn.Module()
+            b0.mlp.fc1 = ops_cls.Linear(SYNTH_HIDDEN, 2 * SYNTH_MLP, bias=True)
+            b0.mlp.fc2 = ops_cls.Linear(SYNTH_MLP, SYNTH_HIDDEN, bias=True)
+            self.blocks = nn.ModuleDict({"0": b0})
+
+    fake_comfy = types.ModuleType("comfy")
+    fake_ops = types.ModuleType("comfy.ops")
+    fake_md = types.ModuleType("comfy.model_detection")
+    fake_sd = types.ModuleType("comfy.sd")
+    fake_md.detect_unet_config = _stock_detect_unet_config  # type: ignore[attr-defined]
+
+    def _fake_load_diffusion(sd_in: Dict[str, torch.Tensor], model_options: Dict[str, Any], metadata: Any = None) -> Any:
+        cfg = fake_md.detect_unet_config(sd_in, "", metadata=metadata)
+        assert cfg["num_attention_heads"] == SYNTH_HEADS
+        assert cfg["ffn_hidden_size"] == SYNTH_MLP
+        assert cfg["gate_compress"] is True
+        # Ensure ZERO alias keys mutated `sd_in`!
+        loader_sd_keys_seen.append(set(sd_in.keys()))
+        assert "blocks.0.attn.qkv_proj.weight" not in sd_in
+        assert "blocks.0.mlp.fc1.weight" not in sd_in
+        assert "blocks.0.attn.to_gate_compress.weight" not in sd_in
+
+        ops_cls = model_options["custom_operations"]
+        b0_mod = _MiniB0Model(ops_cls)
+        # Load only block 0 keys into b0_mod and verify 0 missing / 0 unexpected!
+        b0_sd = {k: v for k, v in sd_in.items() if k.startswith("blocks.0.") and "q_norm" not in k and "to_gate_compress" not in k}
+        res = b0_mod.load_state_dict(b0_sd, strict=True)
+        assert res.missing_keys == []
+        assert res.unexpected_keys == []
+        return _MockComfyModelPatcher(_MockComfyModelWrapper(b0_mod), torch.device("cpu"), torch.device("cpu"))
+
+    fake_sd.load_diffusion_model_state_dict = _fake_load_diffusion  # type: ignore[attr-defined]
+    fake_comfy.ops = fake_ops  # type: ignore[attr-defined]
+    fake_comfy.model_detection = fake_md  # type: ignore[attr-defined]
+    fake_comfy.sd = fake_sd  # type: ignore[attr-defined]
+
+    saved_mods = {k: sys.modules.get(k) for k in ("comfy", "comfy.ops", "comfy.model_detection", "comfy.sd")}
+    try:
+        sys.modules["comfy"] = fake_comfy
+        sys.modules["comfy.ops"] = fake_ops
+        sys.modules["comfy.model_detection"] = fake_md
+        sys.modules["comfy.sd"] = fake_sd
+
+        mp = nodes_mod.load_h3_alpha_v03_checkpoint(
+            ckpt_p,
+            runtime_mode="fast_w4a4_w8a8",
+            use_triton_if_available=False,
+            audio_w4a8_split=True,
+        )
+        # Verify zero-copy identity & data_ptr during detect_unet_config
+        assert len(detected_records) == 1
+        rec = detected_records[0]
+        assert rec["qkv_tensor"] is rec["qkv_i8_tensor"]
+        assert rec["qkv_tensor"].data_ptr() == rec["qkv_i8_tensor"].data_ptr()
+        assert rec["fc1_tensor"] is rec["fc1_i8_tensor"]
+        assert rec["fc1_tensor"].data_ptr() == rec["fc1_i8_tensor"].data_ptr()
+        assert rec["num_attention_heads"] == SYNTH_HEADS
+        assert rec["ffn_hidden_size"] == SYNTH_MLP
+        assert rec["gate_compress"] is True
+
+        # Verify loaded blocks.0 is genuine corotated_int8 with 0 leaked weight keys
+        root = pack_eng._extract_diffusion_root(mp)
+        assert root.blocks["0"].attn.qkv_proj.crystal_kind == "corotated_int8"
+        assert root.blocks["0"].mlp.fc1.crystal_kind == "corotated_int8"
+
+        # Verify `detect_unet_config` was unconditionally restored after normal exit
+        assert fake_md.detect_unet_config is _stock_detect_unet_config
+
+        # Verify `detect_unet_config` is ALSO restored when `load_diffusion_model_state_dict` raises
+        def _failing_load(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("simulated load failure")
+
+        fake_sd.load_diffusion_model_state_dict = _failing_load  # type: ignore[attr-defined]
+        with pytest.raises(RuntimeError, match="simulated load failure"):
+            nodes_mod.load_h3_alpha_v03_checkpoint(ckpt_p, use_triton_if_available=False)
+        assert fake_md.detect_unet_config is _stock_detect_unet_config
+    finally:
+        for k, prev in saved_mods.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+
+# =============================================================================
+# Test 26: P0 #2 — Dynamic `_run_blocks` `layout.segments` `Aud=W4A8` Hook, Fail-Closed Telemetry & Zero-Leak Detach
+# =============================================================================
+
+def test_p0_2_dynamic_audio_slice_hook_telemetry_fail_closed_and_zero_leak_detach() -> None:
+    """Verify `attach_alpha_v03_runtime_controller(..., audio_w4a8_split=True)` wires the dynamic
+    `_run_blocks` `layout.segments` hook with:
+      1. Automatic per-prompt & per-CFG audio slice tracking (`audio_w4a8_split_calls > 0` and bit-exact
+         match to manual `fast` on non-audio + `w4a8` on audio slice across changing prompt lengths).
+      2. Fail-closed guard when `audio_w4a8_split=True` in `fast` tier fails to execute any split calls
+         or receives an out-of-bounds audio slice (while cleanly allowing image-only & non-fast passes).
+      3. Clone isolation (`clone_ctrl.audio_w4a8_split_calls` independent of `base_ctrl`), clean
+         `detach()`/`cleanup()` restoring pristine `_run_blocks`, automatic re-arm on next `pre_run()`,
+         and 0 leaked `ModelPatcher`/`controller` references after `gc.collect()`.
+    """
+    import gc
+    import types
+    import weakref
+
+    class _SyntheticDiTWithRunBlocks(_SyntheticAlphaV03DiT):
+        def __init__(self, ops_cls: type):
+            super().__init__(ops_cls)
+            self.bypass_blocks_for_test: bool = False
+
+        def _run_blocks(self, h: torch.Tensor, t_emb: Any, mod_segments: Any, layout: Any, transformer_options: Any) -> torch.Tensor:
+            if self.bypass_blocks_for_test:
+                return h
+            # Run block 0 (`lambda16_head_patch` + `lambda16`, 4 split-eligible linears),
+            # block 25 (`lambda16`, 4 split-eligible linears), and block 48 (`corotated_int8`, 0 split).
+            cur = h
+            for bi in ("0", "25", "48"):
+                blk = self.blocks[bi]
+                _ = blk.attn.qkv_proj(cur)
+                cur = blk.attn.out_proj(cur)
+                cur = blk.mlp.fc2(blk.mlp.fc1(cur))
+            return cur
+
+    def _build_run_blocks_dit(*, runtime_mode: str = "fast_w4a4_w8a8", audio_w4a8_split: bool = False):
+        sd, meta = _build_synthetic_alpha_v03_state_dict_and_meta()
+        ops_cls = v03ops.make_alpha_v03_ops(
+            compute_dtype=torch.bfloat16,
+            runtime_mode=runtime_mode,
+            use_triton_if_available=False,
+            full_int8_modes=json.loads(meta["full_int8_layers_json"]),
+            qkv_head_patches=json.loads(meta["qkv_head_patches_json"]),
+            out_head_patches=json.loads(meta["out_head_patches_json"]),
+            audio_w4a8_split=audio_w4a8_split,
+        )
+        dit = _SyntheticDiTWithRunBlocks(ops_cls)
+        dit.load_state_dict(sd, strict=True)
+        return dit, meta
+
+    expected_splits_per_pass = 8  # 4 in blocks.0 (head-patched + lambda16) + 4 in blocks.25 (lambda16); 0 in blocks.48 (int8)
+
+    # 1. Explicit `audio_w4a8_split=True` on `attach_alpha_v03_runtime_controller`
+    dit, meta = _build_run_blocks_dit(runtime_mode="fast_w4a4_w8a8", audio_w4a8_split=False)
+    mp = _MockComfyModelPatcher(_MockComfyModelWrapper(dit), torch.device("cpu"), torch.device("cpu"))
+    base_ctrl = nodes_mod.attach_alpha_v03_runtime_controller(
+        mp,
+        runtime_mode="fast_w4a4_w8a8",
+        metadata=meta,
+        audio_w4a8_split=True,
+    )
+    assert base_ctrl.audio_w4a8_split is True
+    assert base_ctrl.audio_w4a8_split_calls == 0
+    assert mp.model_options["h3_alpha_v03_audio_w4a8_split"] is True
+    assert "_run_blocks" in dit.__dict__ and getattr(dit.__dict__["_run_blocks"], "_h3_audio_slice_hook", False)
+
+    # Compute exact reference for a single block-25 `fc1` slice check as well as full `_run_blocks`
+    gen = torch.Generator().manual_seed(26001)
+    h_cond = torch.randn((26, SYNTH_HIDDEN), generator=gen, dtype=torch.bfloat16) * 0.4
+    h_uncond = torch.randn((22, SYNTH_HIDDEN), generator=gen, dtype=torch.bfloat16) * 0.4
+    h_img = torch.randn((16, SYNTH_HIDDEN), generator=gen, dtype=torch.bfloat16) * 0.4
+
+    layout_cond = types.SimpleNamespace(segments=[(0, 6, "text"), (6, 14, "audio"), (14, 26, "video")])
+    layout_uncond = types.SimpleNamespace(segments=[(0, 2, "text"), (2, 10, "audio"), (10, 22, "video")])
+    layout_img = types.SimpleNamespace(segments=[(0, 4, "text"), (4, 16, "video")])
+
+    with torch.no_grad():
+        # Compute ground truth by calling original class `_run_blocks` with manual `set_model_audio_token_slice`
+        v03ops.set_model_audio_token_slice(dit, (6, 14), enable_split=True)
+        y_cond_ref = _SyntheticDiTWithRunBlocks._run_blocks(dit, h_cond, None, None, layout_cond, {})
+        v03ops.set_model_audio_token_slice(dit, (2, 10), enable_split=True)
+        y_uncond_ref = _SyntheticDiTWithRunBlocks._run_blocks(dit, h_uncond, None, None, layout_uncond, {})
+        v03ops.set_model_audio_token_slice(dit, None, enable_split=True)
+
+        # Prompt 1 Cond pass via automatic hook (slice = (6, 14))
+        y_cond = dit._run_blocks(h_cond, None, None, layout_cond, {})
+        assert torch.equal(y_cond, y_cond_ref)
+        assert base_ctrl.audio_w4a8_split_calls == expected_splits_per_pass
+        assert base_ctrl.audio_slice_hook_invocations == 1
+        assert base_ctrl.last_audio_token_slice == (6, 14)
+        # Slice MUST be cleared immediately after `_run_blocks` exits!
+        for m in base_ctrl.split_eligible_modules():
+            assert m._audio_token_slice is None
+
+        # Prompt 1 CFG Uncond pass with DIFFERENT audio slice (2, 10)
+        y_uncond = dit._run_blocks(h_uncond, None, None, layout_uncond, {})
+        assert torch.equal(y_uncond, y_uncond_ref)
+        assert base_ctrl.audio_w4a8_split_calls == 2 * expected_splits_per_pass
+        assert base_ctrl.audio_slice_hook_invocations == 2
+        assert base_ctrl.last_audio_token_slice == (2, 10)
+        for m in base_ctrl.split_eligible_modules():
+            assert m._audio_token_slice is None
+
+        # Image-only pass (no "audio" segment): succeeds cleanly with 0 added split calls
+        _ = dit._run_blocks(h_img, None, None, layout_img, {})
+        assert base_ctrl.audio_w4a8_split_calls == 2 * expected_splits_per_pass
+        assert base_ctrl.audio_slice_hook_invocations == 3
+        assert base_ctrl.last_audio_token_slice is None
+
+        # 2. Fail-closed checks:
+        # (a) Out-of-bounds audio slice fails closed
+        bad_layout = types.SimpleNamespace(segments=[(0, 6, "text"), (20, 40, "audio")])
+        with pytest.raises(RuntimeError, match=r"Aud=W4A8 FAIL-CLOSED"):
+            dit._run_blocks(h_cond, None, None, bad_layout, {})
+
+        # (b) Bypassed blocks (0 split executions in fast tier with audio slice) fails closed
+        dit.bypass_blocks_for_test = True
+        try:
+            with pytest.raises(RuntimeError, match=r"Aud=W4A8 FAIL-CLOSED"):
+                dit._run_blocks(h_cond, None, None, layout_cond, {})
+        finally:
+            dit.bypass_blocks_for_test = False
+        # Even after exception, `_audio_token_slice` is cleanly reset to None
+        for m in base_ctrl.split_eligible_modules():
+            assert m._audio_token_slice is None
+
+        # (c) Non-fast tier (`w4a8`) does NOT falsely fail closed
+        base_ctrl.apply_tier("w4a8")
+        _ = dit._run_blocks(h_cond, None, None, layout_cond, {})
+        assert base_ctrl.audio_w4a8_split_calls == 2 * expected_splits_per_pass
+        base_ctrl.apply_tier("fast")
+
+        # 3. Clone isolation + detach/cleanup + re-arm on next `pre_run()`
+        mp_clone = mp.clone()
+        clone_ctrl = mp_clone.model_options["h3_alpha_v03_controller"]
+        assert clone_ctrl is not base_ctrl
+        assert clone_ctrl.audio_w4a8_split is True
+        assert clone_ctrl.audio_w4a8_split_calls == 0
+
+        mp_clone.pre_run()
+        mp_clone.prepare_state(torch.tensor([0.5]), mp_clone.model_options)
+        _ = dit._run_blocks(h_cond, None, None, layout_cond, {})
+        assert clone_ctrl.audio_w4a8_split_calls == expected_splits_per_pass
+        assert base_ctrl.audio_w4a8_split_calls == 2 * expected_splits_per_pass  # base controller completely isolated!
+
+        # Cleanup restores pristine `_run_blocks` and leaves 0 hook state on `dit`
+        mp_clone.cleanup()
+        assert "_run_blocks" not in dit.__dict__
+        assert "_h3_audio_slice_hook_state" not in dit.__dict__
+        for m in base_ctrl.split_eligible_modules():
+            assert m._audio_token_slice is None
+
+        # Next prompt on `mp` automatically re-arms hook on `pre_run()`!
+        mp.pre_run()
+        assert "_run_blocks" in dit.__dict__ and getattr(dit.__dict__["_run_blocks"], "_h3_audio_slice_hook", False)
+        _ = dit._run_blocks(h_uncond, None, None, layout_uncond, {})
+        assert base_ctrl.audio_w4a8_split_calls == 3 * expected_splits_per_pass
+        assert base_ctrl.last_audio_token_slice == (2, 10)
+
+        # Detach + cleanup cleanly removes hook with ZERO leaked references
+        mp.detach(unpatch_all=True)
+        mp.cleanup()
+        assert "_run_blocks" not in dit.__dict__
+        assert "_h3_audio_slice_hook_state" not in dit.__dict__
+        for m in base_ctrl.split_eligible_modules():
+            assert m._audio_token_slice is None
+
+    mp_ref = weakref.ref(mp)
+    base_ctrl_ref = weakref.ref(base_ctrl)
+    clone_ref = weakref.ref(mp_clone)
+    clone_ctrl_ref = weakref.ref(clone_ctrl)
+    del mp, base_ctrl, mp_clone, clone_ctrl
+    gc.collect()
+    assert mp_ref() is None, "ModelPatcher leaked after detach/cleanup!"
+    assert base_ctrl_ref() is None, "Base controller leaked after detach/cleanup!"
+    assert clone_ref() is None, "Cloned ModelPatcher leaked after detach/cleanup!"
+    assert clone_ctrl_ref() is None, "Cloned controller leaked after detach/cleanup!"
+
+    # 4. Also verify auto-detection when layers were built with `make_alpha_v03_ops(audio_w4a8_split=True)`
+    #    and `attach_alpha_v03_runtime_controller` is called with `audio_w4a8_split=None` (default).
+    dit_auto, meta_auto = _build_run_blocks_dit(runtime_mode="fast_w4a4_w8a8", audio_w4a8_split=True)
+    mp_auto = _MockComfyModelPatcher(_MockComfyModelWrapper(dit_auto), torch.device("cpu"), torch.device("cpu"))
+    ctrl_auto = nodes_mod.attach_alpha_v03_runtime_controller(mp_auto, runtime_mode="fast_w4a4_w8a8", metadata=meta_auto)
+    assert ctrl_auto.audio_w4a8_split is True
+    with torch.no_grad():
+        _ = dit_auto._run_blocks(h_cond, None, None, layout_cond, {})
+    assert ctrl_auto.audio_w4a8_split_calls == expected_splits_per_pass
+    mp_auto.detach(unpatch_all=True)
+    assert "_run_blocks" not in dit_auto.__dict__
+    assert "_h3_audio_slice_hook_state" not in dit_auto.__dict__
+
 
 
 

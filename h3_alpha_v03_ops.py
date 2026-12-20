@@ -22,6 +22,7 @@ from pathlib import Path
 import struct
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import weakref
 
 import numpy as np
 import torch
@@ -3842,6 +3843,7 @@ class AlphaV03CrystalLinear(nn.Module):
         self.audio_w4a8_split_tier: str = str(audio_w4a8_split_tier)
         self._audio_token_slice: Optional[Tuple[int, int]] = None
         self._in_modality_split: bool = False
+        self.audio_w4a8_split_calls: int = 0
         self._preunpack_fp4_mode: str = self._normalize_preunpack_mode(preunpack_fp4)
 
         # Metadata hints used during `_load_from_state_dict`
@@ -5220,6 +5222,7 @@ def forward_modality_split_inplace(
         mod.set_precision_tier(audio_tier)
         y_aud = mod(x[..., a0:a1, :])
         y[..., a0:a1, :].copy_(y_aud)
+        mod.audio_w4a8_split_calls += 1
         return y
     finally:
         mod.set_precision_tier(prev_tier)
@@ -5298,6 +5301,11 @@ class AlphaV03StepPrecisionController:
     current_tier: str = "w4a8"
     _step_counter: int = 0
     _last_sigma: Optional[float] = None
+    audio_w4a8_split: bool = False
+    audio_w4a8_split_fail_closed: bool = True
+    audio_w4a8_split_calls: int = 0
+    audio_slice_hook_invocations: int = 0
+    last_audio_token_slice: Optional[Tuple[int, int]] = None
 
     @classmethod
     def from_model(
@@ -5307,15 +5315,25 @@ class AlphaV03StepPrecisionController:
         runtime_mode: str = "balanced_w4a8_early_sigma",
         early_sigma_steps: int = 4,
         early_sigma_cutoff: float = 0.965,
+        audio_w4a8_split: Optional[bool] = None,
+        audio_w4a8_split_fail_closed: bool = True,
     ) -> "AlphaV03StepPrecisionController":
         if runtime_mode not in VALID_RUNTIME_MODES:
             raise ValueError(f"Unsupported runtime_mode={runtime_mode!r}; expected one of {VALID_RUNTIME_MODES}")
         mods = [m for m in root_module.modules() if isinstance(m, AlphaV03CrystalLinear) and m.is_crystal]
+        if audio_w4a8_split is None:
+            resolved_split = any(
+                m.audio_w4a8_split for m in mods if m.crystal_kind in ("lambda16", "lambda16_head_patch")
+            )
+        else:
+            resolved_split = bool(audio_w4a8_split)
         ctrl = cls(
             runtime_mode=runtime_mode,
             early_sigma_steps=int(early_sigma_steps),
             early_sigma_cutoff=float(early_sigma_cutoff),
             crystal_modules=mods,
+            audio_w4a8_split=resolved_split,
+            audio_w4a8_split_fail_closed=bool(audio_w4a8_split_fail_closed),
         )
         ctrl.apply_tier(ctrl.tier_for_step(0, sigma=None))
         return ctrl
@@ -5330,7 +5348,22 @@ class AlphaV03StepPrecisionController:
             current_tier=self.tier_for_step(0, sigma=None),
             _step_counter=0,
             _last_sigma=None,
+            audio_w4a8_split=bool(self.audio_w4a8_split),
+            audio_w4a8_split_fail_closed=bool(self.audio_w4a8_split_fail_closed),
+            audio_w4a8_split_calls=0,
+            audio_slice_hook_invocations=0,
+            last_audio_token_slice=None,
         )
+
+    def split_eligible_modules(self) -> List[AlphaV03CrystalLinear]:
+        """Return crystal linear modules eligible for `Aud=W4A8 / Vid=W4A4` modality-split execution."""
+        return [m for m in self.crystal_modules if m.crystal_kind in ("lambda16", "lambda16_head_patch")]
+
+    def reset_audio_split_telemetry(self) -> None:
+        """Reset per-controller modality-split telemetry counters."""
+        self.audio_w4a8_split_calls = 0
+        self.audio_slice_hook_invocations = 0
+        self.last_audio_token_slice = None
 
     def reset_sampling_state(self) -> None:
         self._step_counter = 0
@@ -5379,6 +5412,173 @@ class AlphaV03StepPrecisionController:
             self._last_sigma = norm_sigma
             return self.update_for_step(self._step_counter, sigma=norm_sigma)
         return self.update_for_step(self._step_counter, sigma=None)
+
+
+def extract_audio_slice_from_layout(layout: Any) -> Optional[Tuple[int, int]]:
+    """Extract the contiguous `(a0, a1)` target audio token slice from MiniMax-H3 `layout.segments`."""
+    if layout is None:
+        return None
+    segments = getattr(layout, "segments", None)
+    if not segments:
+        return None
+    for seg in segments:
+        if not isinstance(seg, (tuple, list)) or len(seg) < 3:
+            continue
+        a, b, kind = seg[0], seg[1], seg[2]
+        if kind == "audio":
+            a0, a1 = int(a), int(b)
+            if a0 >= 0 and a1 > a0:
+                return (a0, a1)
+    return None
+
+
+def _extract_run_blocks_h_and_layout(args: Tuple[Any, ...], kwargs: Mapping[str, Any]) -> Tuple[Any, Any]:
+    h_tensor = kwargs["h"] if "h" in kwargs else (args[0] if len(args) >= 1 else None)
+    layout = kwargs["layout"] if "layout" in kwargs else (args[3] if len(args) >= 4 else None)
+    return h_tensor, layout
+
+
+def install_dynamic_audio_slice_hook(
+    root_module: nn.Module,
+    controller: Optional[AlphaV03StepPrecisionController] = None,
+    *,
+    fail_closed: Optional[bool] = None,
+) -> bool:
+    """Install (or retarget) a zero-leak dynamic `_run_blocks` `layout.segments` audio-slice hook
+    on `root_module` so `audio_w4a8_split=True` automatically tracks changing prompt and CFG audio
+    slices with fail-closed `audio_w4a8_split_calls` telemetry.
+
+    Uses weak references to both `root_module` and `controller` (and an unbound class method ref when
+    `_run_blocks` is defined on `type(root_module)`) so zero reference cycles or `ModelPatcher` leaks
+    are created across unload/detach cycles.
+    """
+    if not hasattr(root_module, "_run_blocks") or not callable(getattr(root_module, "_run_blocks", None)):
+        return False
+
+    ctrl_ref = weakref.ref(controller) if controller is not None else None
+    existing_state = root_module.__dict__.get("_h3_audio_slice_hook_state")
+    cur_attr = root_module.__dict__.get("_run_blocks")
+    if existing_state is not None and getattr(cur_attr, "_h3_audio_slice_hook", False):
+        existing_state["ctrl_ref"] = ctrl_ref
+        if fail_closed is not None:
+            existing_state["fail_closed"] = bool(fail_closed)
+        return True
+
+    had_instance_attr = "_run_blocks" in root_module.__dict__
+    orig_instance_attr = root_module.__dict__["_run_blocks"] if had_instance_attr else None
+    orig_class_fn = None if had_instance_attr else getattr(type(root_module), "_run_blocks")
+
+    state: Dict[str, Any] = {
+        "had_instance_attr": had_instance_attr,
+        "orig_instance_attr": orig_instance_attr,
+        "orig_class_fn": orig_class_fn,
+        "ctrl_ref": ctrl_ref,
+        "fail_closed": None if fail_closed is None else bool(fail_closed),
+    }
+    root_ref = weakref.ref(root_module)
+
+    def _wrapped_run_blocks(*args: Any, **kwargs: Any) -> Any:
+        mod = root_ref()
+        if mod is None:
+            raise RuntimeError("Dynamic audio-slice hook invoked on garbage-collected diffusion model.")
+
+        def _call_orig() -> Any:
+            if state["had_instance_attr"]:
+                return state["orig_instance_attr"](*args, **kwargs)
+            return state["orig_class_fn"](mod, *args, **kwargs)
+
+        c_ref = state["ctrl_ref"]
+        ctrl = c_ref() if c_ref is not None else None
+        if ctrl is not None and not ctrl.audio_w4a8_split:
+            return _call_orig()
+
+        h_tensor, layout = _extract_run_blocks_h_and_layout(args, kwargs)
+        aud_seg = extract_audio_slice_from_layout(layout)
+        if ctrl is not None:
+            ctrl.audio_slice_hook_invocations += 1
+            ctrl.last_audio_token_slice = aud_seg
+
+        if aud_seg is None:
+            set_model_audio_token_slice(mod, None)
+            return _call_orig()
+
+        if ctrl is not None:
+            split_mods = ctrl.split_eligible_modules()
+        else:
+            split_mods = [
+                m
+                for m in mod.modules()
+                if isinstance(m, AlphaV03CrystalLinear) and m.crystal_kind in ("lambda16", "lambda16_head_patch")
+            ]
+
+        blocks_container = getattr(mod, "blocks", None)
+        if isinstance(blocks_container, nn.Module):
+            expected_scope_mods = [
+                m
+                for m in blocks_container.modules()
+                if isinstance(m, AlphaV03CrystalLinear) and m.crystal_kind in ("lambda16", "lambda16_head_patch")
+            ]
+        else:
+            expected_scope_mods = split_mods
+        fast_split_mods = [m for m in expected_scope_mods if m.active_precision_tier == "fast"]
+
+        eff_fail_closed = (
+            bool(state["fail_closed"])
+            if state["fail_closed"] is not None
+            else (bool(ctrl.audio_w4a8_split_fail_closed) if ctrl is not None else True)
+        )
+        has_h_seq = isinstance(h_tensor, torch.Tensor) and h_tensor.ndim >= 2
+        if eff_fail_closed and has_h_seq and len(fast_split_mods) > 0:
+            seq_len = int(h_tensor.shape[-2])
+            if not (0 <= aud_seg[0] < aud_seg[1] <= seq_len):
+                raise RuntimeError(
+                    f"[Aud=W4A8 FAIL-CLOSED] layout.segments audio slice {aud_seg} is out of bounds "
+                    f"for packed hidden state seq_len={seq_len}."
+                )
+
+        before_calls = sum(m.audio_w4a8_split_calls for m in split_mods)
+        set_model_audio_token_slice(mod, aud_seg, enable_split=True)
+        try:
+            out = _call_orig()
+        finally:
+            # Always clear `_audio_token_slice` so stale slices never leak across prompts/CFG branches.
+            set_model_audio_token_slice(mod, None)
+
+        after_calls = sum(m.audio_w4a8_split_calls for m in split_mods)
+        delta_calls = after_calls - before_calls
+        if ctrl is not None:
+            ctrl.audio_w4a8_split_calls += delta_calls
+
+        if eff_fail_closed and has_h_seq and len(fast_split_mods) > 0 and delta_calls <= 0:
+            raise RuntimeError(
+                f"[Aud=W4A8 FAIL-CLOSED] audio_w4a8_split=True fired 0 times during _run_blocks "
+                f"(audio_slice={aud_seg}, seq_len={int(h_tensor.shape[-2])}, "
+                f"fast_crystal_layers={len(fast_split_mods)})."
+            )
+        return out
+
+    _wrapped_run_blocks._h3_audio_slice_hook = True  # type: ignore[attr-defined]
+    root_module.__dict__["_h3_audio_slice_hook_state"] = state
+    root_module.__dict__["_run_blocks"] = _wrapped_run_blocks
+    return True
+
+
+def detach_dynamic_audio_slice_hook(root_module: nn.Module) -> bool:
+    """Cleanly uninstall the dynamic `_run_blocks` audio-slice hook from `root_module`, reset all
+    transient `_audio_token_slice` fields, and restore the exact original `_run_blocks` binding so
+    zero hook or controller references leak across `ModelPatcher` unload/detach cycles."""
+    set_model_audio_token_slice(root_module, None)
+    state = root_module.__dict__.pop("_h3_audio_slice_hook_state", None)
+    if state is None:
+        return False
+    cur = root_module.__dict__.get("_run_blocks")
+    if getattr(cur, "_h3_audio_slice_hook", False):
+        if state["had_instance_attr"]:
+            root_module.__dict__["_run_blocks"] = state["orig_instance_attr"]
+        else:
+            root_module.__dict__.pop("_run_blocks", None)
+    state.clear()
+    return True
 
 
 # =============================================================================

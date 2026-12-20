@@ -13,10 +13,12 @@ unit tests run cleanly without ComfyUI or CUDA).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import threading
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -140,6 +142,69 @@ def _default_pack_output_dir(output_dir: str = "") -> Path:
 # 2. Alpha v0.3 Checkpoint Loader Helper (`comfy.sd` + Step Precision Hook)
 # =============================================================================
 
+_DETECT_UNET_INT8_ALIAS_LEAVES: Tuple[str, ...] = (
+    "blocks.0.attn.qkv_proj",
+    "blocks.0.mlp.fc1",
+    "blocks.0.attn.to_gate_compress",
+)
+_DETECT_UNET_PATCH_LOCK = threading.Lock()
+
+
+def _build_detect_unet_int8_alias_view(
+    state_dict: Mapping[str, Any],
+    key_prefix: str = "",
+) -> Mapping[str, Any]:
+    """Return a zero-copy shallow dict view aliasing `blocks.0.*.weight -> *.weight_i8`
+    strictly for `comfy.model_detection.detect_unet_config`.
+
+    Returns `state_dict` untouched when no alias is needed; never mutates `state_dict` and
+    never copies or clones any tensor storage.
+    """
+    needed: List[Tuple[str, str]] = []
+    for leaf in _DETECT_UNET_INT8_ALIAS_LEAVES:
+        w_key = f"{key_prefix}{leaf}.weight"
+        i8_key = f"{key_prefix}{leaf}.weight_i8"
+        if w_key not in state_dict and i8_key in state_dict:
+            needed.append((w_key, i8_key))
+    if not needed:
+        return state_dict
+    sd_view = dict(state_dict)
+    for w_key, i8_key in needed:
+        sd_view[w_key] = state_dict[i8_key]
+    return sd_view
+
+
+@contextlib.contextmanager
+def _scoped_detect_unet_config_int8_alias(model_detection_mod: Any) -> Iterator[None]:
+    """Temporarily wrap `comfy.model_detection.detect_unet_config` with a zero-copy
+    `weight -> weight_i8` detection-time alias so `Alpha v0.4-Surgical` checkpoints
+    (where `blocks.0` is Co-Rotated INT8) pass stock ComfyUI config detection without
+    duplicating tensors or leaking aliased keys into `load_model_weights`.
+    """
+    orig_detect = getattr(model_detection_mod, "detect_unet_config", None)
+    if not callable(orig_detect):
+        yield
+        return
+
+    with _DETECT_UNET_PATCH_LOCK:
+        orig_detect = model_detection_mod.detect_unet_config
+
+        def _detect_with_int8_alias(
+            state_dict: Any,
+            key_prefix: str,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            sd_view = _build_detect_unet_int8_alias_view(state_dict, key_prefix)
+            return orig_detect(sd_view, key_prefix, *args, **kwargs)
+
+        model_detection_mod.detect_unet_config = _detect_with_int8_alias
+        try:
+            yield
+        finally:
+            model_detection_mod.detect_unet_config = orig_detect
+
+
 def attach_alpha_v03_runtime_controller(
     model_patcher: Any,
     *,
@@ -147,21 +212,39 @@ def attach_alpha_v03_runtime_controller(
     early_sigma_steps: int = 4,
     early_sigma_cutoff: float = 0.965,
     metadata: Optional[Dict[str, str]] = None,
+    audio_w4a8_split: Optional[bool] = None,
+    audio_w4a8_split_fail_closed: bool = True,
 ) -> v03ops.AlphaV03StepPrecisionController:
-    """Attach `AlphaV03StepPrecisionController` + automatic crystal LoRA/diff interception hooks onto
-    `model_patcher` (with per-clone controller isolation via `ON_CLONE`)."""
+    """Attach `AlphaV03StepPrecisionController`, optional dynamic `_run_blocks` `layout.segments`
+    `Aud=W4A8` audio-slice hook (with fail-closed `audio_w4a8_split_calls` telemetry and zero-leak
+    detach/cleanup), and automatic crystal LoRA/diff interception hooks onto `model_patcher`
+    (with per-clone controller isolation via `ON_CLONE`)."""
     root_mod = pack_eng._extract_diffusion_root(model_patcher)
+    if audio_w4a8_split is not None:
+        v03ops.set_model_audio_token_slice(root_mod, None, enable_split=bool(audio_w4a8_split))
     ctrl = v03ops.AlphaV03StepPrecisionController.from_model(
         root_mod,
         runtime_mode=runtime_mode,
         early_sigma_steps=early_sigma_steps,
         early_sigma_cutoff=early_sigma_cutoff,
+        audio_w4a8_split=audio_w4a8_split,
+        audio_w4a8_split_fail_closed=audio_w4a8_split_fail_closed,
     )
+    if ctrl.audio_w4a8_split:
+        v03ops.install_dynamic_audio_slice_hook(
+            root_mod,
+            ctrl,
+            fail_closed=ctrl.audio_w4a8_split_fail_closed,
+        )
+    else:
+        v03ops.detach_dynamic_audio_slice_hook(root_mod)
+
     if metadata is not None:
         object.__setattr__(root_mod, "_h3_alpha_v03_metadata", dict(metadata))
     if hasattr(model_patcher, "model_options") and isinstance(model_patcher.model_options, dict):
         model_patcher.model_options["h3_alpha_v03_controller"] = ctrl
         model_patcher.model_options["h3_alpha_v03_runtime_mode"] = runtime_mode
+        model_patcher.model_options["h3_alpha_v03_audio_w4a8_split"] = bool(ctrl.audio_w4a8_split)
         if metadata is not None:
             model_patcher.model_options["h3_alpha_v03_metadata"] = dict(metadata)
 
@@ -170,12 +253,24 @@ def attach_alpha_v03_runtime_controller(
         c = opts.get("h3_alpha_v03_controller") if isinstance(opts, dict) else None
         if c is not None:
             c.reset_sampling_state()
+            if c.audio_w4a8_split:
+                v03ops.install_dynamic_audio_slice_hook(
+                    pack_eng._extract_diffusion_root(patcher),
+                    c,
+                    fail_closed=c.audio_w4a8_split_fail_closed,
+                )
 
     def _on_prepare_state(patcher: Any, timestep: Any, _model_options: Any) -> None:
         opts = getattr(patcher, "model_options", None)
         c = opts.get("h3_alpha_v03_controller") if isinstance(opts, dict) else None
         if c is not None:
             c.update_from_timestep(timestep)
+            if c.audio_w4a8_split:
+                v03ops.install_dynamic_audio_slice_hook(
+                    pack_eng._extract_diffusion_root(patcher),
+                    c,
+                    fail_closed=c.audio_w4a8_split_fail_closed,
+                )
 
     def _on_clone(src: Any, dst: Any) -> None:
         src_opts = getattr(src, "model_options", None)
@@ -184,6 +279,9 @@ def attach_alpha_v03_runtime_controller(
             src_ctrl = src_opts.get("h3_alpha_v03_controller")
             if src_ctrl is not None and hasattr(src_ctrl, "clone"):
                 dst_opts["h3_alpha_v03_controller"] = src_ctrl.clone()
+
+    def _on_detach_or_cleanup(patcher: Any, *_args: Any) -> None:
+        v03ops.detach_dynamic_audio_slice_hook(pack_eng._extract_diffusion_root(patcher))
 
     if hasattr(model_patcher, "add_callback_with_key"):
         model_patcher.remove_callbacks_with_key("on_pre_run", "h3_alpha_v03_precision")
@@ -203,6 +301,18 @@ def attach_alpha_v03_runtime_controller(
             "on_clone",
             "h3_alpha_v03_controller_clone",
             _on_clone,
+        )
+        model_patcher.remove_callbacks_with_key("on_detach_after", "h3_alpha_v03_audio_slice_hook")
+        model_patcher.add_callback_with_key(
+            "on_detach_after",
+            "h3_alpha_v03_audio_slice_hook",
+            _on_detach_or_cleanup,
+        )
+        model_patcher.remove_callbacks_with_key("on_cleanup", "h3_alpha_v03_audio_slice_hook")
+        model_patcher.add_callback_with_key(
+            "on_cleanup",
+            "h3_alpha_v03_audio_slice_hook",
+            _on_detach_or_cleanup,
         )
 
     # Auto-intercept standard ComfyUI `LoraLoaderModelOnly` & sparse `"diff"` adapters
@@ -264,6 +374,11 @@ def load_h3_alpha_v03_checkpoint(
             "Use `load_alpha_v03_state_dict` and `make_alpha_v03_ops` directly for standalone loading."
         ) from exc
 
+    try:
+        import comfy.model_detection as comfy_model_detection  # type: ignore
+    except ImportError:
+        comfy_model_detection = None
+
     ops_cls = v03ops.make_alpha_v03_ops(
         compute_dtype=torch_dtype,
         runtime_mode=runtime_mode,
@@ -288,11 +403,12 @@ def load_h3_alpha_v03_checkpoint(
         "dtype": torch_dtype,
     }
     try:
-        model_patcher = comfy.sd.load_diffusion_model_state_dict(
-            sd,
-            model_options=model_options,
-            metadata=metadata,
-        )
+        with _scoped_detect_unet_config_int8_alias(comfy_model_detection):
+            model_patcher = comfy.sd.load_diffusion_model_state_dict(
+                sd,
+                model_options=model_options,
+                metadata=metadata,
+            )
     finally:
         # Immediately release caller `sd` references to eliminate 2x host-RAM spikes on 16 GB PCs.
         sd.clear()
@@ -306,6 +422,7 @@ def load_h3_alpha_v03_checkpoint(
         early_sigma_steps=early_sigma_steps,
         early_sigma_cutoff=early_sigma_cutoff,
         metadata=metadata,
+        audio_w4a8_split=bool(audio_w4a8_split),
     )
 
     if verify_crystal_integrity:
