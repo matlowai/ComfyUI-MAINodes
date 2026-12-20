@@ -366,6 +366,9 @@ class _MockComfyModelPatcher:
             ct: {ck: list(cv) for ck, cv in d.items()} for ct, d in self.callbacks.items()
         }
         n.patches_uuid = self.patches_uuid
+        for cb_list in self.callbacks.get("on_clone", {}).values():
+            for cb in cb_list:
+                cb(self, n)
         return n
 
     def set_injections(self, key: str, injections: List[Any]) -> None:
@@ -470,6 +473,9 @@ class _MockComfyModelPatcher:
             self.model.model_lowvram = False
             self.model.model_loaded_weight_memory = 0
             self.model.current_weight_patches_uuid = None
+            for cb_list in self.callbacks.get("on_detach_after", {}).values():
+                for cb in cb_list:
+                    cb(self, unpatch_weights)
 
     def pre_run(self) -> None:
         for cb_list in self.callbacks.get("on_pre_run", {}).values():
@@ -1275,4 +1281,476 @@ print("REAL_COMFY_MP_OK")
     )
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "REAL_COMFY_MP_OK" in proc.stdout
+
+
+# =============================================================================
+# Test 9: P0 #1 + BONUS — Auto-Intercept Built-in `LoraLoaderModelOnly` & `CCP6/DopeRef`
+# Sparse `"diff"` Adapters in BOTH High-VRAM AND `--lowvram` Real ComfyUI `ModelPatcher`!
+# =============================================================================
+
+def test_p0_1_auto_intercept_and_bonus_doperef_diff_real_comfyui() -> None:
+    """Verify standard built-in ComfyUI `LoraLoaderModelOnly` (both low-rank `LoRAAdapter` AND
+    `CCP6/DopeRef` sparse `"diff"` patches) are automatically intercepted BEFORE
+    `ModelPatcher.load()` touches packed `uint8` weights — in BOTH high-VRAM AND `--lowvram`
+    modes — WITHOUT any manual `intercept_model_patcher_loras()` call!"""
+    import os
+    import subprocess
+
+    comfy_dir = Path("/mnt/work/ai/apps/ComfyUI")
+    if not comfy_dir.is_dir():
+        pytest.skip("ComfyUI checkout not available on disk")
+
+    script = f"""
+import sys
+from pathlib import Path
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, {str(comfy_dir)!r})
+sys.path.insert(0, {str(PACK_ROOT)!r})
+sys.path.insert(0, {str(PACK_ROOT / "tests")!r})
+
+import comfy.cli_args as comfy_cli_args
+comfy_cli_args.args.cpu = True
+import comfy.model_management as comfy_mm
+import comfy.model_patcher as comfy_mp
+import comfy.weight_adapter as comfy_wa
+
+import h3_alpha_v03_ops as v03ops
+import nodes_h3_crystal_lora as nodes_mod
+import test_h3_alpha_v03_lora_pack as th
+
+dit, meta = th._build_loaded_synthetic_dit(runtime_mode="max_w4a16_w8a16")
+wrapper = th._MockComfyModelWrapper(dit)
+cpu_dev = torch.device("cpu")
+base_mp = comfy_mp.ModelPatcher(wrapper, load_device=cpu_dev, offload_device=cpu_dev)
+nodes_mod.attach_alpha_v03_runtime_controller(base_mp, runtime_mode="max_w4a16_w8a16", metadata=meta)
+
+shas_before = v03ops.collect_crystal_sha256_map(dit)
+gen = torch.Generator().manual_seed(951)
+x = torch.randn((2, 4, th.SYNTH_HIDDEN), generator=gen, dtype=torch.float32)
+y_c0_base = dit.blocks["0"].mlp.fc1(x).clone()
+y_o0_base = dit.blocks["0"].attn.out_proj(x).clone()
+y_b48_base = dit.blocks["48"].attn.qkv_proj(x).clone()
+y_sp_base = dit.token_refiner.blocks["0"].mlp.fc1(x.to(torch.bfloat16)).float().clone()
+
+# Spy on dequantize_weight to guarantee ZERO dense dequantization on crystal layers!
+dequant_calls = [0]
+orig_deq = v03ops.AlphaV03CrystalLinear.dequantize_weight
+def _spy_deq(self, *args, **kwargs):
+    dequant_calls[0] += 1
+    return orig_deq(self, *args, **kwargs)
+v03ops.AlphaV03CrystalLinear.dequantize_weight = _spy_deq
+
+try:
+    # A) Built-in LoraLoaderModelOnly (LoRAAdapter on crystal + BF16 spine) — NO manual intercept call!
+    up_c = torch.randn((th.SYNTH_MLP, 8), generator=gen) * 0.05
+    down_c = torch.randn((8, th.SYNTH_HIDDEN), generator=gen) * 0.05
+    up_sp = torch.randn((th.SYNTH_MLP, 8), generator=gen) * 0.05
+    down_sp = torch.randn((8, th.SYNTH_HIDDEN), generator=gen) * 0.05
+
+    mp_lora = base_mp.clone()
+    mp_lora.add_patches({{
+        "diffusion_model.blocks.0.mlp.fc1.weight": comfy_wa.LoRAAdapter(set(), (up_c, down_c, 8.0, None, None, None)),
+        "diffusion_model.token_refiner.blocks.0.mlp.fc1.weight": comfy_wa.LoRAAdapter(set(), (up_sp, down_sp, 8.0, None, None, None)),
+    }}, strength_patch=0.75)
+
+    # High-VRAM full patch_model() — would previously crash patching uint8 Λ_16 weights!
+    mp_lora.patch_model(device_to=cpu_dev)
+    assert dequant_calls[0] == 0
+    assert "diffusion_model.blocks.0.mlp.fc1.weight" not in mp_lora.patches
+    assert "diffusion_model.token_refiner.blocks.0.mlp.fc1.weight" in mp_lora.patches
+    y_c0 = dit.blocks["0"].mlp.fc1(x)
+    y_sp = dit.token_refiner.blocks["0"].mlp.fc1(x.to(torch.bfloat16)).float()
+    assert float((y_c0 - (y_c0_base + 0.75 * F.linear(x, up_c @ down_c))).abs().max().item()) < 5e-3
+    assert float((y_sp - (y_sp_base + 0.75 * F.linear(x, up_sp @ down_sp))).abs().max().item()) < 2e-2
+    assert v03ops.collect_crystal_sha256_map(dit) == shas_before
+    mp_lora.unpatch_model(cpu_dev, unpatch_weights=True)
+    assert torch.equal(dit.blocks["0"].mlp.fc1(x), y_c0_base)
+
+    # Also test --lowvram partially_load() path on fresh clone!
+    mp_lora_lv = base_mp.clone()
+    mp_lora_lv.add_patches({{
+        "diffusion_model.blocks.0.mlp.fc1.weight": comfy_wa.LoRAAdapter(set(), (up_c, down_c, 8.0, None, None, None)),
+    }}, strength_patch=-0.50)
+    mp_lora_lv.partially_load(cpu_dev, extra_memory=comfy_mm.module_size(wrapper) // 2)
+    assert dequant_calls[0] == 0
+    y_c0_lv = dit.blocks["0"].mlp.fc1(x)
+    assert float((y_c0_lv - (y_c0_base - 0.50 * F.linear(x, up_c @ down_c))).abs().max().item()) < 5e-3
+    mp_lora_lv.unpatch_model(cpu_dev, unpatch_weights=True)
+    assert torch.equal(dit.blocks["0"].mlp.fc1(x), y_c0_base)
+
+    # B) BONUS: CCP6/DopeRef Sparse `"diff"` Adapter (`("diff", (tensor,))`) on BF16 spine + Λ_16 + INT8!
+    diff_sp = (torch.randn((th.SYNTH_MLP, th.SYNTH_HIDDEN), generator=gen) * 0.02).to(torch.bfloat16)
+    diff_l16 = (torch.randn((th.SYNTH_HIDDEN, th.SYNTH_INNER), generator=gen) * 0.02).to(torch.bfloat16)
+    diff_i8 = (torch.randn((3 * th.SYNTH_INNER, th.SYNTH_HIDDEN), generator=gen) * 0.02).to(torch.bfloat16)
+
+    mp_diff = base_mp.clone()
+    mp_diff.add_patches({{
+        "diffusion_model.token_refiner.blocks.0.mlp.fc1.weight": ("diff", (diff_sp,)),
+        "diffusion_model.blocks.0.attn.out_proj.weight": ("diff", (diff_l16,)),
+        "diffusion_model.blocks.48.attn.qkv_proj.weight": ("diff", (diff_i8,)),
+    }}, strength_patch=0.80)
+
+    mp_diff.patch_model(device_to=cpu_dev)
+    assert dequant_calls[0] == 0
+    assert "diffusion_model.blocks.0.attn.out_proj.weight" not in mp_diff.patches
+    assert "diffusion_model.blocks.48.attn.qkv_proj.weight" not in mp_diff.patches
+    assert "diffusion_model.token_refiner.blocks.0.mlp.fc1.weight" in mp_diff.patches
+
+    y_o0_d = dit.blocks["0"].attn.out_proj(x)
+    y_b48_d = dit.blocks["48"].attn.qkv_proj(x)
+    y_sp_d = dit.token_refiner.blocks["0"].mlp.fc1(x.to(torch.bfloat16)).float()
+
+    assert float((y_o0_d - (y_o0_base + 0.80 * F.linear(x, diff_l16.float()))).abs().max().item()) < 5e-3
+    assert float((y_b48_d - (y_b48_base + 0.80 * F.linear(x, diff_i8.float()))).abs().max().item()) < 5e-3
+    assert float((y_sp_d - (y_sp_base + 0.80 * F.linear(x, diff_sp.float()))).abs().max().item()) < 2e-2
+    assert v03ops.collect_crystal_sha256_map(dit) == shas_before
+
+    mp_diff.unpatch_model(cpu_dev, unpatch_weights=True)
+    assert torch.equal(dit.blocks["0"].attn.out_proj(x), y_o0_base)
+    assert torch.equal(dit.blocks["48"].attn.qkv_proj(x), y_b48_base)
+finally:
+    v03ops.AlphaV03CrystalLinear.dequantize_weight = orig_deq
+
+print("AUTO_INTERCEPT_AND_DOPEREF_OK")
+"""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["OMP_NUM_THREADS"] = "8"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "AUTO_INTERCEPT_AND_DOPEREF_OK" in proc.stdout
+
+
+# =============================================================================
+# Test 10: P0 #2 — Fail-Closed `MAINodes_H3BakeLoRAPack` `anatomy_guard` + Honest Baked-Lock
+# =============================================================================
+
+def test_p0_2_bake_fail_closed_anatomy_guard_and_honest_baked_lock(tmp_path: Path) -> None:
+    """Verify `MAINodes_H3BakeLoRAPack` NEVER silently emits guarded metadata with 0 guarded heads,
+    and loading a baked `lock` pack with `anatomy_guard='soft'` keeps causal heads zeroed & reports
+    `'lock (baked)'` honestly."""
+    lora_p = tmp_path / "style_guard_test.safetensors"
+    save_file(_make_lora_sd(1001, rank=8, key_style="kohya"), str(lora_p))
+
+    stack_node = nodes_mod.MAINodes_H3CrystalLoRAStack()
+    bake_node = nodes_mod.MAINodes_H3BakeLoRAPack()
+    load_node = nodes_mod.MAINodes_H3LoadLoRAPack()
+
+    (stack_soft,) = stack_node.append_lora(
+        lora_name=str(lora_p), strength=1.0, block_scope="all", target_scope="all", anatomy_guard="soft"
+    )
+    (stack_off,) = stack_node.append_lora(
+        lora_name=str(lora_p), strength=1.0, block_scope="all", target_scope="all", anatomy_guard="off"
+    )
+
+    # 1. Fail-closed when `model=None` and `anatomy_guard="lock"` or `"per_lora"` (with soft item)!
+    with pytest.raises(ValueError, match="requires an Alpha v0.3"):
+        bake_node.bake_pack(stack_off, output_name="bad_lock", model=None, anatomy_guard="lock", output_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="requires an Alpha v0.3"):
+        bake_node.bake_pack(stack_soft, output_name="bad_per_lora", model=None, anatomy_guard="per_lora", output_dir=str(tmp_path))
+
+    # 2. Explicitly `anatomy_guard="off"` with `model=None` succeeds and stamps honest `off / 0`!
+    off_path, off_summary = bake_node.bake_pack(
+        stack_off, output_name="honest_off", model=None, anatomy_guard="off", output_dir=str(tmp_path)
+    )
+    off_info = pack_eng.inspect_lora_pack(off_path)
+    assert off_info["anatomy_guard"] == "off"
+    assert off_info["guarded_heads_total"] == 0
+    assert "guard=off" in off_summary
+
+    # Tightening an `"off"` baked pack to `"lock"` without causal heads fails closed!
+    with pytest.raises(ValueError, match="causal anatomy head metadata"):
+        pack_eng.load_lora_pack(off_path, anatomy_guard="lock", causal_heads_by_block={})
+
+    # 3. Baking with connected Alpha v0.3 model + `anatomy_guard="lock"` guards heads honestly!
+    dit, meta = _build_loaded_synthetic_dit(runtime_mode="max_w4a16_w8a16")
+    wrapper = _MockComfyModelWrapper(dit)
+    base_mp = _MockComfyModelPatcher(wrapper, torch.device("cpu"), torch.device("cpu"))
+    nodes_mod.attach_alpha_v03_runtime_controller(base_mp, runtime_mode="max_w4a16_w8a16", metadata=meta)
+
+    lock_path, lock_summary = bake_node.bake_pack(
+        stack_off, output_name="honest_lock", model=base_mp, anatomy_guard="lock", output_dir=str(tmp_path)
+    )
+    lock_info = pack_eng.inspect_lora_pack(lock_path)
+    assert lock_info["anatomy_guard"] == "lock"
+    assert lock_info["guarded_heads_total"] > 0
+    assert "guard=lock" in lock_summary
+
+    # Loading a baked `lock` pack with `anatomy_guard="soft"` CANNOT unlock it and MUST report `lock (baked)`!
+    loaded_mp, load_summary = load_node.load_pack(
+        model=base_mp, pack_name=lock_path, pack_strength=1.0, anatomy_guard="soft", pad_rank="64"
+    )
+    loaded_plan = loaded_mp.model_options["h3_crystal_lora_plan"]
+    assert loaded_plan.anatomy_guard_summary == "lock (baked)"
+    assert "lock (baked)" in load_summary
+
+    # Verify causal head rows remain strictly 0.0!
+    u_qkv = loaded_plan.layers["blocks.0.attn.qkv_proj"].u.float()
+    for part in (0, 1, 2):
+        r0 = part * SYNTH_INNER + SYNTH_CAUSAL_HEAD * SYNTH_HEAD_DIM
+        assert float(u_qkv[r0 : r0 + SYNTH_HEAD_DIM, :].abs().max().item()) == 0.0
+
+
+# =============================================================================
+# Test 11: P0 #3 — Chained `MAINodes_H3ApplyLoRAStack` Composes `stack1 + stack2`
+# =============================================================================
+
+def test_p0_3_chained_apply_lora_stack_composes_without_dropping_stack1(tmp_path: Path) -> None:
+    """Chaining `base -> ApplyLoRAStack(stack1) -> ApplyLoRAStack(stack2)` MUST compose BOTH stacks
+    into `m2` while keeping `m1` (`base + stack1`) and `base` 100% isolated and untouched!"""
+    dit, meta = _build_loaded_synthetic_dit(runtime_mode="max_w4a16_w8a16")
+    wrapper = _MockComfyModelWrapper(dit)
+    base_mp = _MockComfyModelPatcher(wrapper, torch.device("cpu"), torch.device("cpu"))
+    nodes_mod.attach_alpha_v03_runtime_controller(base_mp, runtime_mode="max_w4a16_w8a16", metadata=meta)
+
+    sd1 = _make_lora_sd(1101, rank=8, key_style="kohya")
+    sd2 = _make_lora_sd(1102, rank=8, key_style="diffusers")
+    p1 = tmp_path / "chain_1.safetensors"
+    p2 = tmp_path / "chain_2.safetensors"
+    save_file(sd1, str(p1))
+    save_file(sd2, str(p2))
+
+    stack_node = nodes_mod.MAINodes_H3CrystalLoRAStack()
+    apply_node = nodes_mod.MAINodes_H3ApplyLoRAStack()
+
+    (s1,) = stack_node.append_lora(lora_name=str(p1), strength=+0.80, anatomy_guard="off")
+    (s2,) = stack_node.append_lora(lora_name=str(p2), strength=-0.55, anatomy_guard="off")
+
+    m1, sum1 = apply_node.apply_stack(base_mp, s1, pack_mode="concat", target_rank="64", pad_rank="64")
+    m2, sum2 = apply_node.apply_stack(m1, s2, pack_mode="concat", target_rank="64", pad_rank="64")
+
+    assert "sources=2" in sum2 and "sources=1" in sum1
+    assert m1.model_options["h3_crystal_lora_plan"].plan_id != m2.model_options["h3_crystal_lora_plan"].plan_id
+
+    gen = torch.Generator().manual_seed(1103)
+    x = torch.randn((2, 4, SYNTH_HIDDEN), generator=gen, dtype=torch.float32)
+    y_base = dit.blocks["25"].mlp.fc1(x).clone()
+
+    dw1 = 0.80 * (sd1["lora_unet_blocks_25_mlp_fc1.lora_up.weight"].float() @ sd1["lora_unet_blocks_25_mlp_fc1.lora_down.weight"].float())
+    dw2 = -0.55 * (sd2["transformer.blocks.25.mlp.fc1.lora_B.weight"].float() @ sd2["transformer.blocks.25.mlp.fc1.lora_A.weight"].float())
+
+    # m2 must include BOTH stack1 AND stack2!
+    m2.patch_model()
+    y_m2 = dit.blocks["25"].mlp.fc1(x).clone()
+    m2.unpatch_model()
+    assert float((y_m2 - (y_base + F.linear(x, dw1 + dw2))).abs().max().item()) < 5e-3
+
+    # m1 must STILL only have stack1 (never mutated by chaining m2!)
+    m1.patch_model()
+    y_m1 = dit.blocks["25"].mlp.fc1(x).clone()
+    m1.unpatch_model()
+    assert float((y_m1 - (y_base + F.linear(x, dw1))).abs().max().item()) < 5e-3
+
+    # base must remain exact base!
+    assert torch.equal(dit.blocks["25"].mlp.fc1(x), y_base)
+
+
+# =============================================================================
+# Test 12: P1 #1 (First-Run `--lowvram` VRAM Accounting) & P1 #2 (Eager `pad_rank` Validation)
+# =============================================================================
+
+def test_p1_1_first_run_lowvram_vram_accounting_and_p1_2_eager_pad_rank(tmp_path: Path) -> None:
+    """Verify (1) `model_size()` IMMEDIATELY includes padded LoRA overlay bytes BEFORE `patch_model()`
+    and `prepare_plan_buffers_on_offload` pre-allocates buffers with 0 allocation during `_inject()`,
+    and (2) `pad_rank` overflow fails eagerly inside `MAINodes_H3ApplyLoRAStack.apply_stack()`!"""
+    dit, meta = _build_loaded_synthetic_dit(runtime_mode="max_w4a16_w8a16")
+    wrapper = _MockComfyModelWrapper(dit)
+    base_mp = _MockComfyModelPatcher(wrapper, torch.device("cpu"), torch.device("cpu"))
+    nodes_mod.attach_alpha_v03_runtime_controller(base_mp, runtime_mode="max_w4a16_w8a16", metadata=meta)
+
+    base_bytes = base_mp.model_size()
+
+    # P1 #2: Base crystal has `base_lr_rank=16`. Applying rank-64 LoRA with explicit `pad_rank="64"`
+    # requires combined rank 80 > 64 -> MUST raise ValueError IMMEDIATELY at `apply_stack()`!
+    p_r64 = tmp_path / "rank64_lora.safetensors"
+    save_file(_make_lora_sd(1201, rank=64, key_style="kohya"), str(p_r64))
+    stack_node = nodes_mod.MAINodes_H3CrystalLoRAStack()
+    apply_node = nodes_mod.MAINodes_H3ApplyLoRAStack()
+    (s_r64,) = stack_node.append_lora(lora_name=str(p_r64), strength=1.0, anatomy_guard="off")
+
+    with pytest.raises(ValueError, match="exceeds explicit pad_rank=64"):
+        apply_node.apply_stack(base_mp, s_r64, pack_mode="concat", target_rank="64", pad_rank="64")
+
+    # With `pad_rank="auto"` (auto-bumps to 96), succeeds immediately!
+    m_auto, _ = apply_node.apply_stack(base_mp, s_r64, pack_mode="concat", target_rank="64", pad_rank="auto")
+    plan_auto = m_auto.model_options["h3_crystal_lora_plan"]
+    expected_extra = pack_eng.estimate_plan_overlay_bytes(dit, plan_auto)
+    assert expected_extra > 0
+
+    # P1 #1: BEFORE `patch_model()` / `partially_load()` runs, `m_auto.model_size()` ALREADY accounts for overlay!
+    assert m_auto.model_size() == base_bytes + expected_extra
+
+    # Pre-allocating buffers before `_load_list()` creates exact persistent buffers so `_inject()` writes in-place!
+    prepared = pack_eng.prepare_plan_buffers_on_offload(dit, plan_auto)
+    assert prepared > 0
+    fc1 = dit.blocks["0"].mlp.fc1
+    assert fc1.lora_pad_u is not None and fc1.lora_pad_v is not None
+    u_ptr_before = fc1.lora_pad_u.data_ptr()
+    v_ptr_before = fc1.lora_pad_v.data_ptr()
+    m_auto.patch_model()
+    assert fc1.lora_pad_u.data_ptr() == u_ptr_before
+    assert fc1.lora_pad_v.data_ptr() == v_ptr_before
+    m_auto.unpatch_model()
+
+
+# =============================================================================
+# Test 13: P1 #3 (`clone()` Step Controller Isolation) & P1 #4 (Cache Clear on `_apply()` / `.to("cpu")`)
+# =============================================================================
+
+def test_p1_3_clone_controller_isolation_and_p1_4_cache_clear_on_to_cpu() -> None:
+    """Verify (1) cloned `ModelPatcher` branches own independent `AlphaV03StepPrecisionController`s
+    with zero cross-branch mode/step bleed, and (2) `.to("cpu")` (`_apply()`), `partially_unload()`,
+    and `unpatch_model()` unconditionally clear `_preswizzled_cache` & `_w4a8_scale_cache`."""
+    dit, meta = _build_loaded_synthetic_dit(runtime_mode="balanced_w4a8_early_sigma")
+    wrapper = _MockComfyModelWrapper(dit)
+    base_mp = _MockComfyModelPatcher(wrapper, torch.device("cpu"), torch.device("cpu"))
+    base_ctrl = nodes_mod.attach_alpha_v03_runtime_controller(
+        base_mp, runtime_mode="balanced_w4a8_early_sigma", metadata=meta
+    )
+
+    branch_fast = base_mp.clone()
+    branch_hq = base_mp.clone()
+    ctrl_fast = branch_fast.model_options["h3_alpha_v03_controller"]
+    ctrl_hq = branch_hq.model_options["h3_alpha_v03_controller"]
+
+    assert ctrl_fast is not base_ctrl
+    assert ctrl_hq is not base_ctrl
+    assert ctrl_fast is not ctrl_hq
+
+    ctrl_fast.runtime_mode = "fast_w4a4_w8a8"
+    ctrl_hq.runtime_mode = "max_w4a16_w8a16"
+
+    # Alternating `prepare_state` across sibling branches must update shared layers cleanly and keep step counts isolated!
+    branch_fast.pre_run()
+    branch_fast.prepare_state(torch.tensor([0.99]), {})
+    assert dit.blocks["0"].mlp.fc1.active_precision_tier == "fast"
+    assert ctrl_fast._step_counter == 0 and ctrl_fast._last_sigma == pytest.approx(0.99, abs=1e-5)
+    assert ctrl_hq._last_sigma is None
+
+    branch_hq.pre_run()
+    branch_hq.prepare_state(torch.tensor([0.50]), {})
+    assert dit.blocks["0"].mlp.fc1.active_precision_tier == "hq"
+    assert ctrl_hq._step_counter == 0 and ctrl_hq._last_sigma == pytest.approx(0.50, abs=1e-5)
+    assert ctrl_fast._last_sigma == pytest.approx(0.99, abs=1e-5)
+
+    # Calling branch_fast again with a new sigma re-asserts "fast" and increments ONLY ctrl_fast._step_counter!
+    branch_fast.prepare_state(torch.tensor([0.90]), {})
+    assert dit.blocks["0"].mlp.fc1.active_precision_tier == "fast"
+    assert ctrl_fast._step_counter == 1
+    assert ctrl_hq._step_counter == 0
+
+    # P1 #4 + SM120 `--lowvram` leak fix: populate BOTH transient caches and prove `.to("cpu")` clears both!
+    fc1 = dit.blocks["0"].mlp.fc1
+    fc1._preswizzled_cache = (torch.zeros(4), torch.zeros(4), torch.device("cpu"))
+    fc1._w4a8_scale_cache = (torch.zeros(4), torch.device("cpu"))
+    fc1.to("cpu")
+    assert fc1._preswizzled_cache is None
+    assert fc1._w4a8_scale_cache is None
+
+    # Also verify `unpatch_model()` clears caches via `on_detach_after`!
+    fc1._preswizzled_cache = (torch.zeros(4), torch.zeros(4), torch.device("cpu"))
+    fc1._w4a8_scale_cache = (torch.zeros(4), torch.device("cpu"))
+    branch_fast.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    assert fc1._preswizzled_cache is None
+    assert fc1._w4a8_scale_cache is None
+
+
+# =============================================================================
+# Test 14: SM120 1-Arg `expand_compact_fp8_scales_to_tcgen05` Fix & Fused `W4A8` Parity
+# =============================================================================
+
+def test_sm120_tcgen05_one_arg_signature_and_fused_w4a8_zero_clone_parity() -> None:
+    """Verify (1) `expand_compact_fp8_scales_to_tcgen05` is called with strictly 1 positional arg
+    (fixing the real SM120 TypeError), and (2) the upgraded `W4A8` (`compute_lambda16_w4a8_row_scales`
+    + `triton_unpack_lambda16_int8` + `forward_lambda16_w4a8_safe` + zero-clone `qkv_rows`/`out_cols`
+    scatter/gather) matches `W4A16` with cos > 0.999!"""
+    import inspect
+
+    sig = inspect.signature(e8ops.expand_compact_fp8_scales_to_tcgen05)
+    assert len(sig.parameters) == 1, f"Expected 1-arg expand_compact_fp8_scales_to_tcgen05, got {sig}"
+
+    dit, _meta = _build_loaded_synthetic_dit(runtime_mode="fast_w4a4_w8a8")
+    fc1 = dit.blocks["25"].mlp.fc1
+
+    # Assert `_forward_lambda16_core` calls 1-arg `expand_compact_fp8_scales_to_tcgen05(compact_fp8_sw)`
+    # and verify the exact 1-arg signature against a real compact swizzled FP8 scale tensor!
+    src = inspect.getsource(v03ops.AlphaV03CrystalLinear._forward_lambda16_core)
+    assert "expand_compact_fp8_scales_to_tcgen05(compact_fp8_sw)" in src
+    assert "expand_compact_fp8_scales_to_tcgen05(compact_fp8_sw, self.out_features)" not in src
+
+    compact_sw, alpha_w = fc1._get_preswizzled_scales_transient(fc1.weight_scale)
+    assert alpha_w > 0.0
+    expanded = e8ops.expand_compact_fp8_scales_to_tcgen05(compact_sw)
+    assert expanded.dtype == torch.float8_e4m3fn
+    assert expanded.shape[0] == fc1.out_features
+
+    # Verify W4A8 row scales, INT8 unpacker, epilogue, gather-quantize, and zero-clone head-patch parity!
+    gen = torch.Generator().manual_seed(1401)
+    x = torch.randn((2, 12, SYNTH_HIDDEN), generator=gen, dtype=torch.float32)
+
+    for layer_name, mod in (
+        ("blocks.25.mlp.fc1", dit.blocks["25"].mlp.fc1),
+        ("blocks.0.attn.qkv_proj", dit.blocks["0"].attn.qkv_proj),
+        ("blocks.0.attn.out_proj", dit.blocks["0"].attn.out_proj),
+    ):
+        # Verify INT8 unpacker matches rotated FP32 dequantizer (`cos > 0.9995`)!
+        s_row, ratio = v03ops.compute_lambda16_w4a8_row_scales(
+            mod.weight_scale, float(mod.weight_scale_alpha.item()), bits=mod.bits
+        )
+        w_i8 = v03ops.triton_unpack_lambda16_int8(
+            mod.weight,
+            ratio,
+            bits=mod.bits,
+            use_triton=False,
+        )
+        assert w_i8.dtype == torch.int8 and w_i8.shape == (mod.out_features, mod.in_features)
+        w_deq_i8_rot = w_i8.float() * s_row[:, None]
+        w_ref_rot = v03ops.unpack_lambda16_rotated_weight(
+            mod.weight,
+            mod.weight_scale,
+            bits=mod.bits,
+            alpha_w=float(mod.weight_scale_alpha.item()),
+            group_size=mod.group_size,
+            dtype=torch.float32,
+            use_triton=False,
+        )
+        cos_w = float(F.cosine_similarity(w_deq_i8_rot.reshape(-1), w_ref_rot.reshape(-1), dim=0).item())
+        assert cos_w > 0.9995, f"{layer_name} W4A8 INT8 unpack cosine too low: {cos_w:.6f}"
+
+        # Compare `w4a8` (balanced) vs `hq` (W4A16) full forward including head patches + LR + bias!
+        mod.set_precision_tier("hq")
+        y_max = mod(x)
+        mod.set_precision_tier("w4a8")
+        y_bal = mod(x)
+        cos_y = float(F.cosine_similarity(y_bal.float().reshape(-1), y_max.float().reshape(-1), dim=0).item())
+        assert cos_y > 0.999, f"{layer_name} W4A8 vs W4A16 forward cosine too low: {cos_y:.6f}"
+
+    # Verify `gather_quantize_rowwise_int8` & `apply_i32_rowcol_lr_bias_epilogue` CPU fallback exactness!
+    idx = torch.tensor([0, 3, 7, 15, 64, 65], dtype=torch.int32)
+    x2d = x.reshape(-1, SYNTH_HIDDEN)
+    xi8_g, sx_g = v03ops.gather_quantize_rowwise_int8(x2d, idx, use_triton=False)
+    xi8_ref, sx_ref = v03ops.quantize_rowwise_int8(x2d.index_select(1, idx.long()), use_triton=False)
+    assert torch.equal(xi8_g, xi8_ref)
+    assert torch.allclose(sx_g, sx_ref)
+
+    y_i32 = torch.randint(-1000, 1000, (16, 32), generator=gen, dtype=torch.int32)
+    s_x_e = torch.rand((16,), generator=gen, dtype=torch.float32) * 0.05 + 0.01
+    s_w_e = torch.rand((32,), generator=gen, dtype=torch.float32) * 0.05 + 0.01
+    xv_e = torch.randn((16, 8), generator=gen, dtype=torch.float32)
+    u_e = torch.randn((32, 8), generator=gen, dtype=torch.float32)
+    b_e = torch.randn((32,), generator=gen, dtype=torch.float32)
+    y_ep = v03ops.apply_i32_rowcol_lr_bias_epilogue(
+        y_i32, s_x_e, s_w_e, xv=xv_e, u=u_e, bias=b_e, out_dtype=torch.float32, use_triton=False
+    )
+    y_ep_ref = y_i32.float() * s_x_e[:, None] * s_w_e[None, :] + (xv_e @ u_e.t()) + b_e[None, :]
+    assert torch.allclose(y_ep, y_ep_ref, atol=1e-4)
+
 

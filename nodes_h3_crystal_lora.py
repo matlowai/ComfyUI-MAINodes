@@ -148,7 +148,8 @@ def attach_alpha_v03_runtime_controller(
     early_sigma_cutoff: float = 0.965,
     metadata: Optional[Dict[str, str]] = None,
 ) -> v03ops.AlphaV03StepPrecisionController:
-    """Attach `AlphaV03StepPrecisionController` onto `model_patcher` callbacks for live 3-mode execution."""
+    """Attach `AlphaV03StepPrecisionController` + automatic crystal LoRA/diff interception hooks onto
+    `model_patcher` (with per-clone controller isolation via `ON_CLONE`)."""
     root_mod = pack_eng._extract_diffusion_root(model_patcher)
     ctrl = v03ops.AlphaV03StepPrecisionController.from_model(
         root_mod,
@@ -162,19 +163,49 @@ def attach_alpha_v03_runtime_controller(
         if metadata is not None:
             model_patcher.model_options["h3_alpha_v03_metadata"] = dict(metadata)
 
+    def _on_pre_run(patcher: Any) -> None:
+        opts = getattr(patcher, "model_options", None)
+        c = opts.get("h3_alpha_v03_controller") if isinstance(opts, dict) else None
+        if c is not None:
+            c.reset_sampling_state()
+
+    def _on_prepare_state(patcher: Any, timestep: Any, _model_options: Any) -> None:
+        opts = getattr(patcher, "model_options", None)
+        c = opts.get("h3_alpha_v03_controller") if isinstance(opts, dict) else None
+        if c is not None:
+            c.update_from_timestep(timestep)
+
+    def _on_clone(src: Any, dst: Any) -> None:
+        src_opts = getattr(src, "model_options", None)
+        dst_opts = getattr(dst, "model_options", None)
+        if isinstance(src_opts, dict) and isinstance(dst_opts, dict):
+            src_ctrl = src_opts.get("h3_alpha_v03_controller")
+            if src_ctrl is not None and hasattr(src_ctrl, "clone"):
+                dst_opts["h3_alpha_v03_controller"] = src_ctrl.clone()
+
     if hasattr(model_patcher, "add_callback_with_key"):
         model_patcher.remove_callbacks_with_key("on_pre_run", "h3_alpha_v03_precision")
         model_patcher.add_callback_with_key(
             "on_pre_run",
             "h3_alpha_v03_precision",
-            lambda _patcher: ctrl.reset_sampling_state(),
+            _on_pre_run,
         )
         model_patcher.remove_callbacks_with_key("on_prepare_state", "h3_alpha_v03_precision")
         model_patcher.add_callback_with_key(
             "on_prepare_state",
             "h3_alpha_v03_precision",
-            lambda _patcher, timestep, _model_options: ctrl.update_from_timestep(timestep),
+            _on_prepare_state,
         )
+        model_patcher.remove_callbacks_with_key("on_clone", "h3_alpha_v03_controller_clone")
+        model_patcher.add_callback_with_key(
+            "on_clone",
+            "h3_alpha_v03_controller_clone",
+            _on_clone,
+        )
+
+    # Auto-intercept standard ComfyUI `LoraLoaderModelOnly` & sparse `"diff"` adapters
+    # in BOTH high-VRAM (`patch_model`/`load`) AND `--lowvram` (`partially_load`) modes!
+    pack_eng.install_crystal_auto_intercept_hooks(model_patcher)
     return ctrl
 
 
@@ -423,6 +454,7 @@ class MAINodes_H3ApplyLoRAStack:
             else None
         )
         causal_heads = v03ops.extract_causal_heads_from_model(root_mod, metadata=meta)
+        inferred_hd = v03ops.infer_head_dim_from_model(root_mod, metadata=meta)
         plan = pack_eng.CrystalMultiLoRAEngine.compile_stack(
             lora_stack,
             pack_mode=str(pack_mode),
@@ -431,9 +463,15 @@ class MAINodes_H3ApplyLoRAStack:
             global_strength=float(global_strength),
             anatomy_guard_override=str(anatomy_guard_override),
             causal_heads_by_block=causal_heads,
+            head_dim=inferred_hd,
         )
         patched_clone = pack_eng.apply_plan_to_model_patcher(model, plan, clone=True)
-        return (patched_clone, plan.summary_text())
+        eff_plan = (
+            patched_clone.model_options.get("h3_crystal_lora_plan", plan)
+            if hasattr(patched_clone, "model_options") and isinstance(patched_clone.model_options, dict)
+            else plan
+        )
+        return (patched_clone, eff_plan.summary_text())
 
 
 class MAINodes_H3BakeLoRAPack:
@@ -472,6 +510,7 @@ class MAINodes_H3BakeLoRAPack:
         output_dir: str = "",
     ) -> Tuple[str, str]:
         causal_heads: Dict[int, List[int]] = {}
+        inferred_hd: Optional[int] = None
         if model is not None:
             root_mod = pack_eng._extract_diffusion_root(model)
             meta = (
@@ -480,14 +519,39 @@ class MAINodes_H3BakeLoRAPack:
                 else None
             )
             causal_heads = v03ops.extract_causal_heads_from_model(root_mod, metadata=meta)
+            inferred_hd = v03ops.infer_head_dim_from_model(root_mod, metadata=meta)
+
+        # Fail-closed guard check: never emit dishonest `anatomy_guard="lock"/"soft"` metadata with 0 guarded heads!
+        guard_override = str(anatomy_guard or "per_lora").strip().lower()
+        wants_guard = guard_override in ("soft", "lock") or (
+            guard_override == "per_lora"
+            and any(
+                bool(item.enabled) and str(item.anatomy_guard or "off").strip().lower() in ("soft", "lock")
+                for item in lora_stack
+            )
+        )
+        if wants_guard and not causal_heads:
+            if model is None:
+                raise ValueError(
+                    f"MAINodes_H3BakeLoRAPack requires an Alpha v0.3 `model` input when anatomy_guard is active "
+                    f"(anatomy_guard={anatomy_guard!r}); refusing to bake misleading guarded metadata with 0 guarded "
+                    f"heads. Connect the Alpha v0.3 `model` or explicitly set anatomy_guard='off'."
+                )
+            raise ValueError(
+                f"MAINodes_H3BakeLoRAPack found no causal anatomy head metadata on the connected model for "
+                f"anatomy_guard={anatomy_guard!r}; refusing to bake misleading guarded metadata with 0 guarded heads. "
+                f"Connect an Alpha v0.3 model with causal head patches or set anatomy_guard='off'."
+            )
 
         plan = pack_eng.CrystalMultiLoRAEngine.compile_stack(
             lora_stack,
             pack_mode=str(pack_mode),
             target_rank=int(target_rank),
             pad_rank="auto",
-            anatomy_guard_override=str(anatomy_guard),
+            anatomy_guard_override=guard_override,
             causal_heads_by_block=causal_heads,
+            head_dim=inferred_hd,
+            require_causal_heads_when_guarded=True,
         )
         out_base = _default_pack_output_dir(output_dir)
         safe_name = Path(output_name).name or "h3_crystal_lora_preset"
@@ -497,6 +561,7 @@ class MAINodes_H3BakeLoRAPack:
         summary = (
             f"Baked {baked['source_count']} LoRAs -> {Path(baked['path']).name} "
             f"({baked['layer_count']} layers, {baked['size_bytes'] / (1024.0 * 1024.0):.2f} MiB, "
+            f"guard={plan.anatomy_guard_summary}, guarded_heads={plan.guarded_heads_total}, "
             f"mean energy {es.get('mean_energy_pct', 100.0):.2f}%, min {es.get('min_energy_pct', 100.0):.2f}%)"
         )
         return (baked["path"], summary)
@@ -540,15 +605,22 @@ class MAINodes_H3LoadLoRAPack:
             else None
         )
         causal_heads = v03ops.extract_causal_heads_from_model(root_mod, metadata=meta)
+        inferred_hd = v03ops.infer_head_dim_from_model(root_mod, metadata=meta)
         plan = pack_eng.load_lora_pack(
             pack_path,
             pack_strength=float(pack_strength),
             anatomy_guard=str(anatomy_guard),
             pad_rank=pad_rank,
             causal_heads_by_block=causal_heads,
+            head_dim=inferred_hd,
         )
         patched_clone = pack_eng.apply_plan_to_model_patcher(model, plan, clone=True)
-        return (patched_clone, f"{pack_path.name} @ {pack_strength:+.2f}x | {plan.summary_text()}")
+        eff_plan = (
+            patched_clone.model_options.get("h3_crystal_lora_plan", plan)
+            if hasattr(patched_clone, "model_options") and isinstance(patched_clone.model_options, dict)
+            else plan
+        )
+        return (patched_clone, f"{pack_path.name} @ {pack_strength:+.2f}x | {eff_plan.summary_text()}")
 
 
 NODE_CLASS_MAPPINGS = {

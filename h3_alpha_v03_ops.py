@@ -1253,6 +1253,189 @@ if _TRITON_AVAILABLE:
             val = (_e2m1_nib_to_f32(n) * s[:, None]).to(tl.bfloat16)
             tl.store(base_out + nib_i, val, mask=r_mask[:, None], eviction_policy="evict_first")
 
+    @triton.jit
+    def _triton_unpack_bw16_4x4_int8_kernel(
+        packed_u8_ptr,
+        ratio_ptr,
+        half4_lut_ptr,
+        half4_off_ptr,
+        half4_cnt_ptr,
+        int4_lut_ptr,
+        int4_par_base_ptr,
+        int4_off_ptr,
+        int4_cnt_ptr,
+        coset_offsets_ptr,
+        coset_wcls_ptr,
+        inv_perm64_ptr,
+        cdf_int_ptr,
+        cdf_half_ptr,
+        out_i32_ptr,
+        n_rows,
+        stride_p_row,
+        stride_ratio_row,
+        stride_o_i32_row,
+        BITS: tl.constexpr,
+        MAX_N2: tl.constexpr,
+        B_INT_PAD: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+    ):
+        """Fused `Λ_16 (subblock_4x4) -> Per-Row INT8` Triton kernel (1 B/elem coalesced int32 writes)."""
+        pid_r = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = r_offs < n_rows
+        codes = _load_bw16_codes_block(packed_u8_ptr, r_offs, r_mask, pid_g, stride_p_row, BITS=BITS)
+        lo_u32, hi_u32 = _unrank_subblock4x4_device(
+            codes, half4_lut_ptr, half4_off_ptr, half4_cnt_ptr, int4_lut_ptr, int4_par_base_ptr,
+            int4_off_ptr, int4_cnt_ptr, coset_offsets_ptr, coset_wcls_ptr, inv_perm64_ptr,
+            cdf_int_ptr, cdf_half_ptr, BITS=BITS, MAX_N2=MAX_N2, B_INT_PAD=B_INT_PAD,
+        )
+        ratio = tl.load(ratio_ptr + r_offs * stride_ratio_row + pid_g, mask=r_mask, other=0.0).to(tl.float32)
+        paired_u32 = tl.reshape(tl.join(lo_u32, hi_u32), (BLOCK_R, 32))
+        w_lo = tl.zeros((BLOCK_R, 32), dtype=tl.uint32)
+        w_hi = tl.zeros((BLOCK_R, 32), dtype=tl.uint32)
+        for j in tl.static_range(4):
+            n_lo = (paired_u32 >> (j * 4)) & 0xF
+            v_lo = _e2m1_nib_to_f32(n_lo) * ratio[:, None]
+            q_lo = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(v_lo), -127.0), 127.0).to(tl.int32)
+            w_lo = w_lo | ((q_lo & 0xFF).to(tl.uint32) << (j * 8))
+
+            n_hi = (paired_u32 >> ((j + 4) * 4)) & 0xF
+            v_hi = _e2m1_nib_to_f32(n_hi) * ratio[:, None]
+            q_hi = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(v_hi), -127.0), 127.0).to(tl.int32)
+            w_hi = w_hi | ((q_hi & 0xFF).to(tl.uint32) << (j * 8))
+
+        packed_i32 = tl.reshape(
+            tl.join(w_lo.to(tl.int32, bitcast=True), w_hi.to(tl.int32, bitcast=True)),
+            (BLOCK_R, 64),
+        )
+        w64 = tl.arange(0, 64)
+        tl.store(
+            out_i32_ptr + r_offs[:, None] * stride_o_i32_row + (pid_g * 64 + w64)[None, :],
+            packed_i32,
+            mask=r_mask[:, None],
+            eviction_policy="evict_first",
+        )
+
+    @triton.jit
+    def _triton_i32_rowcol_lr_bias_bf16_kernel(
+        in_i32_ptr,
+        sx_ptr,
+        sw_ptr,
+        xv_ptr,
+        u_ptr,
+        bias_ptr,
+        out_bf16_ptr,
+        m,
+        n,
+        stride_im,
+        stride_xvm,
+        stride_un,
+        stride_om,
+        HAS_LR: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        RANK: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Single-pass fused `int32 * s_x * s_w + (xv @ U^T) + bias -> BF16` Tensor-Core epilogue."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = rm < m
+        n_mask = rn < n
+        mask = m_mask[:, None] & n_mask[None, :]
+
+        acc = tl.load(in_i32_ptr + rm[:, None] * stride_im + rn[None, :], mask=mask, other=0).to(tl.float32)
+        sx = tl.load(sx_ptr + rm, mask=m_mask, other=0.0).to(tl.float32)
+        sw = tl.load(sw_ptr + rn, mask=n_mask, other=0.0).to(tl.float32)
+        y = acc * (sx[:, None] * sw[None, :])
+
+        if HAS_LR:
+            rk = tl.arange(0, RANK)
+            xv_t = tl.load(xv_ptr + rm[:, None] * stride_xvm + rk[None, :], mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
+            u_t = tl.load(u_ptr + rn[:, None] * stride_un + rk[None, :], mask=n_mask[:, None], other=0.0).to(tl.bfloat16)
+            y = y + tl.dot(xv_t, tl.trans(u_t), out_dtype=tl.float32)
+
+        if HAS_BIAS:
+            b = tl.load(bias_ptr + rn, mask=n_mask, other=0.0).to(tl.float32)
+            y = y + b[None, :]
+
+        tl.store(out_bf16_ptr + rm[:, None] * stride_om + rn[None, :], y.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _triton_i32_rescale_bias_scatter_cols_bf16_kernel(
+        in_i32_ptr,
+        sx_ptr,
+        sw_ptr,
+        bias_ptr,
+        slice_idx_ptr,
+        y_inout_ptr,
+        m,
+        n_patch,
+        stride_im,
+        stride_ym,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        """Zero-clone fused `int32 rescale + bias + direct in-place overwrite` into `y[:, slice_idx]`."""
+        pid_m = tl.program_id(0)
+        pid_p = tl.program_id(1)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rp = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+        m_mask = rm < m
+        p_mask = rp < n_patch
+        mask = m_mask[:, None] & p_mask[None, :]
+
+        acc = tl.load(in_i32_ptr + rm[:, None] * stride_im + rp[None, :], mask=mask, other=0).to(tl.float32)
+        sx = tl.load(sx_ptr + rm, mask=m_mask, other=0.0).to(tl.float32)
+        sw = tl.load(sw_ptr + rp, mask=p_mask, other=0.0).to(tl.float32)
+        y = acc * (sx[:, None] * sw[None, :])
+        if HAS_BIAS:
+            b = tl.load(bias_ptr + rp, mask=p_mask, other=0.0).to(tl.float32)
+            y = y + b[None, :]
+        dst_cols = tl.load(slice_idx_ptr + rp, mask=p_mask, other=0).to(tl.int64)
+        tl.store(y_inout_ptr + rm[:, None] * stride_ym + dst_cols[None, :], y.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _triton_gather_quant_rowwise_int8_kernel(
+        x_ptr,
+        slice_idx_ptr,
+        out_i8_ptr,
+        scale_ptr,
+        n_cols,
+        stride_xr,
+        stride_or,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Fused column gather (`x[:, slice_idx]`) + per-row symmetric `INT8` quantizer."""
+        row = tl.program_id(0)
+        x_row = x_ptr + row * stride_xr
+        o_row = out_i8_ptr + row * stride_or
+
+        amax = tl.zeros((), dtype=tl.float32)
+        for off in range(0, n_cols, BLOCK_C):
+            cols = off + tl.arange(0, BLOCK_C)
+            mask = cols < n_cols
+            src_c = tl.load(slice_idx_ptr + cols, mask=mask, other=0).to(tl.int64)
+            v = tl.load(x_row + src_c, mask=mask, other=0.0).to(tl.float32)
+            amax = tl.maximum(amax, tl.max(tl.abs(v), axis=0))
+
+        scale = tl.maximum(amax * (1.0 / 127.0), 1e-12)
+        inv_scale = 1.0 / scale
+        tl.store(scale_ptr + row, scale)
+
+        for off in range(0, n_cols, BLOCK_C):
+            cols = off + tl.arange(0, BLOCK_C)
+            mask = cols < n_cols
+            src_c = tl.load(slice_idx_ptr + cols, mask=mask, other=0).to(tl.int64)
+            v = tl.load(x_row + src_c, mask=mask, other=0.0).to(tl.float32)
+            q = tl.extra.cuda.libdevice.rint(v * inv_scale)
+            q = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+            tl.store(o_row + cols, q, mask=mask)
+
 
 # =============================================================================
 # 5. High-Level Ops (CPU-Safe Fallback + Fast SM120 GPU Dispatch)
@@ -1506,6 +1689,179 @@ def unpack_lambda16_to_e2m1_nibbles(
     return e8ops.encode_e2m1_nibbles_torch(q_unscaled).to(device=packed_codes.device)
 
 
+_BW16_MAX_ABS_E2M1: Dict[int, float] = {28: 3.0, 32: 3.0, 36: 4.0}
+_E2M1_EXACT_INT8_MULT: int = 20
+
+
+@torch.no_grad()
+def compute_lambda16_w4a8_row_scales(
+    weight_scale: torch.Tensor,
+    alpha_w: float,
+    *,
+    bits: int = DEFAULT_BITS,
+    exact_row_amax: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-row `INT8` scale `s_row [N]` and per-group ratio `ratio [N, G] = s[r,g] / s_row[r]`."""
+    s_true = weight_scale.detach().float() * float(alpha_w)
+    s_max = s_true.amax(dim=1)
+    s_min = s_true.amin(dim=1)
+    if exact_row_amax is not None:
+        row_scale = (exact_row_amax.detach().to(device=s_true.device, dtype=torch.float32) / 127.0).clamp(min=1e-12)
+    else:
+        max_q = float(_BW16_MAX_ABS_E2M1.get(int(bits), 6.0))
+        row_scale_ub = (max_q * s_max / 127.0).clamp(min=1e-12)
+        is_uniform = (s_max - s_min) <= (1e-7 * s_max.clamp(min=1e-12))
+        row_scale_exact20 = (s_max / float(_E2M1_EXACT_INT8_MULT)).clamp(min=1e-12)
+        row_scale = torch.where(is_uniform, row_scale_exact20, row_scale_ub)
+    ratio = (s_true / row_scale[:, None]).contiguous()
+    return row_scale.contiguous(), ratio
+
+
+@torch.no_grad()
+def triton_unpack_lambda16_int8(
+    packed_codes: torch.Tensor,
+    group_to_row_ratio: torch.Tensor,
+    *,
+    bits: int = DEFAULT_BITS,
+    use_triton: bool = True,
+) -> torch.Tensor:
+    """Fused `Λ_16 (subblock_4x4) -> Per-Row INT8` unpacker (`1 B/elem` coalesced writes on GPU, exact ref on CPU)."""
+    b_grp = int(BW16_SPECS[bits]["bytes_per_group256"])
+    out_f, p_cols = int(packed_codes.shape[0]), int(packed_codes.shape[1])
+    n_groups = p_cols // b_grp
+    eff_in = n_groups * 256
+
+    if use_triton and _TRITON_AVAILABLE and packed_codes.is_cuda:
+        out_i8 = torch.empty((out_f, eff_in), device=packed_codes.device, dtype=torch.int8)
+        ratio_f32 = (
+            group_to_row_ratio
+            if (group_to_row_ratio.dtype == torch.float32 and group_to_row_ratio.is_contiguous())
+            else group_to_row_ratio.to(device=packed_codes.device, dtype=torch.float32).contiguous()
+        )
+        out_i32 = out_i8.view(torch.int32)
+        tbl = get_bw16_subblock4x4_tables_gpu(bits, packed_codes.device)
+        grid = (triton.cdiv(out_f, 16), n_groups)
+        _triton_unpack_bw16_4x4_int8_kernel[grid](
+            packed_codes,
+            ratio_f32,
+            tbl.half4_lut_u16,
+            tbl.half4_bkt_off,
+            tbl.half4_bkt_cnt,
+            tbl.int4_lut_u16,
+            tbl.int4_par_base,
+            tbl.int4_bkt_off,
+            tbl.int4_bkt_cnt,
+            tbl.coset_offsets,
+            tbl.coset_wcls,
+            tbl.inv_perm64,
+            tbl.cdf_int,
+            tbl.cdf_half,
+            out_i32,
+            out_f,
+            packed_codes.stride(0),
+            ratio_f32.stride(0),
+            out_i32.stride(0),
+            BITS=bits,
+            MAX_N2=tbl.max_norm2,
+            B_INT_PAD=tbl.b_int_pad,
+            BLOCK_R=16,
+            num_warps=4,
+        )
+        return out_i8
+
+    codes = unpack_bw16_codes(packed_codes.detach().cpu(), bits=bits).numpy()
+    q_unscaled = torch.from_numpy(decode_bw16_subblock4x4_cpu(codes.reshape(-1), bits=bits)).to(
+        device=packed_codes.device, dtype=torch.float32
+    ).reshape(out_f, n_groups, 256)
+    ratio_f32 = group_to_row_ratio.to(device=packed_codes.device, dtype=torch.float32)
+    q_i8 = torch.round(q_unscaled * ratio_f32.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    return q_i8.reshape(out_f, eff_in).contiguous()
+
+
+@torch.no_grad()
+def _int_mm_padded_safe(x_i8: torch.Tensor, w_i8: torch.Tensor) -> torch.Tensor:
+    """Static-shape `torch._int_mm(x_i8, w_i8.T)` safe for ANY `M` on CUDA, exact int32 matmul on CPU."""
+    m, k = int(x_i8.shape[0]), int(x_i8.shape[1])
+    n = int(w_i8.shape[0])
+    if x_i8.is_cuda and (k % 8 == 0) and (n % 8 == 0):
+        if (m <= 16) or (m % 8 != 0):
+            m_pad = max(24, ((m + 7) // 8) * 8)
+            x_pad = torch.zeros((m_pad, k), device=x_i8.device, dtype=torch.int8)
+            x_pad[:m] = x_i8
+            return torch._int_mm(x_pad, w_i8.t())[:m].contiguous()
+        return torch._int_mm(x_i8, w_i8.t())
+    return torch.matmul(x_i8.to(torch.int32), w_i8.to(torch.int32).t())
+
+
+@torch.no_grad()
+def apply_i32_rowcol_lr_bias_epilogue(
+    out_i32: torch.Tensor,
+    s_x: torch.Tensor,
+    s_w: torch.Tensor,
+    *,
+    xv: Optional[torch.Tensor] = None,
+    u: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+    use_triton: bool = True,
+) -> torch.Tensor:
+    """Single-pass fused `out_i32 * s_x[:, None] * s_w[None, :] + (xv @ U^T) + bias -> out_dtype`."""
+    m, n = int(out_i32.shape[0]), int(out_i32.shape[1])
+    has_lr = (xv is not None) and (u is not None) and int(u.shape[1]) > 0
+    rank = int(u.shape[1]) if (has_lr and u is not None) else 0
+    has_bias = bias is not None
+
+    if (
+        use_triton
+        and _TRITON_AVAILABLE
+        and out_i32.is_cuda
+        and out_dtype == torch.bfloat16
+        and ((not has_lr) or (rank in (16, 32, 64)))
+    ):
+        y = torch.empty((m, n), device=out_i32.device, dtype=torch.bfloat16)
+        xv_arg = xv.contiguous() if (has_lr and xv is not None) else y
+        u_arg = u.contiguous() if (has_lr and u is not None) else y
+        b_arg = bias.to(device=out_i32.device, dtype=torch.float32).contiguous() if (has_bias and bias is not None) else s_w
+        grid = (triton.cdiv(m, 64), triton.cdiv(n, 64))
+        _triton_i32_rowcol_lr_bias_bf16_kernel[grid](
+            out_i32, s_x, s_w, xv_arg, u_arg, b_arg, y, m, n,
+            out_i32.stride(0), xv_arg.stride(0) if has_lr else 1, u_arg.stride(0) if has_lr else 1, y.stride(0),
+            HAS_LR=has_lr, HAS_BIAS=has_bias, RANK=rank if has_lr else 16,
+            BLOCK_M=64, BLOCK_N=64, num_warps=4,
+        )
+        return y
+
+    y_f32 = out_i32.float() * (s_x.float()[:, None] * s_w.float()[None, :])
+    if has_lr and xv is not None and u is not None:
+        y_f32 = y_f32 + torch.matmul(xv.float(), u.float().t())
+    if has_bias and bias is not None:
+        y_f32 = y_f32 + bias.to(device=out_i32.device, dtype=torch.float32)
+    return y_f32.to(dtype=out_dtype)
+
+
+@torch.no_grad()
+def gather_quantize_rowwise_int8(
+    x2d: torch.Tensor,
+    slice_idx_i64: torch.Tensor,
+    *,
+    use_triton: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused `x2d[:, slice_idx]` gather + symmetric per-row `INT8` quantization (1 Triton kernel on GPU)."""
+    m = int(x2d.shape[0])
+    n_cols = int(slice_idx_i64.numel())
+    if use_triton and _TRITON_AVAILABLE and x2d.is_cuda:
+        out_i8 = torch.empty((m, n_cols), device=x2d.device, dtype=torch.int8)
+        scale = torch.empty((m,), device=x2d.device, dtype=torch.float32)
+        block_c = 256 if n_cols <= 256 else (512 if n_cols <= 512 else 1024)
+        _triton_gather_quant_rowwise_int8_kernel[(m,)](
+            x2d, slice_idx_i64, out_i8, scale, n_cols, x2d.stride(0), out_i8.stride(0),
+            BLOCK_C=block_c, num_warps=4,
+        )
+        return out_i8, scale
+    x_sub = x2d.index_select(1, slice_idx_i64).contiguous()
+    return quantize_rowwise_int8(x_sub, use_triton=use_triton)
+
+
 @torch.no_grad()
 def forward_lambda16_w4a8_safe(
     x2d: torch.Tensor,
@@ -1517,29 +1873,85 @@ def forward_lambda16_w4a8_safe(
     group_size: int = DEFAULT_GROUP_SIZE,
     rht_seed: int = DEFAULT_RHT_SEED,
     use_triton: bool = True,
-) -> torch.Tensor:
-    """`W4A8` forward: unpack `Λ_16 ∩ E2M1` crystal weights + symmetric row-wise INT8 activation quantization GEMM."""
-    in_f = int(x2d.shape[-1])
+    weight_lr_u: Optional[torch.Tensor] = None,
+    weight_lr_v: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    w4a8_row_scale: Optional[torch.Tensor] = None,
+    w4a8_group_ratio: Optional[torch.Tensor] = None,
+    return_act_int8: bool = False,
+) -> Any:
+    """Fused SM120 `Λ_16 -> INT8` + `torch._int_mm` `W4A8` forward with fused LR+bias epilogue.
+
+    On CUDA (`M >= 16`, `K % 256 == 0`, `N % 8 == 0`): runs true SM120 fused Triton `Λ_16 -> INT8`
+    (`1 B/elem` coalesced writes) + native `torch._int_mm` + single-pass fused rescale/LR/bias epilogue.
+    On CPU or tiny `M < 16`: exact integer/float reference semantics with zero CUDA dependency.
+    """
+    dev = x2d.device
+    run_dtype = x2d.dtype
+    m_rows, in_f = int(x2d.shape[0]), int(x2d.shape[1])
+    n_out = int(packed_codes.shape[0])
     b_grp = int(BW16_SPECS[bits]["bytes_per_group256"])
     eff_in = (int(packed_codes.shape[1]) // b_grp) * group_size
     x_pad = F.pad(x2d, (0, eff_in - in_f), value=0.0) if eff_in > in_f else x2d
     x_rot = rht256_bf16(x_pad, seed=rht_seed, inverse=False, use_triton=use_triton)
     x_i8, s_x = quantize_rowwise_int8(x_rot, use_triton=use_triton)
+
+    use_fused_int8_tc = (
+        (group_size == 256)
+        and (eff_in % 256 == 0)
+        and (n_out % 8 == 0)
+        and (not x2d.is_cuda or m_rows >= 16)
+    )
+    if use_fused_int8_tc:
+        if w4a8_row_scale is None or w4a8_group_ratio is None:
+            w4a8_row_scale, w4a8_group_ratio = compute_lambda16_w4a8_row_scales(
+                weight_scale, alpha_w, bits=bits
+            )
+        w_i8 = triton_unpack_lambda16_int8(
+            packed_codes, w4a8_group_ratio, bits=bits, use_triton=use_triton
+        )
+        out_i32 = _int_mm_padded_safe(x_i8, w_i8)
+        xv: Optional[torch.Tensor] = None
+        u_t: Optional[torch.Tensor] = None
+        if weight_lr_u is not None and weight_lr_v is not None and int(weight_lr_u.shape[1]) > 0:
+            u_t = _comfy_cast_to_device(weight_lr_u, dev, run_dtype)
+            v_t = _comfy_cast_to_device(weight_lr_v, dev, run_dtype)
+            xv = torch.matmul(x2d.float(), v_t.float()) if dev.type == "cpu" else torch.matmul(x2d, v_t)
+        out = apply_i32_rowcol_lr_bias_epilogue(
+            out_i32,
+            s_x,
+            w4a8_row_scale,
+            xv=xv,
+            u=u_t,
+            bias=bias,
+            out_dtype=run_dtype,
+            use_triton=use_triton,
+        )
+        if return_act_int8:
+            return out, x_i8, s_x
+        return out
+
+    # Tiny-M CUDA fallback (`M < 16` where `torch._int_mm` padding isn't needed)
     q_rot = unpack_lambda16_rotated_weight(
         packed_codes,
         weight_scale,
         bits=bits,
         alpha_w=alpha_w,
         group_size=group_size,
-        dtype=torch.float32 if not x2d.is_cuda else torch.bfloat16,
+        dtype=torch.bfloat16 if x2d.is_cuda else torch.float32,
         use_triton=use_triton,
     )
-    # Reconstruct INT8-quantized activations x_rot_q = x_i8 * s_x[:, None] -> W4A8 exact numerical semantics
-    if x2d.is_cuda:
-        x_q_bf16 = (x_i8.to(torch.float32) * s_x[:, None]).to(torch.bfloat16)
-        return torch.mm(x_q_bf16, q_rot.to(torch.bfloat16).t())
-    x_q_f32 = x_i8.float() * s_x[:, None]
-    return torch.mm(x_q_f32, q_rot.float().t()).to(dtype=x2d.dtype)
+    x_q = (x_i8.to(torch.float32) * s_x[:, None]).to(dtype=q_rot.dtype)
+    out = torch.mm(x_q, q_rot.t()).to(dtype=run_dtype)
+    if bias is not None:
+        out = out + bias.to(device=dev, dtype=run_dtype)
+    if weight_lr_u is not None and weight_lr_v is not None and int(weight_lr_u.shape[1]) > 0:
+        u_t = _comfy_cast_to_device(weight_lr_u, dev, run_dtype)
+        v_t = _comfy_cast_to_device(weight_lr_v, dev, run_dtype)
+        out = out + torch.matmul(torch.matmul(x2d, v_t), u_t.t())
+    if return_act_int8:
+        return out, x_i8, s_x
+    return out
 
 
 # =============================================================================
@@ -1553,8 +1965,31 @@ def _extract_lowrank_lora_pairs_from_patch_list(
 ) -> Optional[List[Tuple[torch.Tensor, torch.Tensor, float]]]:
     """If ALL entries in a ComfyUI `patches` list are pure linear low-rank LoRAs (no DoRA/mid/offset),
     return `[(up, down, scale), ...]` so crystal modules evaluate `y + sum(lora_i(x))` with ZERO dense dequant!
-    Returns `None` if any patch requires dense weight materialization."""
-    extracted: List[Tuple[torch.Tensor, torch.Tensor, float]] = []
+    Returns `None` if any patch requires diff/dense handling."""
+    parsed = _extract_crystal_patches_from_patch_list(patches, out_features, in_features)
+    if parsed is None:
+        return None
+    lora_pairs, diff_tensors = parsed
+    if diff_tensors:
+        return None
+    return lora_pairs
+
+
+def _extract_crystal_patches_from_patch_list(
+    patches: Sequence[Any],
+    out_features: int,
+    in_features: int,
+) -> Optional[Tuple[List[Tuple[torch.Tensor, torch.Tensor, float]], List[Tuple[torch.Tensor, float]]]]:
+    """Extract BOTH pure low-rank LoRAs AND additive `"diff"` patches (e.g. `CCP6/DopeRef` sparse diff)
+    from a ComfyUI `ModelPatcher.patches[key]` list without touching packed crystal weights.
+
+    Returns `(lora_pairs, diff_pairs)` where:
+      - `lora_pairs`: `[(up [out_f, r], down [r, in_f], scale), ...]`
+      - `diff_pairs`: `[(diff_w [out_f, in_f], strength), ...]`
+    Returns `None` if any entry is an unsupported patch kind (e.g. DoRA/offset/custom function).
+    """
+    lora_pairs: List[Tuple[torch.Tensor, torch.Tensor, float]] = []
+    diff_pairs: List[Tuple[torch.Tensor, float]] = []
     for p in patches:
         if not isinstance(p, (tuple, list)) or len(p) < 2:
             return None
@@ -1579,8 +2014,21 @@ def _extract_lowrank_lora_pairs_from_patch_list(
             reshape = weights[5] if len(weights) > 5 else None
             if mid is not None or dora_scale is not None or reshape is not None:
                 return None
+            if not (isinstance(up, torch.Tensor) and isinstance(down, torch.Tensor)):
+                return None
+            if up.ndim != 2 or down.ndim != 2:
+                return None
+            if int(up.shape[0]) != out_features or int(down.shape[1]) != in_features:
+                return None
+            rank = int(down.shape[0])
+            if int(up.shape[1]) != rank or rank <= 0:
+                return None
+            alpha_val = float(alpha) if alpha is not None else float(rank)
+            lora_pairs.append((up, down, strength * (alpha_val / float(rank))))
+            continue
+
         # Case 2: Raw tuple `("lora", (up, down, alpha, ...))`
-        elif isinstance(v, (tuple, list)) and len(v) == 2 and v[0] == "lora":
+        if isinstance(v, (tuple, list)) and len(v) == 2 and v[0] == "lora":
             weights = v[1]
             if not isinstance(weights, (tuple, list)) or len(weights) < 2:
                 return None
@@ -1591,22 +2039,34 @@ def _extract_lowrank_lora_pairs_from_patch_list(
             dora_scale = weights[4] if len(weights) > 4 else None
             if mid is not None or dora_scale is not None:
                 return None
-        else:
-            return None
+            if not (isinstance(up, torch.Tensor) and isinstance(down, torch.Tensor)):
+                return None
+            if up.ndim != 2 or down.ndim != 2:
+                return None
+            if int(up.shape[0]) != out_features or int(down.shape[1]) != in_features:
+                return None
+            rank = int(down.shape[0])
+            if int(up.shape[1]) != rank or rank <= 0:
+                return None
+            alpha_val = float(alpha) if alpha is not None else float(rank)
+            lora_pairs.append((up, down, strength * (alpha_val / float(rank))))
+            continue
 
-        if not (isinstance(up, torch.Tensor) and isinstance(down, torch.Tensor)):
-            return None
-        if up.ndim != 2 or down.ndim != 2:
-            return None
-        if int(up.shape[0]) != out_features or int(down.shape[1]) != in_features:
-            return None
-        rank = int(down.shape[0])
-        if int(up.shape[1]) != rank or rank <= 0:
-            return None
-        alpha_val = float(alpha) if alpha is not None else float(rank)
-        scale = strength * (alpha_val / float(rank))
-        extracted.append((up, down, scale))
-    return extracted
+        # Case 3: Sparse / full `"diff"` patch (`("diff", (diff_tensor, ...))` or `(diff_tensor,)` — e.g. DopeRef)
+        diff_t: Optional[torch.Tensor] = None
+        if isinstance(v, (tuple, list)) and len(v) == 2 and v[0] == "diff" and isinstance(v[1], (tuple, list)) and len(v[1]) >= 1:
+            cand = v[1][0]
+            if isinstance(cand, torch.Tensor):
+                diff_t = cand
+        elif isinstance(v, (tuple, list)) and len(v) == 1 and isinstance(v[0], torch.Tensor):
+            diff_t = v[0]
+        if diff_t is not None and diff_t.ndim == 2 and tuple(diff_t.shape) == (out_features, in_features):
+            diff_pairs.append((diff_t, strength))
+            continue
+
+        return None
+
+    return lora_pairs, diff_pairs
 
 
 # =============================================================================
@@ -1716,13 +2176,28 @@ class AlphaV03CrystalLinear(nn.Module):
         # Pre-allocated zero-recapture LoRA padded buffers (persistent=True so `module_size()` & `.to()` include them!)
         self.register_buffer("lora_pad_u", None, persistent=True)
         self.register_buffer("lora_pad_v", None, persistent=True)
+        # Optional additive sparse/dense diff residual (e.g. `CCP6/DopeRef` `"diff"` adapters — zero crystal mutation!)
+        self.register_buffer("crystal_diff_w", None, persistent=True)
         self._lora_active: bool = False
         self._lora_fused_with_base: bool = False
         self._lora_active_rank: int = 0
         self._lora_plan_id: Optional[str] = None
+        self._diff_active: bool = False
 
-        # Non-persistent pre-swizzled FP8 scale cache (only cached when resident on weight's device!)
+        # Non-persistent transient GPU caches (unconditionally cleared on `_apply` / offload / unload -> 0 B leak!)
         self._preswizzled_cache: Optional[Tuple[int, int, torch.device, torch.Tensor, float]] = None
+        self._w4a8_scale_cache: Optional[Tuple[int, int, torch.device, torch.Tensor, torch.Tensor]] = None
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "AlphaV03CrystalLinear":
+        """Unconditionally clear transient GPU caches whenever the module moves devices (0 B leak on offload!)."""
+        self._preswizzled_cache = None
+        self._w4a8_scale_cache = None
+        return super()._apply(fn, recurse=recurse)
+
+    def clear_runtime_caches(self) -> None:
+        """Release any non-persistent CUDA pre-swizzled or W4A8 scale cache (guarantees 0.00 MiB dangling VRAM)."""
+        self._preswizzled_cache = None
+        self._w4a8_scale_cache = None
 
     def reset_parameters(self) -> None:
         return None
@@ -2103,14 +2578,46 @@ class AlphaV03CrystalLinear(nn.Module):
         return u_ptr, v_ptr
 
     @torch.no_grad()
+    def set_diff_residual(self, diff_w: torch.Tensor) -> None:
+        """Attach an exact additive BF16/FP32 weight-diff residual (e.g. `CCP6/DopeRef` sparse `"diff"`
+        adapter) WITHOUT mutating or requantizing packed crystal weights (`0.00000000` crystal mutation)."""
+        if diff_w.ndim != 2 or tuple(diff_w.shape) != (self.out_features, self.in_features):
+            raise ValueError(
+                f"Expected diff_w shape {(self.out_features, self.in_features)}, got {tuple(diff_w.shape)}"
+            )
+        dev = self.weight.device if self.weight is not None else torch.device("cpu")
+        buf_dtype = diff_w.dtype if diff_w.dtype in (torch.bfloat16, torch.float16, torch.float32) else self.compute_dtype
+        if (
+            self.crystal_diff_w is not None
+            and tuple(self.crystal_diff_w.shape) == (self.out_features, self.in_features)
+            and self.crystal_diff_w.dtype == buf_dtype
+            and self.crystal_diff_w.device == dev
+        ):
+            self.crystal_diff_w.copy_(diff_w.to(device=dev, dtype=buf_dtype))
+        else:
+            self.register_buffer("crystal_diff_w", diff_w.to(device=dev, dtype=buf_dtype).contiguous(), persistent=True)
+        self._diff_active = True
+
+    @torch.no_grad()
+    def clear_diff_residual(self, *, release_buffer: bool = True) -> None:
+        """Deactivate and optionally release any additive `"diff"` residual buffer."""
+        if release_buffer:
+            self.register_buffer("crystal_diff_w", None, persistent=True)
+        elif self.crystal_diff_w is not None:
+            self.crystal_diff_w.zero_()
+        self._diff_active = False
+
+    @torch.no_grad()
     def clear_lora_overlay(self, *, release_buffers: bool = False) -> None:
-        """Deactivate LoRA overlay cleanly (preserving `data_ptr()` when `release_buffers=False`)."""
+        """Deactivate LoRA & diff overlays cleanly (preserving `data_ptr()` when `release_buffers=False`)."""
         if release_buffers:
             self.register_buffer("lora_pad_u", None, persistent=True)
             self.register_buffer("lora_pad_v", None, persistent=True)
         elif self.lora_pad_u is not None and self.lora_pad_v is not None:
             self.lora_pad_u.zero_()
             self.lora_pad_v.zero_()
+        self.clear_diff_residual(release_buffer=True)
+        self.clear_runtime_caches()
         self._lora_active = False
         self._lora_fused_with_base = False
         self._lora_active_rank = 0
@@ -2228,28 +2735,36 @@ class AlphaV03CrystalLinear(nn.Module):
         self,
         x: torch.Tensor,
         bias: Optional[torch.Tensor],
-    ) -> Tuple[Optional[torch.Tensor], Optional[List[Tuple[torch.Tensor, torch.Tensor, float]]]]:
+    ) -> Tuple[
+        Optional[torch.Tensor],
+        Optional[List[Tuple[torch.Tensor, torch.Tensor, float]]],
+        Optional[List[Tuple[torch.Tensor, float]]],
+    ]:
         """Inspect `self.weight_function`:
-        - If all entries are pure low-rank `LowVramPatch` LoRAs, return `(None, lora_pairs)` (ZERO dense dequant!).
-        - Otherwise materialize dense weight, apply `weight_function`, and return `(y_dense, None)`."""
+        - If all entries are pure low-rank `LowVramPatch` LoRAs and/or additive `"diff"` patches,
+          return `(None, lora_pairs, diff_pairs)` (ZERO dense crystal dequantization!).
+        - Otherwise materialize dense weight, apply `weight_function`, and return `(y_dense, None, None)`."""
         if not self.weight_function:
-            return None, None
-        all_pairs: List[Tuple[torch.Tensor, torch.Tensor, float]] = []
+            return None, None, None
+        all_lora_pairs: List[Tuple[torch.Tensor, torch.Tensor, float]] = []
+        all_diff_pairs: List[Tuple[torch.Tensor, float]] = []
         can_fast = True
         for fn in self.weight_function:
             if getattr(fn, "is_lowvram_patch", False) and hasattr(fn, "patches") and hasattr(fn, "key"):
                 plist = fn.prepared_patches if getattr(fn, "prepared_patches", None) is not None else fn.patches.get(fn.key, ())
-                pairs = _extract_lowrank_lora_pairs_from_patch_list(plist, self.out_features, self.in_features)
-                if pairs is None:
+                parsed = _extract_crystal_patches_from_patch_list(plist, self.out_features, self.in_features)
+                if parsed is None:
                     can_fast = False
                     break
-                all_pairs.extend(pairs)
+                l_pairs, d_pairs = parsed
+                all_lora_pairs.extend(l_pairs)
+                all_diff_pairs.extend(d_pairs)
             else:
                 can_fast = False
                 break
 
         if can_fast:
-            return None, all_pairs
+            return None, all_lora_pairs, all_diff_pairs
 
         # Arbitrary dense weight_function fallback
         w_eff = self.dequantize_weight(dtype=x.dtype, device=x.device)
@@ -2262,7 +2777,23 @@ class AlphaV03CrystalLinear(nn.Module):
             r_start = self.base_lr_rank if self._lora_fused_with_base else 0
             if r_start < int(u.shape[1]):
                 y = y + torch.matmul(torch.matmul(x, v[:, r_start:]), u[:, r_start:].t())
-        return y, None
+        if self._diff_active and self.crystal_diff_w is not None:
+            dw = _comfy_cast_to_device(self.crystal_diff_w, x.device, x.dtype)
+            y = y + F.linear(x, dw)
+        return y, None, None
+
+    def _get_w4a8_scales_transient(self, w_scale: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Cache W4A8 `(row_scale, group_ratio)` ONLY when resident on `w_scale.device` (0 B leak in `--lowvram`!)."""
+        if self.weight_scale is not None and self.weight_scale.device == w_scale.device:
+            ptr = int(w_scale.data_ptr())
+            ver = int(getattr(w_scale, "_version", 0))
+            cached = self._w4a8_scale_cache
+            if cached is not None and cached[0] == ptr and cached[1] == ver and cached[2] == w_scale.device:
+                return cached[3], cached[4]
+            row_scale, group_ratio = compute_lambda16_w4a8_row_scales(w_scale, self.alpha_w, bits=self.bits)
+            self._w4a8_scale_cache = (ptr, ver, w_scale.device, row_scale, group_ratio)
+            return row_scale, group_ratio
+        return compute_lambda16_w4a8_row_scales(w_scale, self.alpha_w, bits=self.bits)
 
     @torch.no_grad()
     def _forward_lambda16_core(
@@ -2275,7 +2806,8 @@ class AlphaV03CrystalLinear(nn.Module):
         use_u: Optional[torch.Tensor],
         use_v: Optional[torch.Tensor],
         bias: Optional[torch.Tensor],
-    ) -> torch.Tensor:
+        return_act_int8: bool = False,
+    ) -> Any:
         dev = x2d.device
         m_rows, in_f = int(x2d.shape[0]), int(x2d.shape[1])
         b_grp = int(BW16_SPECS[self.bits]["bytes_per_group256"])
@@ -2298,7 +2830,7 @@ class AlphaV03CrystalLinear(nn.Module):
             x_fp4, s_x_sw, alpha_x = e8ops.triton_rht256_quantize_nvfp4_v2(
                 x2d, seed=self.rht_seed_in
             )
-            s_w_sw = e8ops.expand_compact_fp8_scales_to_tcgen05(compact_fp8_sw, self.out_features)
+            s_w_sw = e8ops.expand_compact_fp8_scales_to_tcgen05(compact_fp8_sw)
             total_scale = float(alpha_x) * float(alpha_w)
             y_mm = torch._scaled_mm(
                 x_fp4.view(torch.float4_e2m1fn_x2),
@@ -2314,11 +2846,12 @@ class AlphaV03CrystalLinear(nn.Module):
                 u = _comfy_cast_to_device(use_u, dev, run_dtype)
                 v = _comfy_cast_to_device(use_v, dev, run_dtype)
                 out = out + torch.matmul(torch.matmul(x2d, v), u.t())
-            return out
+            return (out, None, None) if return_act_int8 else out
 
-        # 2. Balanced W4A8 path (`w4a8` tier)
+        # 2. Balanced Fused SM120 `Λ_16 -> INT8` `torch._int_mm` W4A8 path (`w4a8` tier)
         if self.active_precision_tier == "w4a8":
-            out = forward_lambda16_w4a8_safe(
+            w4a8_rs, w4a8_gr = self._get_w4a8_scales_transient(w_scale)
+            return forward_lambda16_w4a8_safe(
                 x2d,
                 w_packed,
                 w_scale,
@@ -2327,17 +2860,13 @@ class AlphaV03CrystalLinear(nn.Module):
                 group_size=self.group_size,
                 rht_seed=self.rht_seed_in,
                 use_triton=self.use_triton_if_available,
-            ).to(dtype=run_dtype)
-            if bias is not None:
-                out = out + bias
-            if use_u is not None and use_v is not None and int(use_u.shape[1]) > 0:
-                u = _comfy_cast_to_device(use_u, dev, run_dtype)
-                v = _comfy_cast_to_device(use_v, dev, run_dtype)
-                if dev.type == "cpu" and run_dtype == torch.bfloat16:
-                    out = (out.float() + torch.matmul(torch.matmul(x2d.float(), v.float()), u.float().t())).to(run_dtype)
-                else:
-                    out = out + torch.matmul(torch.matmul(x2d, v), u.t())
-            return out
+                weight_lr_u=use_u,
+                weight_lr_v=use_v,
+                bias=bias,
+                w4a8_row_scale=w4a8_rs,
+                w4a8_group_ratio=w4a8_gr,
+                return_act_int8=return_act_int8,
+            )
 
         # 3. High-Quality W4A16 path (`hq` tier, or CPU fallback for `fast` tier)
         x_pad = F.pad(x2d, (0, eff_in - in_f), value=0.0) if eff_in > in_f else x2d
@@ -2357,7 +2886,7 @@ class AlphaV03CrystalLinear(nn.Module):
                 u = _comfy_cast_to_device(use_u, dev, run_dtype)
                 v = _comfy_cast_to_device(use_v, dev, run_dtype)
                 out = out + torch.matmul(torch.matmul(x2d, v), u.t())
-            return out
+            return (out, None, None) if return_act_int8 else out
 
         # Exact FP32-accumulated CPU fallback
         x_rot_f = rht256_rows_ref(x_pad.float(), seed=self.rht_seed_in, inverse=False)
@@ -2377,7 +2906,8 @@ class AlphaV03CrystalLinear(nn.Module):
             u_f = _comfy_cast_to_device(use_u, dev, torch.float32)
             v_f = _comfy_cast_to_device(use_v, dev, torch.float32)
             out_f = out_f + torch.matmul(torch.matmul(x2d.float(), v_f), u_f.t())
-        return out_f.to(dtype=run_dtype)
+        out_c = out_f.to(dtype=run_dtype)
+        return (out_c, None, None) if return_act_int8 else out_c
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dev = x.device
@@ -2399,8 +2929,8 @@ class AlphaV03CrystalLinear(nn.Module):
                 y = y + torch.matmul(torch.matmul(x, v), u.t())
             return y
 
-        # Check ComfyUI weight_function (intercept low-rank LowVramPatch LoRAs without dense dequant!)
-        dense_out, wf_lora_pairs = self._eval_weight_function_fast_or_dense(x, bias)
+        # Check ComfyUI weight_function (intercept low-rank LowVramPatch LoRAs & sparse diffs without dense dequant!)
+        dense_out, wf_lora_pairs, wf_diff_pairs = self._eval_weight_function_fast_or_dense(x, bias)
         if dense_out is not None:
             return dense_out
 
@@ -2462,7 +2992,12 @@ class AlphaV03CrystalLinear(nn.Module):
                 use_v = self.weight_lr_v
                 post_lora = self._lora_active and self.lora_pad_u is not None and self.lora_pad_v is not None
 
-            y2d = self._forward_lambda16_core(
+            want_shared_act = (
+                self.crystal_kind == "lambda16_head_patch"
+                and self.head_patch_mode == "qkv_rows"
+                and use_int8_w8a8
+            )
+            core_out = self._forward_lambda16_core(
                 x2d,
                 w_p,
                 s_w,
@@ -2470,9 +3005,14 @@ class AlphaV03CrystalLinear(nn.Module):
                 use_u=use_u,
                 use_v=use_v,
                 bias=bias,
+                return_act_int8=want_shared_act,
             )
+            if want_shared_act:
+                y2d, shared_x_i8, shared_s_x = core_out
+            else:
+                y2d, shared_x_i8, shared_s_x = core_out, None, None
 
-            # Top-2% Causal Head INT8 Protection (`qkv_rows` overwrite or `out_cols` additive residual)
+            # Top-2% Causal Head INT8 Protection (zero-clone scatter on `qkv_rows`, fused gather+quant on `out_cols`)
             if (
                 self.crystal_kind == "lambda16_head_patch"
                 and self.head_patch_idx is not None
@@ -2486,37 +3026,70 @@ class AlphaV03CrystalLinear(nn.Module):
 
                 if self.head_patch_mode == "qkv_rows":
                     if use_int8_w8a8:
-                        y_patch = forward_int8_w8a8_safe(
-                            x2d, hp_w, hp_s, do_rht_in=True, seed_in=self.rht_seed_in,
-                            do_rht_out_inv=False, use_triton=self.use_triton_if_available,
-                        )
+                        if shared_x_i8 is not None and shared_s_x is not None and int(shared_x_i8.shape[1]) == int(hp_w.shape[1]):
+                            x_i8_hp, s_x_hp = shared_x_i8, shared_s_x
+                        else:
+                            xr_hp = rht256_bf16(x2d, seed=self.rht_seed_in, inverse=False, use_triton=self.use_triton_if_available)
+                            x_i8_hp, s_x_hp = quantize_rowwise_int8(xr_hp, use_triton=self.use_triton_if_available)
+                        out_i32_hp = _int_mm_padded_safe(x_i8_hp, hp_w)
+                        if (
+                            self.use_triton_if_available
+                            and _TRITON_AVAILABLE
+                            and y2d.is_cuda
+                            and y2d.dtype == torch.bfloat16
+                        ):
+                            m_hp, n_hp = int(out_i32_hp.shape[0]), int(out_i32_hp.shape[1])
+                            has_b_hp = self.head_patch_b is not None
+                            b_hp = (
+                                _comfy_cast_to_device(self.head_patch_b, dev, torch.float32).contiguous()
+                                if has_b_hp and self.head_patch_b is not None
+                                else hp_s
+                            )
+                            grid = (triton.cdiv(m_hp, 64), triton.cdiv(n_hp, 64))
+                            _triton_i32_rescale_bias_scatter_cols_bf16_kernel[grid](
+                                out_i32_hp, s_x_hp, hp_s, b_hp, idx_l, y2d, m_hp, n_hp,
+                                out_i32_hp.stride(0), y2d.stride(0),
+                                HAS_BIAS=has_b_hp, BLOCK_M=64, BLOCK_P=64, num_warps=4,
+                            )
+                        else:
+                            y_patch = out_i32_hp.float() * (s_x_hp.float()[:, None] * hp_s.float()[None, :])
+                            if self.head_patch_b is not None:
+                                y_patch = y_patch + _comfy_cast_to_device(self.head_patch_b, dev, torch.float32)
+                            # Zero-clone in-place overwrite into freshly allocated y2d!
+                            y2d.index_copy_(-1, idx_l, y_patch.to(dtype=run_dtype))
                     else:
                         y_patch = forward_int8_w8a16_safe(
                             x2d, hp_w, hp_s, do_rht_in=True, seed_in=self.rht_seed_in,
                             do_rht_out_inv=False, use_triton=self.use_triton_if_available,
                         )
-                    if self.head_patch_b is not None:
-                        y_patch = y_patch + _comfy_cast_to_device(self.head_patch_b, dev, y_patch.dtype)
-                    y2d = y2d.clone()
-                    y2d.index_copy_(-1, idx_l, y_patch.to(dtype=run_dtype))
+                        if self.head_patch_b is not None:
+                            y_patch = y_patch + _comfy_cast_to_device(self.head_patch_b, dev, y_patch.dtype)
+                        y2d.index_copy_(-1, idx_l, y_patch.to(dtype=run_dtype))
                 elif self.head_patch_mode == "out_cols":
-                    x_sub = x2d.index_select(-1, idx_l).contiguous()
                     do_left = (self.head_patch_rht_out >= 0) and (self.out_features % 256 == 0)
                     if use_int8_w8a8:
-                        y_delta = forward_int8_w8a8_safe(
-                            x_sub, hp_w, hp_s, do_rht_in=False,
-                            do_rht_out_inv=do_left,
-                            seed_out=self.head_patch_rht_out if do_left else DEFAULT_OUT_RHT_SEED,
+                        x_sub_i8, s_sub = gather_quantize_rowwise_int8(
+                            x2d, idx_l, use_triton=self.use_triton_if_available
+                        )
+                        out_i32_d = _int_mm_padded_safe(x_sub_i8, hp_w)
+                        y_delta = apply_i32_rowcol_lr_bias_epilogue(
+                            out_i32_d, s_sub, hp_s, out_dtype=torch.bfloat16 if y2d.is_cuda else run_dtype,
                             use_triton=self.use_triton_if_available,
                         )
+                        if do_left:
+                            y_delta = rht256_bf16(
+                                y_delta, seed=self.head_patch_rht_out, inverse=True, use_triton=self.use_triton_if_available
+                            )
+                        y2d.add_(y_delta.to(dtype=run_dtype))
                     else:
+                        x_sub = x2d.index_select(-1, idx_l).contiguous()
                         y_delta = forward_int8_w8a16_safe(
                             x_sub, hp_w, hp_s, do_rht_in=False,
                             do_rht_out_inv=do_left,
                             seed_out=self.head_patch_rht_out if do_left else DEFAULT_OUT_RHT_SEED,
                             use_triton=self.use_triton_if_available,
                         )
-                    y2d = y2d + y_delta.to(dtype=run_dtype)
+                        y2d.add_(y_delta.to(dtype=run_dtype))
 
             # Post-head-patch LoRA residual (for `qkv_rows` or zero-base-rank layers)
             if post_lora and self.lora_pad_u is not None and self.lora_pad_v is not None:
@@ -2527,10 +3100,19 @@ class AlphaV03CrystalLinear(nn.Module):
                 else:
                     y2d = y2d + torch.matmul(torch.matmul(x2d, v), u.t())
 
-        # Zero-dequant evaluation of any intercepted ComfyUI `LowVramPatch` LoRAs in `weight_function`
-        if wf_lora_pairs:
+        # Additive sparse/dense `"diff"` residual (e.g. `CCP6/DopeRef` adapter — zero crystal mutation!)
+        if self._diff_active and self.crystal_diff_w is not None:
+            if dev.type == "cpu":
+                dw_f = _comfy_cast_to_device(self.crystal_diff_w, dev, torch.float32)
+                y2d = (y2d.float() + F.linear(x2d.float(), dw_f)).to(dtype=run_dtype)
+            else:
+                dw_t = _comfy_cast_to_device(self.crystal_diff_w, dev, run_dtype)
+                y2d = y2d + F.linear(x2d, dw_t)
+
+        # Zero-dequant evaluation of any intercepted ComfyUI `LowVramPatch` LoRAs & sparse diffs in `weight_function`
+        if wf_lora_pairs or wf_diff_pairs:
             acc = y2d.float() if dev.type == "cpu" else y2d
-            for up_t, down_t, sc in wf_lora_pairs:
+            for up_t, down_t, sc in (wf_lora_pairs or ()):
                 if dev.type == "cpu":
                     d_f = _comfy_cast_to_device(down_t, dev, torch.float32)
                     u_f = _comfy_cast_to_device(up_t, dev, torch.float32)
@@ -2539,6 +3121,13 @@ class AlphaV03CrystalLinear(nn.Module):
                     d_t = _comfy_cast_to_device(down_t, dev, run_dtype)
                     u_t = _comfy_cast_to_device(up_t, dev, run_dtype)
                     acc = acc + float(sc) * torch.matmul(torch.matmul(x2d, d_t.t()), u_t.t())
+            for diff_t, sc in (wf_diff_pairs or ()):
+                if dev.type == "cpu":
+                    df = _comfy_cast_to_device(diff_t, dev, torch.float32)
+                    acc = acc + float(sc) * F.linear(x2d.float(), df)
+                else:
+                    dt = _comfy_cast_to_device(diff_t, dev, run_dtype)
+                    acc = acc + float(sc) * F.linear(x2d, dt)
             y2d = acc.to(dtype=run_dtype)
 
         return y2d.reshape(*orig_lead, self.out_features)
@@ -2624,6 +3213,18 @@ class AlphaV03StepPrecisionController:
         ctrl.apply_tier(ctrl.tier_for_step(0, sigma=None))
         return ctrl
 
+    def clone(self) -> "AlphaV03StepPrecisionController":
+        """Create an isolated per-clone step controller (prevents cross-branch tier/step leakage)."""
+        return AlphaV03StepPrecisionController(
+            runtime_mode=self.runtime_mode,
+            early_sigma_steps=self.early_sigma_steps,
+            early_sigma_cutoff=self.early_sigma_cutoff,
+            crystal_modules=list(self.crystal_modules),
+            current_tier=self.tier_for_step(0, sigma=None),
+            _step_counter=0,
+            _last_sigma=None,
+        )
+
     def reset_sampling_state(self) -> None:
         self._step_counter = 0
         self._last_sigma = None
@@ -2647,7 +3248,9 @@ class AlphaV03StepPrecisionController:
 
     def update_for_step(self, step_idx: int, sigma: Optional[float] = None) -> str:
         tier = self.tier_for_step(step_idx, sigma=sigma)
-        if tier != self.current_tier:
+        # Always verify shared modules match this branch's tier (another branch may have run in between!)
+        modules_out_of_sync = any(m.active_precision_tier != tier for m in self.crystal_modules)
+        if tier != self.current_tier or modules_out_of_sync:
             self.apply_tier(tier)
         return tier
 
@@ -2824,6 +3427,30 @@ def extract_causal_heads_from_model(
                         heads_by_block.setdefault(int(bi_s), set()).update(int(h) for h in h_list)
 
     return {bi: sorted(hs) for bi, hs in sorted(heads_by_block.items())}
+
+
+def infer_head_dim_from_model(
+    root_module: nn.Module,
+    *,
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Optional[int]:
+    """Infer attention `head_dim` from loaded Alpha v0.3 head-patched modules or metadata (None -> default `H3_HEAD_DIM`)."""
+    if metadata and metadata.get("head_dim"):
+        try:
+            hd = int(metadata["head_dim"])
+            if hd > 0:
+                return hd
+        except (TypeError, ValueError):
+            pass
+    for mod in root_module.modules():
+        if isinstance(mod, AlphaV03CrystalLinear) and mod.head_indices and mod.head_patch_idx is not None:
+            n_h = len(mod.head_indices)
+            n_idx = int(mod.head_patch_idx.numel())
+            if mod.head_patch_mode == "out_cols" and n_h > 0 and n_idx % n_h == 0:
+                return n_idx // n_h
+            if mod.head_patch_mode == "qkv_rows" and n_h > 0 and n_idx % (3 * n_h) == 0:
+                return n_idx // (3 * n_h)
+    return None
 
 
 def collect_crystal_sha256_map(root_module: nn.Module) -> Dict[str, str]:

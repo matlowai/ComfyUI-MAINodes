@@ -74,6 +74,11 @@ ANATOMY_GUARD_SCALE: Dict[str, float] = {
     "soft": 0.5,
     "lock": 0.0,
 }
+_ANATOMY_GUARD_STRICTNESS: Dict[str, int] = {
+    "off": 0,
+    "soft": 1,
+    "lock": 2,
+}
 
 VALID_PACK_MODES: Tuple[str, ...] = ("concat", "svd_compress")
 VALID_TARGET_RANKS: Tuple[int, ...] = (32, 64, 96, 128)
@@ -527,12 +532,17 @@ class CompiledCrystalLoRAPlan:
     energy_summary: Dict[str, Any]
     anatomy_guard_summary: str = "per_lora"
     out_dtype: torch.dtype = torch.bfloat16
+    diff_residuals: Dict[str, torch.Tensor] = field(default_factory=dict)
+    baked_anatomy_guard: Optional[str] = None
+    guarded_heads_total: int = 0
 
     def summary_text(self) -> str:
         es = self.energy_summary
+        diff_txt = f", diff_layers={len(self.diff_residuals)}" if self.diff_residuals else ""
         return (
-            f"H3 Crystal LoRA Plan ({self.pack_mode}, layers={len(self.layers)}, "
+            f"H3 Crystal LoRA Plan ({self.pack_mode}, layers={len(self.layers)}{diff_txt}, "
             f"sources={len(self.sources)}, pad_rank={self.pad_rank or 'auto'}, "
+            f"guard={self.anatomy_guard_summary}, guarded_heads={self.guarded_heads_total}, "
             f"energy={es.get('mean_energy_pct', 100.0):.2f}% min={es.get('min_energy_pct', 100.0):.2f}%)"
         )
 
@@ -566,21 +576,41 @@ class CrystalMultiLoRAEngine:
         num_heads: Optional[int] = None,
         head_dim: Optional[int] = None,
         out_dtype: torch.dtype = torch.bfloat16,
+        require_causal_heads_when_guarded: bool = True,
     ) -> CompiledCrystalLoRAPlan:
-        """Compile N stacked LoRAs into a compact `CompiledCrystalLoRAPlan` (strictly on CPU, zero crystal mutation)."""
+        """Compile N stacked LoRAs into a compact `CompiledCrystalLoRAPlan` (strictly on CPU, zero crystal mutation).
+
+        Fail-closed `anatomy_guard`: when ANY enabled LoRA requests `soft` or `lock` (via override or
+        per-LoRA setting) and `causal_heads_by_block` is empty, raises `ValueError` instead of silently
+        guarding 0 heads while emitting guarded metadata!
+        """
         if pack_mode not in VALID_PACK_MODES:
             raise ValueError(f"Unknown pack_mode={pack_mode!r}; expected one of {VALID_PACK_MODES}")
         parsed_pad = parse_pad_rank(pad_rank)
-        causal_map = dict(causal_heads_by_block or {})
+        causal_map = {int(k): sorted(set(int(h) for h in v)) for k, v in (causal_heads_by_block or {}).items() if v}
+
+        enabled_items = [it for it in stack if it.enabled]
+        requested_guards = [
+            (it.anatomy_guard if anatomy_guard_override == "per_lora" else str(anatomy_guard_override)).strip().lower()
+            for it in enabled_items
+        ]
+        for g in requested_guards:
+            if g not in ANATOMY_GUARD_SCALE:
+                raise ValueError(f"Unknown anatomy_guard={g!r}; expected one of {VALID_ANATOMY_GUARDS}")
+        any_guard_requested = any(g != "off" for g in requested_guards)
+        if require_causal_heads_when_guarded and any_guard_requested and not causal_map:
+            raise ValueError(
+                f"anatomy_guard ({sorted(set(g for g in requested_guards if g != 'off'))}) requires causal anatomy "
+                "head metadata from a connected Alpha v0.3 'model' (or explicit causal_heads_by_block). "
+                "Connect an Alpha v0.3 model or set anatomy_guard='off' to proceed without anatomy guarding."
+            )
 
         per_layer_u: Dict[str, List[torch.Tensor]] = {}
         per_layer_v: Dict[str, List[torch.Tensor]] = {}
         per_layer_guarded: Dict[str, int] = {}
         source_records: List[Dict[str, Any]] = []
 
-        for item in stack:
-            if not item.enabled:
-                continue
+        for item in enabled_items:
             eff_strength = float(item.strength) * float(global_strength)
             guard = item.anatomy_guard if anatomy_guard_override == "per_lora" else str(anatomy_guard_override)
             allowed_blocks = parse_block_scope(item.block_scope, item.custom_block_ranges)
@@ -631,6 +661,7 @@ class CrystalMultiLoRAEngine:
         energies: Dict[str, float] = {}
         total_params = 0
         total_bytes = 0
+        guarded_total = 0
 
         for lk in sorted(per_layer_u.keys()):
             u_cat = torch.cat(per_layer_u[lk], dim=1)
@@ -643,15 +674,26 @@ class CrystalMultiLoRAEngine:
                 u_fin = u_cat.to(dtype=out_dtype).contiguous()
                 v_fin = v_cat.to(dtype=out_dtype).contiguous()
                 e_pct = 100.0
+            n_g_lk = per_layer_guarded.get(lk, 0)
+            guarded_total += n_g_lk
             compiled_layers[lk] = CompiledLayerUV(
                 u=u_fin,
                 v=v_fin,
                 energy_pct=e_pct,
-                guarded_heads=per_layer_guarded.get(lk, 0),
+                guarded_heads=n_g_lk,
             )
             energies[lk] = e_pct
             total_params += int(u_fin.numel() + v_fin.numel())
             total_bytes += int(u_fin.nbytes + v_fin.nbytes)
+
+        # Compute honest effective guard summary (never claim lock/soft when all items were off)
+        uniq_guards = sorted(set(requested_guards))
+        if not uniq_guards:
+            eff_guard_summary = "off"
+        elif len(uniq_guards) == 1:
+            eff_guard_summary = uniq_guards[0]
+        else:
+            eff_guard_summary = "per_lora"
 
         e_vals = list(energies.values())
         energy_summary = {
@@ -661,7 +703,9 @@ class CrystalMultiLoRAEngine:
             "max_energy_pct": round(max(e_vals), 4) if e_vals else 100.0,
             "total_params": total_params,
             "total_bytes": total_bytes,
+            "guarded_heads_total": guarded_total,
             "per_layer_energy_pct": energies,
+            "per_layer_guarded_heads": {k: v for k, v in per_layer_guarded.items() if v > 0},
         }
 
         return CompiledCrystalLoRAPlan(
@@ -672,8 +716,10 @@ class CrystalMultiLoRAEngine:
             layers=compiled_layers,
             sources=source_records,
             energy_summary=energy_summary,
-            anatomy_guard_summary=str(anatomy_guard_override),
+            anatomy_guard_summary=eff_guard_summary,
             out_dtype=out_dtype,
+            baked_anatomy_guard=eff_guard_summary,
+            guarded_heads_total=guarded_total,
         )
 
     @staticmethod
@@ -701,10 +747,13 @@ class CrystalMultiLoRAEngine:
         skipped = 0
         ptrs: Dict[str, Tuple[int, int]] = {}
 
-        # Clear any previously active LoRA on modules NOT in the new plan (preserving buffer data_ptr!)
+        # Clear any previously active LoRA / diff on modules NOT in the new plan (preserving buffer data_ptr!)
         for canon, mod in mod_map.items():
-            if canon not in plan.layers and isinstance(mod, v03ops.AlphaV03CrystalLinear) and mod._lora_active:
-                mod.clear_lora_overlay(release_buffers=False)
+            if isinstance(mod, v03ops.AlphaV03CrystalLinear):
+                if canon not in plan.layers and mod._lora_active:
+                    mod.clear_lora_overlay(release_buffers=False)
+                if canon not in plan.diff_residuals and mod._diff_active:
+                    mod.clear_diff_residual(release_buffer=True)
 
         for canon, layer_uv in plan.layers.items():
             mod = mod_map.get(canon)
@@ -712,6 +761,19 @@ class CrystalMultiLoRAEngine:
                 skipped += 1
                 continue
             if isinstance(mod, v03ops.AlphaV03CrystalLinear):
+                # Idempotent skip if this exact plan is already active on matching device!
+                cur_dev = mod.weight.device if mod.weight is not None else torch.device("cpu")
+                if (
+                    mod._lora_active
+                    and mod._lora_plan_id == plan.plan_id
+                    and mod.lora_pad_u is not None
+                    and mod.lora_pad_v is not None
+                    and mod.lora_pad_u.device == cur_dev
+                    and mod.lora_pad_v.device == cur_dev
+                ):
+                    ptrs[canon] = (int(mod.lora_pad_u.data_ptr()), int(mod.lora_pad_v.data_ptr()))
+                    applied += 1
+                    continue
                 u_ptr, v_ptr = mod.set_lora_overlay(
                     layer_uv.u,
                     layer_uv.v,
@@ -742,9 +804,18 @@ class CrystalMultiLoRAEngine:
             else:
                 skipped += 1
 
+        # Apply any sparse/dense additive `"diff"` residuals (e.g. `CCP6/DopeRef` — zero crystal mutation!)
+        diff_applied = 0
+        for canon, diff_w in plan.diff_residuals.items():
+            mod = mod_map.get(canon)
+            if isinstance(mod, v03ops.AlphaV03CrystalLinear):
+                mod.set_diff_residual(diff_w)
+                diff_applied += 1
+
         return {
             "plan_id": plan.plan_id,
             "applied_layers": applied,
+            "diff_applied_layers": diff_applied,
             "skipped_layers": skipped,
             "buffer_ptrs": ptrs,
         }
@@ -756,11 +827,12 @@ class CrystalMultiLoRAEngine:
         *,
         release_buffers: bool = False,
     ) -> int:
-        """Cleanly remove active crystal LoRA overlays from `root_module` (100% reversible!)."""
+        """Cleanly remove active crystal LoRA & diff overlays and clear runtime GPU caches (100% reversible!)."""
         cleared = 0
         for mod in root_module.modules():
             if isinstance(mod, v03ops.AlphaV03CrystalLinear):
-                if mod._lora_active or (release_buffers and mod.lora_pad_u is not None):
+                mod.clear_runtime_caches()
+                if mod._lora_active or mod._diff_active or (release_buffers and mod.lora_pad_u is not None):
                     mod.clear_lora_overlay(release_buffers=release_buffers)
                     cleared += 1
             elif isinstance(mod, e8ops.E8E2M1Linear) and hasattr(mod, "_orig_weight_lr_u"):
@@ -799,6 +871,7 @@ def bake_lora_pack(
         "target_rank": str(int(plan.target_rank)),
         "pad_rank": "auto" if plan.pad_rank is None else str(int(plan.pad_rank)),
         "anatomy_guard": str(plan.anatomy_guard_summary),
+        "guarded_heads_total": str(int(plan.guarded_heads_total)),
         "sources_json": json.dumps(plan.sources, sort_keys=True),
         "energy_summary_json": json.dumps(plan.energy_summary, sort_keys=True),
         "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -839,6 +912,7 @@ def inspect_lora_pack(path: Path | str) -> Dict[str, Any]:
         "pack_mode": meta.get("pack_mode", ""),
         "target_rank": int(meta.get("target_rank", "0") or "0"),
         "anatomy_guard": meta.get("anatomy_guard", "off"),
+        "guarded_heads_total": int(meta.get("guarded_heads_total", "0") or "0"),
         "sources": json.loads(meta.get("sources_json", "[]")),
         "energy_summary": json.loads(meta.get("energy_summary_json", "{}")),
         "created_utc": meta.get("created_utc", ""),
@@ -874,15 +948,39 @@ def load_lora_pack(
     sources = json.loads(meta.get("sources_json", "[]"))
     energy_summary = json.loads(meta.get("energy_summary_json", "{}"))
     per_layer_e = energy_summary.get("per_layer_energy_pct", {})
+    baked_guard = str(meta.get("anatomy_guard", "off") or "off").strip().lower()
+    baked_guarded_total = int(meta.get("guarded_heads_total", "0") or "0")
+
+    req_guard = str(anatomy_guard or "inherit").strip().lower()
+    if req_guard not in ("inherit", *VALID_ANATOMY_GUARDS):
+        raise ValueError(f"Unknown anatomy_guard={anatomy_guard!r}; expected 'inherit' or one of {VALID_ANATOMY_GUARDS}")
+
+    baked_level = _ANATOMY_GUARD_STRICTNESS.get(baked_guard, 0)
+    req_level = baked_level if req_guard == "inherit" else _ANATOMY_GUARD_STRICTNESS[req_guard]
+
+    # Monotonic strictness: a baked `lock` (0.0 rows) CANNOT be un-locked to `soft`/`off`!
+    need_extra_guard = (req_guard != "inherit") and (req_level > baked_level)
+    causal_map = {int(k): sorted(set(int(h) for h in v)) for k, v in (causal_heads_by_block or {}).items() if v}
+    if need_extra_guard and not causal_map:
+        raise ValueError(
+            f"Tightening anatomy_guard from baked {baked_guard!r} -> {req_guard!r} requires causal anatomy "
+            "head metadata from a connected Alpha v0.3 model (or explicit causal_heads_by_block)."
+        )
+
+    if req_guard == "inherit":
+        eff_guard_summary = baked_guard
+    elif req_level < baked_level:
+        eff_guard_summary = f"{baked_guard} (baked)"
+    else:
+        eff_guard_summary = req_guard
 
     s = float(pack_strength)
     mag = math.sqrt(abs(s))
     sgn = 1.0 if s >= 0.0 else -1.0
-    apply_guard = anatomy_guard != "inherit" and anatomy_guard != "off"
-    causal_map = dict(causal_heads_by_block or {})
 
     u_keys = sorted(k for k in tensors if k.endswith(".pack_u"))
     layers: Dict[str, CompiledLayerUV] = {}
+    extra_guarded_total = 0
     for uk in u_keys:
         lk = uk[: -len(".pack_u")]
         vk = f"{lk}.pack_v"
@@ -898,16 +996,17 @@ def load_lora_pack(
             v_t = v_t * mag
 
         guarded = 0
-        if apply_guard:
+        if need_extra_guard:
             u_t, v_t, guarded = apply_anatomy_guard_to_uv(
                 lk,
                 u_t,
                 v_t,
-                anatomy_guard=anatomy_guard,
+                anatomy_guard=req_guard,
                 causal_heads_by_block=causal_map,
                 num_heads=num_heads,
                 head_dim=head_dim,
             )
+            extra_guarded_total += guarded
         layers[lk] = CompiledLayerUV(
             u=u_t.to(dtype=out_dtype).contiguous(),
             v=v_t.to(dtype=out_dtype).contiguous(),
@@ -927,13 +1026,15 @@ def load_lora_pack(
         layers=layers,
         sources=sources,
         energy_summary=energy_summary,
-        anatomy_guard_summary=str(meta.get("anatomy_guard", "off") if anatomy_guard == "inherit" else anatomy_guard),
+        anatomy_guard_summary=eff_guard_summary,
         out_dtype=out_dtype,
+        baked_anatomy_guard=baked_guard,
+        guarded_heads_total=max(baked_guarded_total, extra_guarded_total),
     )
 
 
 # =============================================================================
-# 8. ComfyUI `ModelPatcher` Clone-Isolated Injection & `LoraLoaderModelOnly` Interception
+# 8. Plan Composition, Eager Validation, VRAM Estimation & ComfyUI Auto-Interception
 # =============================================================================
 
 def _extract_diffusion_root(model_patcher: Any) -> nn.Module:
@@ -959,45 +1060,349 @@ def _make_patcher_injection(inject_fn: Callable[[Any], None], eject_fn: Callable
     return _StandalonePatcherInjection(inject=inject_fn, eject=eject_fn)
 
 
+@torch.no_grad()
+def compose_crystal_lora_plans(
+    plan_a: CompiledCrystalLoRAPlan,
+    plan_b: CompiledCrystalLoRAPlan,
+    *,
+    pack_mode: Optional[str] = None,
+    target_rank: Optional[int] = None,
+    pad_rank: Union[str, int, None] = "inherit",
+) -> CompiledCrystalLoRAPlan:
+    """Compose two `CompiledCrystalLoRAPlan`s (`plan_a + plan_b`) so chained `ApplyLoRAStack` /
+    `LoadLoRAPack` / `LoraLoaderModelOnly` nodes accumulate deltas cleanly without dropping `plan_a`!"""
+    eff_mode = pack_mode if pack_mode is not None else plan_b.pack_mode
+    eff_tr = int(target_rank) if target_rank is not None else max(int(plan_a.target_rank), int(plan_b.target_rank))
+    if pad_rank == "inherit":
+        if plan_a.pad_rank is not None and plan_b.pad_rank is not None:
+            eff_pad: Optional[int] = max(plan_a.pad_rank, plan_b.pad_rank)
+        else:
+            eff_pad = plan_b.pad_rank if plan_b.pad_rank is not None else plan_a.pad_rank
+    else:
+        eff_pad = parse_pad_rank(pad_rank)
+
+    out_dtype = plan_b.out_dtype
+    merged_layers: Dict[str, CompiledLayerUV] = {}
+    energies: Dict[str, float] = {}
+    total_params = 0
+    total_bytes = 0
+    guarded_total = 0
+
+    all_keys = sorted(set(plan_a.layers.keys()) | set(plan_b.layers.keys()))
+    for lk in all_keys:
+        la = plan_a.layers.get(lk)
+        lb = plan_b.layers.get(lk)
+        if la is not None and lb is not None:
+            u_cat = torch.cat([la.u.float(), lb.u.float()], dim=1)
+            v_cat = torch.cat([la.v.float(), lb.v.float()], dim=1)
+            if eff_mode == "svd_compress" and int(u_cat.shape[1]) > eff_tr:
+                u_fin, v_fin, e_pct = compress_uv_qr_svd(u_cat, v_cat, eff_tr, out_dtype=out_dtype)
+            else:
+                u_fin = u_cat.to(dtype=out_dtype).contiguous()
+                v_fin = v_cat.to(dtype=out_dtype).contiguous()
+                e_pct = min(la.energy_pct, lb.energy_pct)
+            n_g = max(la.guarded_heads, lb.guarded_heads)
+        elif la is not None:
+            u_fin = la.u.to(dtype=out_dtype).contiguous()
+            v_fin = la.v.to(dtype=out_dtype).contiguous()
+            e_pct = la.energy_pct
+            n_g = la.guarded_heads
+        else:
+            assert lb is not None
+            u_fin = lb.u.to(dtype=out_dtype).contiguous()
+            v_fin = lb.v.to(dtype=out_dtype).contiguous()
+            e_pct = lb.energy_pct
+            n_g = lb.guarded_heads
+
+        merged_layers[lk] = CompiledLayerUV(u=u_fin, v=v_fin, energy_pct=e_pct, guarded_heads=n_g)
+        energies[lk] = e_pct
+        total_params += int(u_fin.numel() + v_fin.numel())
+        total_bytes += int(u_fin.nbytes + v_fin.nbytes)
+        guarded_total += n_g
+
+    merged_diffs: Dict[str, torch.Tensor] = {}
+    for dk in sorted(set(plan_a.diff_residuals.keys()) | set(plan_b.diff_residuals.keys())):
+        da = plan_a.diff_residuals.get(dk)
+        db = plan_b.diff_residuals.get(dk)
+        if da is not None and db is not None:
+            merged_diffs[dk] = (da.float() + db.float()).to(dtype=out_dtype).contiguous()
+        elif da is not None:
+            merged_diffs[dk] = da.detach().clone()
+        elif db is not None:
+            merged_diffs[dk] = db.detach().clone()
+
+    e_vals = list(energies.values())
+    guard_summary = (
+        plan_a.anatomy_guard_summary
+        if plan_a.anatomy_guard_summary == plan_b.anatomy_guard_summary
+        else "per_lora"
+    )
+    return CompiledCrystalLoRAPlan(
+        plan_id=str(uuid.uuid4()),
+        pack_mode=eff_mode,
+        target_rank=eff_tr,
+        pad_rank=eff_pad,
+        layers=merged_layers,
+        sources=list(plan_a.sources) + list(plan_b.sources),
+        energy_summary={
+            "layer_count": len(merged_layers),
+            "mean_energy_pct": round(sum(e_vals) / len(e_vals), 4) if e_vals else 100.0,
+            "min_energy_pct": round(min(e_vals), 4) if e_vals else 100.0,
+            "max_energy_pct": round(max(e_vals), 4) if e_vals else 100.0,
+            "total_params": total_params,
+            "total_bytes": total_bytes,
+            "guarded_heads_total": guarded_total,
+            "per_layer_energy_pct": energies,
+        },
+        anatomy_guard_summary=guard_summary,
+        out_dtype=out_dtype,
+        diff_residuals=merged_diffs,
+        guarded_heads_total=guarded_total,
+    )
+
+
+def _resolved_pad_rank_for_module(
+    mod: v03ops.AlphaV03CrystalLinear,
+    r_lora: int,
+    pad_rank: Optional[int],
+) -> Tuple[int, int]:
+    """Return `(req_rank, resolved_pad_rank)` for `mod`, validating explicit `pad_rank` eagerly!"""
+    r_base = mod.base_lr_rank if (mod._can_fuse_lora_with_base() and mod.base_lr_rank > 0) else 0
+    req_rank = r_base + int(r_lora)
+    if pad_rank is not None:
+        return req_rank, int(pad_rank)
+    if mod.lora_pad_u is not None and int(mod.lora_pad_u.shape[1]) >= req_rank:
+        return req_rank, int(mod.lora_pad_u.shape[1])
+    return req_rank, max(64, ((req_rank + 31) // 32) * 32)
+
+
+def validate_plan_against_model(
+    root_module: nn.Module,
+    plan: CompiledCrystalLoRAPlan,
+) -> Dict[str, Any]:
+    """Eagerly validate `plan` shapes and `req_rank <= pad_rank` against `root_module` AT NODE EXECUTION TIME!"""
+    mod_map = CrystalMultiLoRAEngine._resolve_model_modules(root_module)
+    max_req = 0
+    matched = 0
+    for lk, luv in plan.layers.items():
+        mod = mod_map.get(lk)
+        if not isinstance(mod, v03ops.AlphaV03CrystalLinear):
+            continue
+        matched += 1
+        if int(luv.u.shape[0]) != mod.out_features or int(luv.v.shape[0]) != mod.in_features:
+            raise ValueError(
+                f"LoRA shape mismatch on {lk!r}: U={tuple(luv.u.shape)}, V={tuple(luv.v.shape)} "
+                f"for Linear({mod.in_features}, {mod.out_features})."
+            )
+        req_rank, r_pad = _resolved_pad_rank_for_module(mod, int(luv.u.shape[1]), plan.pad_rank)
+        max_req = max(max_req, req_rank)
+        if plan.pad_rank is not None and req_rank > r_pad:
+            r_base = req_rank - int(luv.u.shape[1])
+            raise ValueError(
+                f"Layer {lk!r} requires combined rank {req_rank} (base={r_base} + lora={luv.u.shape[1]}) "
+                f"which exceeds explicit pad_rank={plan.pad_rank}. Increase pad_rank (or set pad_rank='auto') "
+                "or use pack_mode='svd_compress' with a smaller target_rank."
+            )
+    for dk, dw in plan.diff_residuals.items():
+        mod = mod_map.get(dk)
+        if isinstance(mod, v03ops.AlphaV03CrystalLinear):
+            if tuple(dw.shape) != (mod.out_features, mod.in_features):
+                raise ValueError(
+                    f"Diff residual shape mismatch on {dk!r}: got {tuple(dw.shape)}, "
+                    f"expected {(mod.out_features, mod.in_features)}."
+                )
+    return {"matched_crystal_layers": matched, "max_required_rank": max_req}
+
+
+def estimate_plan_overlay_bytes(
+    root_module: nn.Module,
+    plan: CompiledCrystalLoRAPlan,
+) -> int:
+    """Compute exact additional bytes (`lora_pad_u/v` + `crystal_diff_w`) needed on `root_module`
+    BEFORE `comfy.model_management.load_models_gpu()` plans `--lowvram` offloading!"""
+    mod_map = CrystalMultiLoRAEngine._resolve_model_modules(root_module)
+    extra_bytes = 0
+    for lk, luv in plan.layers.items():
+        mod = mod_map.get(lk)
+        if not isinstance(mod, v03ops.AlphaV03CrystalLinear):
+            continue
+        _, r_pad = _resolved_pad_rank_for_module(mod, int(luv.u.shape[1]), plan.pad_rank)
+        elem_b = luv.u.element_size() if luv.u.dtype in (torch.bfloat16, torch.float16, torch.float32) else 2
+        need_b = (mod.out_features + mod.in_features) * r_pad * elem_b
+        cur_b = (mod.lora_pad_u.nbytes if mod.lora_pad_u is not None else 0) + (
+            mod.lora_pad_v.nbytes if mod.lora_pad_v is not None else 0
+        )
+        if need_b > cur_b:
+            extra_bytes += need_b - cur_b
+    for dk, dw in plan.diff_residuals.items():
+        mod = mod_map.get(dk)
+        if not isinstance(mod, v03ops.AlphaV03CrystalLinear):
+            continue
+        need_d = dw.numel() * (dw.element_size() if dw.dtype in (torch.bfloat16, torch.float16, torch.float32) else 2)
+        cur_d = mod.crystal_diff_w.nbytes if mod.crystal_diff_w is not None else 0
+        if need_d > cur_d:
+            extra_bytes += need_d - cur_d
+    return extra_bytes
+
+
+@torch.no_grad()
+def prepare_plan_buffers_on_offload(
+    root_module: nn.Module,
+    plan: CompiledCrystalLoRAPlan,
+) -> int:
+    """Pre-allocate persistent zeroed `(lora_pad_u, lora_pad_v)` and `crystal_diff_w` buffers on each
+    module's current device BEFORE `ModelPatcher._load_list()` runs so per-module `module_size(m)`
+    accounts for 100% of overlay VRAM on the VERY FIRST `--lowvram` run!"""
+    mod_map = CrystalMultiLoRAEngine._resolve_model_modules(root_module)
+    prepared = 0
+    for lk, luv in plan.layers.items():
+        mod = mod_map.get(lk)
+        if not isinstance(mod, v03ops.AlphaV03CrystalLinear):
+            continue
+        _, r_pad = _resolved_pad_rank_for_module(mod, int(luv.u.shape[1]), plan.pad_rank)
+        buf_dtype = luv.u.dtype if luv.u.dtype in (torch.bfloat16, torch.float16, torch.float32) else mod.compute_dtype
+        mod.prepare_lora_buffers(r_pad, dtype=buf_dtype)
+        prepared += 1
+    for dk, dw in plan.diff_residuals.items():
+        mod = mod_map.get(dk)
+        if not isinstance(mod, v03ops.AlphaV03CrystalLinear):
+            continue
+        dev = mod.weight.device if mod.weight is not None else torch.device("cpu")
+        buf_dtype = dw.dtype if dw.dtype in (torch.bfloat16, torch.float16, torch.float32) else mod.compute_dtype
+        if (
+            mod.crystal_diff_w is None
+            or tuple(mod.crystal_diff_w.shape) != (mod.out_features, mod.in_features)
+            or mod.crystal_diff_w.dtype != buf_dtype
+            or mod.crystal_diff_w.device != dev
+        ):
+            mod.register_buffer(
+                "crystal_diff_w",
+                torch.zeros((mod.out_features, mod.in_features), device=dev, dtype=buf_dtype),
+                persistent=True,
+            )
+            prepared += 1
+    return prepared
+
+
+def install_crystal_auto_intercept_hooks(model_patcher: Any) -> None:
+    """Install automatic pre-load crystal interception & first-run `--lowvram` buffer reservation on
+    `model_patcher` (and propagate automatically to every `clone()` via `ON_CLONE`).
+
+    Ensures built-in ComfyUI `LoraLoaderModelOnly` (both standard LoRAs AND `CCP6/DopeRef` sparse
+    `"diff"` adapters!) NEVER touches packed `uint8` `Λ_16` weights in either high-VRAM OR `--lowvram` mode!
+    """
+    if getattr(model_patcher, "_h3_crystal_auto_hooks_installed", False):
+        return
+
+    def _prepare_before_load(patcher: Any) -> None:
+        # 1. Intercept any standard ComfyUI `LoraLoaderModelOnly` / `"diff"` patches on crystal layers!
+        if getattr(patcher, "patches", None):
+            intercept_model_patcher_loras(patcher, clone=False, compose_existing=True)
+        # 2. Pre-allocate persistent LoRA/diff buffers BEFORE `_load_list()` so first-run `--lowvram`
+        #    budgets 100% of overlay VRAM per module!
+        opts = getattr(patcher, "model_options", None)
+        active_plan = opts.get("h3_crystal_lora_plan") if isinstance(opts, dict) else None
+        if isinstance(active_plan, CompiledCrystalLoRAPlan):
+            root = _extract_diffusion_root(patcher)
+            prepare_plan_buffers_on_offload(root, active_plan)
+            if hasattr(patcher, "size"):
+                patcher.size = 0
+
+    for meth_name in ("load", "patch_model", "partially_load"):
+        orig_meth = getattr(model_patcher, meth_name, None)
+        if not callable(orig_meth) or getattr(orig_meth, "_h3_crystal_wrapped", False):
+            continue
+
+        def _make_wrapped(fn: Callable[..., Any]) -> Callable[..., Any]:
+            def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                _prepare_before_load(model_patcher)
+                return fn(*args, **kwargs)
+
+            _wrapped._h3_crystal_wrapped = True  # type: ignore[attr-defined]
+            return _wrapped
+
+        setattr(model_patcher, meth_name, _make_wrapped(orig_meth))
+
+    # Propagate automatically to every downstream clone (including built-in `LoraLoaderModelOnly` clones!)
+    if hasattr(model_patcher, "add_callback_with_key"):
+        model_patcher.remove_callbacks_with_key("on_clone", "h3_crystal_auto_intercept")
+        model_patcher.add_callback_with_key(
+            "on_clone",
+            "h3_crystal_auto_intercept",
+            lambda _src, dst: install_crystal_auto_intercept_hooks(dst),
+        )
+        # Clear any transient CUDA caches on detach/cleanup!
+        def _clear_caches(patcher: Any, *_args: Any) -> None:
+            root = _extract_diffusion_root(patcher)
+            for mod in root.modules():
+                if isinstance(mod, v03ops.AlphaV03CrystalLinear):
+                    mod.clear_runtime_caches()
+
+        model_patcher.remove_callbacks_with_key("on_detach_after", "h3_crystal_clear_caches")
+        model_patcher.add_callback_with_key("on_detach_after", "h3_crystal_clear_caches", _clear_caches)
+        model_patcher.remove_callbacks_with_key("on_cleanup", "h3_crystal_clear_caches")
+        model_patcher.add_callback_with_key("on_cleanup", "h3_crystal_clear_caches", _clear_caches)
+
+    model_patcher._h3_crystal_auto_hooks_installed = True
+
+
 def apply_plan_to_model_patcher(
     model_patcher: Any,
     plan: CompiledCrystalLoRAPlan,
     *,
     clone: bool = True,
+    compose_existing: bool = True,
 ) -> Any:
-    """Attach `CompiledCrystalLoRAPlan` to a ComfyUI `ModelPatcher` with strict clone isolation.
+    """Attach `CompiledCrystalLoRAPlan` to a ComfyUI `ModelPatcher` with strict clone isolation,
+    chained stack composition, eager `pad_rank` validation, and first-run `--lowvram` VRAM accounting.
 
     Invariants:
       1. Calls `model_patcher.clone()` by default -> ZERO duplication of the `8.25 GB` base crystal!
-      2. Does NOT eagerly mutate `model_patcher.model` -> upstream base model and sibling branches
-         stay 100% isolated!
-      3. Uses reversible `PatcherInjection(inject, eject)` + `ON_PRE_RUN` / `ON_CLEANUP` hooks so:
-         - `patch_model()` / `partially_load()` / `inject_model()` / `pre_run()` activates THIS
-           clone's LoRA plan in-place on each layer's current device (`--lowvram` safe!).
-         - `unpatch_model()` / `detach()` / `eject_model()` / `partially_unload()` cleanly zeroes
-           and deactivates the LoRA slice, releasing VRAM when offloaded!
-         - Invalidate `patcher.size = 0` on `inject` / `eject` so `model_size()` stays exact!
+      2. When `compose_existing=True` and `model_patcher` already has an active `h3_crystal_lora_plan`,
+         composes `existing_plan + plan` into a fresh plan on the new clone (leaving upstream untouched!).
+      3. Eagerly validates `req_rank <= pad_rank` & tensor shapes NOW (at node execution, NOT sampler!).
+      4. Immediately updates `cloned.size = base_bytes + overlay_bytes` so `load_models_gpu()` reserves
+         exact first-run `--lowvram` VRAM BEFORE calling `patch_model()` / `partially_load()`.
+      5. Registers reversible plan-unique `PatcherInjection(inject, eject)` + auto-interception hooks.
     """
     target = model_patcher.clone() if (clone and hasattr(model_patcher, "clone")) else model_patcher
+    root = _extract_diffusion_root(target)
+
+    # Compose with any existing upstream Crystal LoRA plan (fixes chained `ApplyLoRAStack`!)
+    effective_plan = plan
+    if compose_existing and hasattr(target, "model_options") and isinstance(target.model_options, dict):
+        prev_plan = target.model_options.get("h3_crystal_lora_plan")
+        if isinstance(prev_plan, CompiledCrystalLoRAPlan) and prev_plan.plan_id != plan.plan_id:
+            effective_plan = compose_crystal_lora_plans(prev_plan, plan)
+
+    # Eagerly validate shapes & explicit `pad_rank` right here at node execution!
+    validate_plan_against_model(root, effective_plan)
 
     if hasattr(target, "model_options") and isinstance(target.model_options, dict):
-        target.model_options["h3_crystal_lora_plan"] = plan
+        target.model_options["h3_crystal_lora_plan"] = effective_plan
+
+    # Immediately reflect exact base + overlay VRAM bytes in `target.size` for first-run `--lowvram`!
+    base_model_obj = getattr(target, "model", root)
+    base_bytes = sum(t.nbytes for t in base_model_obj.state_dict().values()) if isinstance(base_model_obj, nn.Module) else 0
+    overlay_extra = estimate_plan_overlay_bytes(root, effective_plan)
+    if hasattr(target, "size"):
+        target.size = base_bytes + overlay_extra
 
     def _inject(patcher: Any) -> None:
-        root = _extract_diffusion_root(patcher)
-        CrystalMultiLoRAEngine.apply_plan_direct(root, plan)
+        r = _extract_diffusion_root(patcher)
+        CrystalMultiLoRAEngine.apply_plan_direct(r, effective_plan)
         if hasattr(patcher, "size"):
             patcher.size = 0  # Force fresh exact `module_size()` accounting
 
     def _eject(patcher: Any) -> None:
-        root = _extract_diffusion_root(patcher)
-        CrystalMultiLoRAEngine.unapply_direct(root, release_buffers=False)
+        r = _extract_diffusion_root(patcher)
+        CrystalMultiLoRAEngine.unapply_direct(r, release_buffers=False)
         if hasattr(patcher, "size"):
             patcher.size = 0
 
     # Use plan-unique injection key so ComfyUI's `ModelPatcher.clone_has_same_weights()`
     # (which compares `injections.keys()`) ALWAYS distinguishes distinct LoRA branches!
-    inj_key = f"h3_crystal_lora:{plan.plan_id}"
+    inj_key = f"h3_crystal_lora:{effective_plan.plan_id}"
     injection = _make_patcher_injection(_inject, _eject)
     existing_injs = getattr(target, "injections", None)
     if isinstance(existing_injs, dict):
@@ -1013,7 +1418,10 @@ def apply_plan_to_model_patcher(
 
     if hasattr(target, "add_callback_with_key"):
         target.remove_callbacks_with_key("on_pre_run", "h3_crystal_lora")
+        # Idempotent safety net if a custom runner calls `pre_run()` directly without `patch_model()`
         target.add_callback_with_key("on_pre_run", "h3_crystal_lora", _inject)
+
+    install_crystal_auto_intercept_hooks(target)
 
     if hasattr(target, "patches_uuid"):
         target.patches_uuid = uuid.uuid4()
@@ -1029,12 +1437,14 @@ def intercept_model_patcher_loras(
     pack_mode: str = "concat",
     target_rank: int = 64,
     clone: bool = True,
+    compose_existing: bool = True,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Intercept standard ComfyUI `LoraLoaderModelOnly` patches on crystal modules in `model_patcher.patches`
-    and route them straight into the zero-requantization `(V, U)` residual fast path!
+    """Intercept standard ComfyUI `LoraLoaderModelOnly` patches (BOTH low-rank LoRAs AND sparse `"diff"`
+    adapters like `CCP6/DopeRef`!) targeting crystal modules in `model_patcher.patches` and route them
+    into our zero-requantization `(V, U)` / additive diff residual fast paths!
 
-    - NEVER triggers dense BF16 dequantization on `AlphaV03CrystalLinear` or `E8E2M1Linear`!
-    - Preserves non-crystal (spine/dense) patches untouched in `cloned.patches`.
+    - NEVER triggers dense BF16 dequantization or `uint8` weight patching on `AlphaV03CrystalLinear` / `E8E2M1Linear`!
+    - Preserves ALL non-crystal (BF16 spine / `token_refiner`) patches untouched in `cloned.patches`.
     - Returns `(patched_clone, telemetry)`.
     """
     cloned = model_patcher.clone() if (clone and hasattr(model_patcher, "clone")) else model_patcher
@@ -1044,9 +1454,11 @@ def intercept_model_patcher_loras(
 
     patches_dict: Dict[str, List[Any]] = getattr(cloned, "patches", {})
     intercepted_keys: List[str] = []
+    intercepted_diff_keys: List[str] = []
     remaining_spine_keys: List[str] = []
     per_layer_u: Dict[str, List[torch.Tensor]] = {}
     per_layer_v: Dict[str, List[torch.Tensor]] = {}
+    per_layer_diff: Dict[str, torch.Tensor] = {}
     per_layer_guarded: Dict[str, int] = {}
 
     for key in list(patches_dict.keys()):
@@ -1064,15 +1476,17 @@ def intercept_model_patcher_loras(
             continue
 
         plist = patches_dict[key]
-        pairs = v03ops._extract_lowrank_lora_pairs_from_patch_list(
+        parsed = v03ops._extract_crystal_patches_from_patch_list(
             plist, int(getattr(mod, "out_features")), int(getattr(mod, "in_features"))
         )
-        if pairs is None:
-            # Non-standard (e.g., DoRA/dense diff) patch — keep untouched for fallback
-            remaining_spine_keys.append(key)
-            continue
+        if parsed is None:
+            raise ValueError(
+                f"Unsupported dense/non-standard patch targeting packed crystal layer {key!r}. "
+                "Only standard low-rank LoRAs and additive 'diff' adapters are supported on crystal weights."
+            )
 
-        for up_t, down_t, sc in pairs:
+        lora_pairs, diff_pairs = parsed
+        for up_t, down_t, sc in lora_pairs:
             if sc == 0.0:
                 continue
             mag = math.sqrt(abs(sc))
@@ -1086,12 +1500,24 @@ def intercept_model_patcher_loras(
             per_layer_v.setdefault(canon, []).append(v_m)
             per_layer_guarded[canon] = max(per_layer_guarded.get(canon, 0), n_g)
 
+        for diff_t, sc in diff_pairs:
+            if sc == 0.0:
+                continue
+            scaled_d = diff_t.detach().to(device="cpu", dtype=torch.float32) * float(sc)
+            if canon in per_layer_diff:
+                per_layer_diff[canon] = per_layer_diff[canon] + scaled_d
+            else:
+                per_layer_diff[canon] = scaled_d
+            if canon not in intercepted_diff_keys:
+                intercepted_diff_keys.append(canon)
+
         patches_dict.pop(key)
         intercepted_keys.append(key)
 
     if not intercepted_keys:
         return cloned, {
             "intercepted_layers": 0,
+            "intercepted_diff_layers": 0,
             "remaining_spine_patches": len(remaining_spine_keys),
             "plan_id": None,
         }
@@ -1112,6 +1538,11 @@ def intercept_model_patcher_loras(
         )
         energies[lk] = e_pct
 
+    diff_residuals_bf16 = {
+        dk: dt.to(dtype=torch.bfloat16).contiguous() for dk, dt in sorted(per_layer_diff.items())
+    }
+    guarded_total = sum(per_layer_guarded.values())
+
     plan = CompiledCrystalLoRAPlan(
         plan_id=str(uuid.uuid4()),
         pack_mode=pack_mode,
@@ -1124,13 +1555,19 @@ def intercept_model_patcher_loras(
             "mean_energy_pct": round(sum(energies.values()) / max(1, len(energies)), 4),
             "min_energy_pct": round(min(energies.values()), 4) if energies else 100.0,
             "max_energy_pct": round(max(energies.values()), 4) if energies else 100.0,
+            "guarded_heads_total": guarded_total,
             "per_layer_energy_pct": energies,
         },
         anatomy_guard_summary=anatomy_guard,
+        diff_residuals=diff_residuals_bf16,
+        guarded_heads_total=guarded_total,
     )
-    cloned = apply_plan_to_model_patcher(cloned, plan, clone=False)
+    cloned = apply_plan_to_model_patcher(cloned, plan, clone=False, compose_existing=compose_existing)
     return cloned, {
         "intercepted_layers": len(intercepted_keys),
+        "intercepted_diff_layers": len(intercepted_diff_keys),
         "remaining_spine_patches": len(remaining_spine_keys),
-        "plan_id": plan.plan_id,
+        "plan_id": cloned.model_options["h3_crystal_lora_plan"].plan_id
+        if isinstance(getattr(cloned, "model_options", None), dict) and "h3_crystal_lora_plan" in cloned.model_options
+        else plan.plan_id,
     }
