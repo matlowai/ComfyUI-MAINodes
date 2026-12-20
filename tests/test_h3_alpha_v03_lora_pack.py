@@ -2088,4 +2088,84 @@ def test_w4a8_n_strip_3584_l2_slab_exact_zero_error_parity() -> None:
     assert torch.equal(y_slab, y_full)
 
 
+def test_preunpack_auto_recovers_after_lowvram_probe_and_w4a8_rank96_slab_parity() -> None:
+    """Verify `preunpack_fp4='auto'` does NOT sticky-latch False after a 12 GB `--lowvram` probe,
+    stays OFF while ComfyUI `VRAMState.LOW_VRAM` is active, and cleanly activates once `--normalvram`
+    has >= 20 GiB free; also verify exact `W4A8` slab parity for fused `rank=96` LoRA overlays."""
+    dit, _meta = _build_loaded_synthetic_dit(runtime_mode="fast_w4a4_w8a8")
+    fc1 = dit.blocks["0"].mlp.fc1
+    fc1.set_preunpack_fp4_mode("auto")
+
+    class _FakeCudaDev:
+        type = "cuda"
+        index = 0
+
+        def __eq__(self, other: object) -> bool:
+            return getattr(other, "type", None) == "cuda" and getattr(other, "index", 0) == 0
+
+    class _FakeWeight:
+        device = _FakeCudaDev()
+        is_cuda = True
+
+    class _FakeVRAMState:
+        NORMAL_VRAM = "NORMAL"
+        LOW_VRAM = "LOW"
+        NO_VRAM = "NO"
+
+    class _FakeMM:
+        VRAMState = _FakeVRAMState
+        vram_state = _FakeVRAMState.LOW_VRAM
+
+    fake_cuda = torch.device("cuda", 0)
+    orig_free = v03ops._get_cuda_free_memory_bytes
+    orig_mm = sys.modules.get("comfy.model_management")
+    orig_w = fc1._parameters["weight"]
+    try:
+        v03ops.reset_preunpack_auto_latch()
+        fc1._parameters["weight"] = _FakeWeight()  # type: ignore[assignment]
+        sys.modules["comfy.model_management"] = _FakeMM  # type: ignore[assignment]
+
+        # 1. During 12 GB --lowvram probe (1.5 GiB free + LOW_VRAM): MUST stay False and NOT sticky-latch!
+        v03ops._get_cuda_free_memory_bytes = lambda _d: int(1.5 * (1024 ** 3))
+        assert fc1._should_preunpack_fp4(fake_cuda, 64 * 1024 * 1024) is False
+        assert 0 not in v03ops._PREUNPACK_AUTO_LATCH
+
+        # Even if free_b were high, explicit LOW_VRAM state MUST keep auto preunpack disabled!
+        v03ops._get_cuda_free_memory_bytes = lambda _d: int(75 * (1024 ** 3))
+        assert fc1._should_preunpack_fp4(fake_cuda, 64 * 1024 * 1024) is False
+
+        # 2. After exiting --lowvram into 96 GiB --normalvram: MUST immediately activate!
+        _FakeMM.vram_state = _FakeVRAMState.NORMAL_VRAM
+        assert fc1._should_preunpack_fp4(fake_cuda, 64 * 1024 * 1024) is True
+        assert v03ops._PREUNPACK_AUTO_LATCH.get(0) is True
+    finally:
+        fc1._parameters["weight"] = orig_w
+        v03ops._get_cuda_free_memory_bytes = orig_free
+        v03ops.reset_preunpack_auto_latch()
+        if orig_mm is None:
+            sys.modules.pop("comfy.model_management", None)
+        else:
+            sys.modules["comfy.model_management"] = orig_mm
+
+    # 3. W4A8 L2-slab exact parity with rank=96 (3x LoRA fused with base rank!)
+    gen = torch.Generator().manual_seed(1902)
+    qkv = dit.blocks["0"].attn.qkv_proj
+    x2d = torch.randn((24, SYNTH_HIDDEN), generator=gen, dtype=torch.bfloat16)
+    u96 = (torch.randn((qkv.out_features, 96), generator=gen, dtype=torch.float32) * 0.02).to(torch.bfloat16)
+    v96 = (torch.randn((qkv.in_features, 96), generator=gen, dtype=torch.float32) * 0.02).to(torch.bfloat16)
+    s_row, ratio = v03ops.compute_lambda16_w4a8_row_scales(qkv.weight_scale, qkv.alpha_w, bits=qkv.bits)
+    y_full = v03ops.forward_lambda16_w4a8_safe(
+        x2d, qkv.weight, qkv.weight_scale, bits=qkv.bits, alpha_w=qkv.alpha_w, group_size=qkv.group_size,
+        rht_seed=qkv.rht_seed_in, use_triton=False, weight_lr_u=u96, weight_lr_v=v96, bias=qkv.bias,
+        w4a8_row_scale=s_row, w4a8_group_ratio=ratio, n_strip=None, max_slab_bytes=1 << 30,
+    )
+    y_slab = v03ops.forward_lambda16_w4a8_safe(
+        x2d, qkv.weight, qkv.weight_scale, bits=qkv.bits, alpha_w=qkv.alpha_w, group_size=qkv.group_size,
+        rht_seed=qkv.rht_seed_in, use_triton=False, weight_lr_u=u96, weight_lr_v=v96, bias=qkv.bias,
+        w4a8_row_scale=s_row, w4a8_group_ratio=ratio, n_strip=128, max_slab_bytes=24 * 1024 * 1024,
+    )
+    assert torch.equal(y_slab, y_full)
+
+
+
 

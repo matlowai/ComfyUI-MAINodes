@@ -1433,13 +1433,14 @@ if _TRITON_AVAILABLE:
         out_bf16_ptr,
         m,
         n,
+        rank_actual,
         stride_im,
         stride_xvm,
         stride_un,
         stride_om,
         HAS_LR: tl.constexpr,
         HAS_BIAS: tl.constexpr,
-        RANK: tl.constexpr,
+        RANK_BLK: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
@@ -1458,10 +1459,20 @@ if _TRITON_AVAILABLE:
         y = acc * (sx[:, None] * sw[None, :])
 
         if HAS_LR:
-            rk = tl.arange(0, RANK)
-            xv_t = tl.load(xv_ptr + rm[:, None] * stride_xvm + rk[None, :], mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-            u_t = tl.load(u_ptr + rn[:, None] * stride_un + rk[None, :], mask=n_mask[:, None], other=0.0).to(tl.bfloat16)
-            y = y + tl.dot(xv_t, tl.trans(u_t), out_dtype=tl.float32)
+            for k0 in range(0, rank_actual, RANK_BLK):
+                rk = k0 + tl.arange(0, RANK_BLK)
+                k_mask = rk < rank_actual
+                xv_t = tl.load(
+                    xv_ptr + rm[:, None] * stride_xvm + rk[None, :],
+                    mask=m_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                u_t = tl.load(
+                    u_ptr + rn[:, None] * stride_un + rk[None, :],
+                    mask=n_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                y = y + tl.dot(xv_t, tl.trans(u_t), out_dtype=tl.float32)
 
         if HAS_BIAS:
             b = tl.load(bias_ptr + rn, mask=n_mask, other=0.0).to(tl.float32)
@@ -1920,13 +1931,14 @@ if _TRITON_AVAILABLE:
         m,
         n_strip,
         col_offset,
+        rank_actual,
         stride_im,
         stride_xvm,
         stride_un,
         stride_om,
         HAS_LR: tl.constexpr,
         HAS_BIAS: tl.constexpr,
-        RANK: tl.constexpr,
+        RANK_BLK: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
@@ -1950,20 +1962,22 @@ if _TRITON_AVAILABLE:
         y = acc * (sx[:, None] * sw[None, :])
 
         if HAS_LR:
-            rk = tl.arange(0, RANK)
-            xv_t = tl.load(
-                xv_ptr + rm[:, None] * stride_xvm + rk[None, :],
-                mask=m_mask[:, None],
-                other=0.0,
-                eviction_policy="evict_last",
-            ).to(tl.bfloat16)
-            u_t = tl.load(
-                u_ptr + (col_offset + rn)[:, None] * stride_un + rk[None, :],
-                mask=n_mask[:, None],
-                other=0.0,
-                eviction_policy="evict_last",
-            ).to(tl.bfloat16)
-            y = y + tl.dot(xv_t, tl.trans(u_t), out_dtype=tl.float32)
+            for k0 in range(0, rank_actual, RANK_BLK):
+                rk = k0 + tl.arange(0, RANK_BLK)
+                k_mask = rk < rank_actual
+                xv_t = tl.load(
+                    xv_ptr + rm[:, None] * stride_xvm + rk[None, :],
+                    mask=m_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_last",
+                ).to(tl.bfloat16)
+                u_t = tl.load(
+                    u_ptr + (col_offset + rn)[:, None] * stride_un + rk[None, :],
+                    mask=n_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_last",
+                ).to(tl.bfloat16)
+                y = y + tl.dot(xv_t, tl.trans(u_t), out_dtype=tl.float32)
 
         if HAS_BIAS:
             b = tl.load(bias_ptr + col_offset + rn, mask=n_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
@@ -2699,17 +2713,18 @@ def apply_i32_rowcol_lr_bias_epilogue(
         and _TRITON_AVAILABLE
         and out_i32.is_cuda
         and out_dtype == torch.bfloat16
-        and ((not has_lr) or (rank in (16, 32, 64)))
+        and ((not has_lr) or (1 <= rank <= 512))
     ):
         y = torch.empty((m, n), device=out_i32.device, dtype=torch.bfloat16)
         xv_arg = xv.contiguous() if (has_lr and xv is not None) else y
         u_arg = u.contiguous() if (has_lr and u is not None) else y
         b_arg = bias.to(device=out_i32.device, dtype=torch.float32).contiguous() if (has_bias and bias is not None) else s_w
+        rank_blk = 16 if (not has_lr or rank <= 16) else (32 if (rank <= 32 or (rank % 32 == 0 and rank % 64 != 0)) else 64)
         grid = (triton.cdiv(m, 64), triton.cdiv(n, 64))
         _triton_i32_rowcol_lr_bias_bf16_kernel[grid](
-            out_i32, s_x, s_w, xv_arg, u_arg, b_arg, y, m, n,
+            out_i32, s_x, s_w, xv_arg, u_arg, b_arg, y, m, n, int(rank),
             out_i32.stride(0), xv_arg.stride(0) if has_lr else 1, u_arg.stride(0) if has_lr else 1, y.stride(0),
-            HAS_LR=has_lr, HAS_BIAS=has_bias, RANK=rank if has_lr else 16,
+            HAS_LR=has_lr, HAS_BIAS=has_bias, RANK_BLK=rank_blk,
             BLOCK_M=64, BLOCK_N=64, num_warps=4,
         )
         return y
@@ -2746,7 +2761,7 @@ def apply_i32_epilogue_slice_into(
         and _TRITON_AVAILABLE
         and out_i32_slab.is_cuda
         and y_out.dtype == torch.bfloat16
-        and ((not has_lr) or (rank in (16, 32, 64)))
+        and ((not has_lr) or (1 <= rank <= 512))
     ):
         xv_arg = xv.contiguous() if (has_lr and xv is not None) else y_out
         u_arg = u_full.contiguous() if (has_lr and u_full is not None) else y_out
@@ -2755,6 +2770,7 @@ def apply_i32_epilogue_slice_into(
             if (has_bias and bias_full is not None)
             else s_w_full
         )
+        rank_blk = 16 if (not has_lr or rank <= 16) else (32 if (rank <= 32 or (rank % 32 == 0 and rank % 64 != 0)) else 64)
         grid = (triton.cdiv(m, 64), triton.cdiv(n_strip, 64))
         _triton_i32_rowcol_lr_bias_bf16_slice_evict_kernel[grid](
             out_i32_slab,
@@ -2767,13 +2783,14 @@ def apply_i32_epilogue_slice_into(
             m,
             n_strip,
             int(col_offset),
+            int(rank),
             out_i32_slab.stride(0),
             xv_arg.stride(0) if has_lr else 1,
             u_arg.stride(0) if has_lr else 1,
             y_out.stride(0),
             HAS_LR=has_lr,
             HAS_BIAS=has_bias,
-            RANK=rank if has_lr else 16,
+            RANK_BLK=rank_blk,
             BLOCK_M=64,
             BLOCK_N=64,
             num_warps=4,
@@ -2815,6 +2832,18 @@ def _get_cuda_free_memory_bytes(device: torch.device) -> int:
         return int(free_b)
     except Exception:  # noqa: BLE001
         return 0
+
+
+def _is_comfy_lowvram_state() -> bool:
+    """Return True if ComfyUI `model_management` is actively in `LOW_VRAM` or `NO_VRAM` mode."""
+    mm = sys.modules.get("comfy.model_management")
+    if mm is None:
+        return False
+    vstate = getattr(mm, "vram_state", None)
+    vcls = getattr(mm, "VRAMState", None)
+    if vstate is None or vcls is None:
+        return False
+    return vstate in (getattr(vcls, "LOW_VRAM", None), getattr(vcls, "NO_VRAM", None))
 
 
 def reset_preunpack_auto_latch(device: Optional[torch.device] = None) -> None:
@@ -3684,8 +3713,12 @@ class AlphaV03CrystalLinear(nn.Module):
 
     def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "AlphaV03CrystalLinear":
         """Unconditionally clear ALL transient GPU caches whenever the module moves devices (0 B leak on offload!)."""
+        was_cuda_dev = self.weight.device if (self.weight is not None and self.weight.is_cuda) else None
         self.clear_runtime_caches()
-        return super()._apply(fn, recurse=recurse)
+        res = super()._apply(fn, recurse=recurse)
+        if was_cuda_dev is not None and (self.weight is None or not self.weight.is_cuda):
+            reset_preunpack_auto_latch(was_cuda_dev)
+        return res
 
     def clear_runtime_caches(self) -> None:
         """Release all non-persistent CUDA caches (guarantees exact 0 B dangling VRAM on offload/unload)."""
@@ -4335,17 +4368,17 @@ class AlphaV03CrystalLinear(nn.Module):
             return False
         if self._preunpack_fp4_mode == "on":
             return True
-        # `"auto"` mode: CUDA-only with safe free-VRAM gate
-        if dev.type != "cuda":
+        # `"auto"` mode: CUDA-only, disabled under ComfyUI LOW_VRAM/NO_VRAM, with safe free-VRAM gate
+        if dev.type != "cuda" or _is_comfy_lowvram_state():
             return False
         dev_idx = int(dev.index or 0)
         free_b = _get_cuda_free_memory_bytes(dev)
-        latched = _PREUNPACK_AUTO_LATCH.get(dev_idx)
-        if latched is None:
-            latched = free_b >= int(DEFAULT_PREUNPACK_AUTO_FREE_GB * (1024 ** 3))
-            _PREUNPACK_AUTO_LATCH[dev_idx] = latched
-        if not latched:
-            return False
+        if not _PREUNPACK_AUTO_LATCH.get(dev_idx, False):
+            # Never sticky-latch False so a prior `--lowvram` probe or heavy workload does not
+            # permanently block `"auto"` once >= 20 GiB free VRAM is available in `--normalvram`.
+            if free_b < int(DEFAULT_PREUNPACK_AUTO_FREE_GB * (1024 ** 3)):
+                return False
+            _PREUNPACK_AUTO_LATCH[dev_idx] = True
         headroom_b = int(DEFAULT_PREUNPACK_MIN_HEADROOM_GB * (1024 ** 3))
         return free_b >= (int(needed_bytes) + headroom_b)
 
@@ -4611,6 +4644,7 @@ class AlphaV03CrystalLinear(nn.Module):
         # 2. Balanced Fused SM120 L2-Slab (`N_strip=3584`) `Λ_16 -> INT8` `torch._int_mm` W4A8 path (`w4a8` tier)
         if self.active_precision_tier == "w4a8":
             w4a8_rs, w4a8_gr = self._get_w4a8_scales_transient(w_scale)
+            u_sl, v_sl, _ = self._slice_active_uv(use_u, use_v)
             return forward_lambda16_w4a8_safe(
                 x2d,
                 w_packed,
@@ -4620,8 +4654,8 @@ class AlphaV03CrystalLinear(nn.Module):
                 group_size=self.group_size,
                 rht_seed=self.rht_seed_in,
                 use_triton=self.use_triton_if_available,
-                weight_lr_u=use_u,
-                weight_lr_v=use_v,
+                weight_lr_u=u_sl,
+                weight_lr_v=v_sl,
                 bias=bias,
                 w4a8_row_scale=w4a8_rs,
                 w4a8_group_ratio=w4a8_gr,
