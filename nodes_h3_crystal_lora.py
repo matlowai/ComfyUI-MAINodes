@@ -218,6 +218,9 @@ def load_h3_alpha_v03_checkpoint(
     early_sigma_steps: int = 4,
     early_sigma_cutoff: float = 0.965,
     verify_crystal_integrity: bool = False,
+    preunpack_fp4: str | bool = "auto",
+    use_kconcat_nvfp4: bool = True,
+    w4a8_n_strip: int = v03ops.DEFAULT_W4A8_N_STRIP,
 ) -> Any:
     """Load an `8.25 GB` Alpha v0.3 `.safetensors` checkpoint into a ComfyUI `ModelPatcher`."""
     if compute_dtype not in _DTYPE_MAP:
@@ -268,6 +271,9 @@ def load_h3_alpha_v03_checkpoint(
         full_int8_modes=full_int8_modes,
         qkv_head_patches=qkv_head_patches,
         out_head_patches=out_head_patches,
+        preunpack_fp4=preunpack_fp4,
+        use_kconcat_nvfp4=use_kconcat_nvfp4,
+        w4a8_n_strip=w4a8_n_strip,
     )
 
     model_options: Dict[str, Any] = {
