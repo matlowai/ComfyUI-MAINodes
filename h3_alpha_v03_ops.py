@@ -474,12 +474,43 @@ def get_bw16_subblock4x4_tables_gpu(bits: int, device: torch.device | str) -> BW
 DEFAULT_W4A8_N_STRIP: int = 3584
 DEFAULT_INT8_W8A8_N_STRIP: int = 3584
 LOWVRAM_INT8_W8A8_N_STRIP: int = 1792
-LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB: float = 8.5
+LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB: float = 12.5
 DEFAULT_W4A8_MAX_SLAB_BYTES: int = 24 * 1024 * 1024
 DEFAULT_PREUNPACK_AUTO_FREE_GB: float = 20.0
 DEFAULT_PREUNPACK_MIN_HEADROOM_GB: float = 6.0
 VALID_PREUNPACK_MODES: Tuple[str, ...] = ("auto", "on", "off")
 VALID_GAMMA_MODES: Tuple[str, ...] = ("rms_clamped", "rms", "max_abs")
+VALID_INT8_W8A8_N_STRIP_MODES: Tuple[str, ...] = ("auto", "3584", "1792")
+
+
+def resolve_int8_w8a8_n_strip(spec: Optional[Union[int, str]]) -> Tuple[Optional[int], bool]:
+    """Normalize `int8_w8a8_n_strip` into `(n_strip, auto_lowvram_strip)`.
+
+    - `"auto"` (or legacy `int` default `3584`) -> `(3584, True)`: auto-drops to `1792` on
+      `<= LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB` (`12.5 GiB`: `6 GB`, `8 GB`, and `12 GB` GPUs).
+    - `"3584"` -> `(3584, False)`: forces `3584` without VRAM auto-drop.
+    - `"1792"` -> `(1792, False)`: forces `1792` on every GPU (saves `258 MiB` peak scratch).
+    - `None` -> `(None, False)`: disables INT8 slabbing explicitly.
+    """
+    if spec is None:
+        return None, False
+    if isinstance(spec, bool):
+        raise ValueError(
+            f"Unsupported int8_w8a8_n_strip={spec!r}; expected one of {VALID_INT8_W8A8_N_STRIP_MODES}, positive int, or None."
+        )
+    if isinstance(spec, str):
+        norm = spec.strip().lower()
+        if norm == "auto":
+            return DEFAULT_INT8_W8A8_N_STRIP, True
+        if norm in ("3584", "1792"):
+            return int(norm), False
+        raise ValueError(
+            f"Unsupported int8_w8a8_n_strip={spec!r}; expected one of {VALID_INT8_W8A8_N_STRIP_MODES}."
+        )
+    val = int(spec)
+    if val <= 0:
+        return None, False
+    return val, True
 
 
 @dataclass
@@ -2335,8 +2366,9 @@ def _choose_int8_strip_n(
     """Resolve an `8`-aligned (prefer `64`-aligned) column strip width for L2-slabbed `torch._int_mm`.
 
     Auto-drops `n_strip` to `LOWVRAM_INT8_W8A8_N_STRIP` (`1792`) when CUDA device total VRAM
-    `<= LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB` (`8.5 GiB`) so large `mlp.fc1` layers stay `< 3.0 GiB`
-    even at long 720p sequences. Pass `n_strip=None` to disable slabbing explicitly.
+    `<= LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB` (`12.5 GiB`, covering `6 GB`, `8 GB`, and `12 GB` GPUs)
+    so large `mlp.fc1` layers save `258 MiB` peak scratch even at long 720p sequences. Pass
+    `n_strip=None` to disable slabbing explicitly.
     """
     if n_strip is None or int(n_strip) <= 0:
         return n_out
@@ -2377,7 +2409,7 @@ def forward_int8_w8a8_safe(
 
     Bit-exact (`max_abs_err == 0.0`, `torch.equal == True`) to un-slabbed `torch._int_mm` while
     cutting the `[M, N]` `int32` accumulator `8x` (`n_strip=3584`) or `16x` (`n_strip=1792` on
-    `<= 8.5 GiB` GPUs), slicing row-major `w_i8[c0:c1]` zero-copy, and freeing `xr`/`out_i32_sl`
+    `<= 12.5 GiB` GPUs), slicing row-major `w_i8[c0:c1]` zero-copy, and freeing `xr`/`out_i32_sl`
     eagerly.
     """
     if do_rht_in:
@@ -3780,7 +3812,7 @@ class AlphaV03CrystalLinear(nn.Module):
         preunpack_fp4: Union[str, bool] = "auto",
         use_kconcat_nvfp4: bool = True,
         w4a8_n_strip: int = DEFAULT_W4A8_N_STRIP,
-        int8_w8a8_n_strip: Optional[int] = DEFAULT_INT8_W8A8_N_STRIP,
+        int8_w8a8_n_strip: Optional[Union[int, str]] = DEFAULT_INT8_W8A8_N_STRIP,
         audio_w4a8_split: bool = False,
         audio_w4a8_split_tier: str = "w4a8",
     ) -> None:
@@ -3803,7 +3835,9 @@ class AlphaV03CrystalLinear(nn.Module):
         self.use_triton_if_available = bool(use_triton_if_available)
         self.use_kconcat_nvfp4: bool = bool(use_kconcat_nvfp4)
         self.w4a8_n_strip: int = int(w4a8_n_strip)
-        self.int8_w8a8_n_strip: Optional[int] = int(int8_w8a8_n_strip) if int8_w8a8_n_strip is not None else None
+        resolved_i8_strip, auto_lowvram_strip = resolve_int8_w8a8_n_strip(int8_w8a8_n_strip)
+        self.int8_w8a8_n_strip: Optional[int] = resolved_i8_strip
+        self.int8_w8a8_auto_lowvram_strip: bool = auto_lowvram_strip
         self.audio_w4a8_split: bool = bool(audio_w4a8_split)
         self.audio_w4a8_split_tier: str = str(audio_w4a8_split_tier)
         self._audio_token_slice: Optional[Tuple[int, int]] = None
@@ -4963,6 +4997,7 @@ class AlphaV03CrystalLinear(nn.Module):
                     w_i8,
                     s_w,
                     n_strip=self.int8_w8a8_n_strip,
+                    auto_lowvram_strip=self.int8_w8a8_auto_lowvram_strip,
                     do_rht_in=True,
                     seed_in=self.rht_seed_in,
                     do_rht_out_inv=self.convrot,
@@ -5367,12 +5402,14 @@ def make_alpha_v03_ops(
     preunpack_fp4: Union[str, bool] = "auto",
     use_kconcat_nvfp4: bool = True,
     w4a8_n_strip: int = DEFAULT_W4A8_N_STRIP,
-    int8_w8a8_n_strip: Optional[int] = DEFAULT_INT8_W8A8_N_STRIP,
+    int8_w8a8_n_strip: Optional[Union[int, str]] = DEFAULT_INT8_W8A8_N_STRIP,
     audio_w4a8_split: bool = False,
 ) -> type:
     """Build a configured `comfy.ops`-compatible `AlphaV03Ops` class."""
     if runtime_mode not in VALID_RUNTIME_MODES:
         raise ValueError(f"Unsupported runtime_mode={runtime_mode!r}; expected one of {VALID_RUNTIME_MODES}")
+    # Fail fast on invalid `int8_w8a8_n_strip` specs before constructing model layers.
+    resolve_int8_w8a8_n_strip(int8_w8a8_n_strip)
     parent = base_ops if base_ops is not None else e8ops._get_comfy_ops_base()
     _full_modes = dict(full_int8_modes or {})
     _qkv_hp = {str(k): list(v) for k, v in (qkv_head_patches or {}).items()}
@@ -5494,15 +5531,21 @@ def extract_causal_heads_from_model(
                 bi = int(parts[1])
                 heads_by_block.setdefault(bi, set()).update(int(h) for h in mod.head_indices)
 
-    if metadata:
-        raw_ch = metadata.get("causal_heads_json")
+    eff_meta: Optional[Mapping[str, Any]] = metadata
+    if eff_meta is None:
+        attached = getattr(root_module, "_h3_alpha_v03_metadata", None)
+        if isinstance(attached, Mapping):
+            eff_meta = attached
+
+    if eff_meta:
+        raw_ch = eff_meta.get("causal_heads_json")
         if raw_ch:
             parsed = json.loads(raw_ch) if isinstance(raw_ch, str) else raw_ch
             for item in parsed:
                 if isinstance(item, (list, tuple)) and len(item) == 2:
                     heads_by_block.setdefault(int(item[0]), set()).add(int(item[1]))
         for key in ("qkv_head_patches_json", "out_head_patches_json"):
-            raw_m = metadata.get(key)
+            raw_m = eff_meta.get(key)
             if raw_m:
                 pm = json.loads(raw_m) if isinstance(raw_m, str) else raw_m
                 for bi_s, h_list in pm.items():
@@ -5549,8 +5592,12 @@ def collect_crystal_sha256_map(root_module: nn.Module) -> Dict[str, str]:
     return shas
 
 
-def audit_loaded_alpha_v03_module(root_module: nn.Module) -> Dict[str, Any]:
-    """Audit resident memory and layer counts of a loaded Alpha v0.3 module."""
+def audit_loaded_alpha_v03_module(
+    root_module: nn.Module,
+    *,
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Audit resident memory and layer counts of a loaded Alpha v0.3 / v0.4-Surgical module."""
     counts = {"lambda16": 0, "lambda16_head_patch": 0, "corotated_int8": 0, "dense": 0}
     crystal_bytes = 0
     dense_bytes = 0
@@ -5571,5 +5618,5 @@ def audit_loaded_alpha_v03_module(root_module: nn.Module) -> Dict[str, Any]:
         "dense_linear_bytes": dense_bytes,
         "total_resident_bytes": total_bytes,
         "total_resident_gb": round(total_bytes / 1e9, 4),
-        "causal_heads_by_block": extract_causal_heads_from_model(root_module),
+        "causal_heads_by_block": extract_causal_heads_from_model(root_module, metadata=metadata),
     }

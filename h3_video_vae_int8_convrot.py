@@ -353,9 +353,18 @@ def detect_sm_arch(device: Optional[torch.device] = None) -> str:
     return f"sm_{maj}{minor}"
 
 
+_FINGERPRINT_SAMPLE_BYTES: int = 64 * 1024
+
+
 def compute_safetensors_header_fingerprint(checkpoint_path: Path | str, length: int = 12) -> str:
-    """Hash ONLY the safetensors JSON header (zero tensor reads) for cache invalidation."""
+    """Hash safetensors header, file size, and 4 deterministic 64 KiB payload slices (< 1 ms I/O).
+
+    Samples `0%`, `33%`, `66%`, and `end - 64 KiB` of the weight payload (or the full payload
+    for small files <= 256 KiB) so same-architecture re-quantized or fine-tuned weight
+    replacements never silently reuse a stale `.pt2` AOTInductor package.
+    """
     path = Path(checkpoint_path)
+    file_size = path.stat().st_size
     with path.open("rb") as f:
         hdr_len_bytes = f.read(8)
         if len(hdr_len_bytes) != 8:
@@ -364,10 +373,34 @@ def compute_safetensors_header_fingerprint(checkpoint_path: Path | str, length: 
         hdr_bytes = f.read(hdr_len)
         if len(hdr_bytes) != hdr_len:
             raise ValueError(f"Incomplete safetensors header in {path}")
-    file_size = path.stat().st_size
-    digest = hashlib.sha256()
-    digest.update(struct.pack("<Q", file_size))
-    digest.update(hdr_bytes)
+
+        payload_start = 8 + hdr_len
+        payload_len = max(0, file_size - payload_start)
+
+        digest = hashlib.sha256()
+        digest.update(struct.pack("<QQ", file_size, hdr_len))
+        digest.update(hdr_bytes)
+
+        if payload_len > 0:
+            if payload_len <= _FINGERPRINT_SAMPLE_BYTES * 4:
+                f.seek(payload_start)
+                payload_bytes = f.read(payload_len)
+                digest.update(struct.pack("<QQ", 0, len(payload_bytes)))
+                digest.update(payload_bytes)
+            else:
+                max_off = payload_len - _FINGERPRINT_SAMPLE_BYTES
+                sample_offsets = (
+                    0,
+                    payload_len // 3,
+                    (2 * payload_len) // 3,
+                    max_off,
+                )
+                for rel_off in sample_offsets:
+                    clamped_off = min(max(0, rel_off), max_off)
+                    f.seek(payload_start + clamped_off)
+                    chunk = f.read(_FINGERPRINT_SAMPLE_BYTES)
+                    digest.update(struct.pack("<QQ", clamped_off, len(chunk)))
+                    digest.update(chunk)
     return digest.hexdigest()[:length]
 
 
@@ -516,11 +549,16 @@ def inspect_h3_vae_checkpoint(checkpoint_path: Path | str) -> Dict[str, Any]:
     clip_length = int(meta_cfg.get("vae_clip_length", metadata.get("vae_clip_length", 17)))
     token_drop = int(meta_cfg.get("vae_token_drop", metadata.get("vae_token_drop", 3)))
 
-    # Detect INT8-ConvRot vs FP16 decoder
+    # Detect INT8-ConvRot vs FP16 decoder (fail closed if INT8 weight lacks its companion scale)
     blk0_qkv_key = "decoder.transformer_blocks.0.attn.to_qkv.weight"
     blk0_scale_key = "decoder.transformer_blocks.0.attn.to_qkv.weight_scale"
     blk0_quant_key = "decoder.transformer_blocks.0.attn.to_qkv.comfy_quant"
     qkv_dtype = str(tensors[blk0_qkv_key]["dtype"])
+    if qkv_dtype == "I8" and blk0_scale_key not in tensors:
+        raise ValueError(
+            f"Checkpoint {path.name!r} has INT8 linear weight {blk0_qkv_key!r} without required "
+            f"companion scale tensor {blk0_scale_key!r}."
+        )
     is_int8_convrot = (qkv_dtype == "I8") and (blk0_scale_key in tensors)
 
     group_size = int(metadata.get("convrot_groupsize", DEFAULT_CONVROT_GROUP_SIZE))
@@ -687,6 +725,8 @@ class ViT3DBlock(nn.Module):
         self.to_out: nn.Module = nn.Identity()
         self.w1: nn.Module = nn.Identity()
         self.w2: nn.Module = nn.Identity()
+        self._nonfinite_attn_events: int = 0
+        self._nonfinite_attn_warn_limit: int = 3
 
     def _sdpa(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         if self.sdpa_mode == "cudnn" and q.is_cuda:
@@ -705,6 +745,19 @@ class ViT3DBlock(nn.Module):
         k = apply_partial_split_half_rope(k, cos, sin)
         out = self._sdpa(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         out = out.transpose(1, 2).reshape(B, S, D)
+        # Upstream ComfyUI `comfy/ldm/minimax/vae.py:L348` (`Attention.attention`) applies
+        # `torch.nan_to_num(out)` for FP16 attention overflow safety. In non-compiled eager runs,
+        # surface non-finite attention outputs via a throttled warning; `torch.compiler.is_compiling()`
+        # folds to True in `torch.compile` and `torch.export` (0 graph breaks, exact parity).
+        if not torch.compiler.is_compiling():
+            if not bool(torch.isfinite(out).all()):
+                self._nonfinite_attn_events += 1
+                if self._nonfinite_attn_events <= self._nonfinite_attn_warn_limit:
+                    log.warning(
+                        "[MiniMaxH3Int8ConvRotVAE] Non-finite attention output detected in ViT3DBlock "
+                        "(event #%d; clamping via upstream-parity torch.nan_to_num).",
+                        self._nonfinite_attn_events,
+                    )
         out = torch.nan_to_num(out)
         x = x + self.scale1 * self.to_out(out)
 
@@ -1569,7 +1622,20 @@ class MiniMaxH3Int8ConvRotVideoVAE(nn.Module):
             strip = new_strip
             out_y += tile_height
         assert canvas is not None
+        self._check_decoded_finite(canvas, context="tiled_decode")
         return canvas
+
+    def _check_decoded_finite(self, tensor: torch.Tensor, *, context: str) -> None:
+        """Verify decoded tile outputs are finite outside compiled/AOTI graphs (fail closed on NaN/Inf)."""
+        if not bool(torch.isfinite(tensor).all()):
+            n_nan = int(torch.isnan(tensor).sum().item())
+            n_inf = int(torch.isinf(tensor).sum().item())
+            msg = (
+                f"[MiniMaxH3Int8ConvRotVAE] Non-finite values detected in {context}: "
+                f"nan={n_nan}, inf={n_inf}, shape={tuple(tensor.shape)}, dtype={tensor.dtype}."
+            )
+            log.error(msg)
+            raise RuntimeError(msg)
 
     def _finalize_pixels(self, part: torch.Tensor) -> torch.Tensor:
         part = part.float() * self.pixel_std.to(device=part.device, dtype=torch.float32)
@@ -1954,10 +2020,32 @@ def load_decoder_model_from_checkpoint(
         _set_param(model.proj_out, "bias", sf.get_tensor("decoder.proj_out.bias"))
 
         def make_linear(prefix: str) -> nn.Module:
-            w = sf.get_tensor(f"{prefix}.weight")
+            w_key = f"{prefix}.weight"
+            scale_key = f"{prefix}.weight_scale"
+            w = sf.get_tensor(w_key)
             b = sf.get_tensor(f"{prefix}.bias") if f"{prefix}.bias" in keys else None
-            if decoder_mode == "int8_convrot" and w.dtype == torch.int8 and f"{prefix}.weight_scale" in keys:
-                ws = sf.get_tensor(f"{prefix}.weight_scale")
+            if w.dtype == torch.int8:
+                if scale_key not in keys:
+                    raise ValueError(
+                        f"INT8 linear weight {w_key!r} is missing required companion scale tensor "
+                        f"{scale_key!r}; refusing to cast raw int8 codes to {compute_dtype}."
+                    )
+                if decoder_mode != "int8_convrot":
+                    raise ValueError(
+                        f"INT8 linear weight {w_key!r} encountered while decoder_mode={decoder_mode!r}; "
+                        f"refusing to cast raw int8 codes to {compute_dtype}."
+                    )
+                ws = sf.get_tensor(scale_key)
+                if (
+                    not ws.is_floating_point()
+                    or int(ws.numel()) != int(w.shape[0])
+                    or not bool(torch.isfinite(ws).all())
+                ):
+                    raise ValueError(
+                        f"INT8 linear scale tensor {scale_key!r} is invalid "
+                        f"(dtype={ws.dtype}, shape={tuple(ws.shape)}, expected finite floating tensor "
+                        f"with {int(w.shape[0])} elements)."
+                    )
                 return INT8ConvRotLinear(
                     w,
                     ws,

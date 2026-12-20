@@ -2168,25 +2168,27 @@ def test_preunpack_auto_recovers_after_lowvram_probe_and_w4a8_rank96_slab_parity
 
 
 # =============================================================================
-# Test 19: Table 219j `forward_int8_w8a8_safe` L2-Slab Parity & `<= 8.5 GiB` Auto-Drop
+# Test 19: Table 219j `forward_int8_w8a8_safe` L2-Slab Parity & `<= 12.5 GiB` Auto-Drop
 # =============================================================================
 
 def test_int8_w8a8_l2_slab_bit_exact_parity_and_lowvram_auto_drop() -> None:
-    """Verify (1) `_choose_int8_strip_n` resolves `3584` on >= 12 GiB GPUs and auto-drops to `1792`
-    when device total VRAM <= 8.5 GiB, and (2) `forward_int8_w8a8_safe` slabbing (`n_strip=3584`,
-    `1792`, `128`, `64`) is 100% bit-exact (`torch.equal == True`, `max_abs_err == 0.0`) vs un-slabbed
-    (`n_strip=None`) across both RHT-INT8 and ConvRot double-RHT-INT8 and edge-case batch sizes `M`."""
+    """Verify (1) `_choose_int8_strip_n` resolves `3584` on >= 16 GiB GPUs and auto-drops to `1792`
+    when device total VRAM <= 12.5 GiB (6 GB, 8 GB, AND 12 GB GPUs), and (2) `forward_int8_w8a8_safe`
+    slabbing (`n_strip=3584`, `1792`, `128`, `64`) is 100% bit-exact (`torch.equal == True`,
+    `max_abs_err == 0.0`) vs un-slabbed (`n_strip=None`) across both RHT-INT8 and ConvRot
+    double-RHT-INT8 and edge-case batch sizes `M`."""
+    assert v03ops.LOWVRAM_INT8_SLAB_TOTAL_VRAM_GIB == 12.5
     fake_cuda = torch.device("cuda", 0)
     orig_total_fn = v03ops._get_cuda_total_memory_bytes
     try:
-        # 6 GiB & 8 GiB consumer GPUs -> auto-drop 3584 -> 1792!
-        for vram_gib in (6.0, 8.0, 8.5):
+        # 6 GiB, 8 GiB, AND 12 GiB consumer GPUs -> auto-drop 3584 -> 1792!
+        for vram_gib in (6.0, 8.0, 8.5, 12.0, 12.5):
             v03ops._get_cuda_total_memory_bytes = lambda _d, g=vram_gib: int(g * (1024 ** 3))
             assert v03ops._choose_int8_strip_n(28672, 3584, device=fake_cuda) == 1792
             assert v03ops._choose_int8_strip_n(21504, 3584, device=fake_cuda) == 1792
             assert v03ops._choose_int8_strip_n(5376, 3584, device=fake_cuda) == 1792
-        # 12 GiB / 32 GiB / 96 GiB GPUs -> stay at 3584!
-        for vram_gib in (12.0, 32.0, 96.0):
+        # 16 GiB / 24 GiB / 32 GiB / 96 GiB GPUs -> stay at 3584!
+        for vram_gib in (16.0, 24.0, 32.0, 96.0):
             v03ops._get_cuda_total_memory_bytes = lambda _d, g=vram_gib: int(g * (1024 ** 3))
             assert v03ops._choose_int8_strip_n(28672, 3584, device=fake_cuda) == 3584
             assert v03ops._choose_int8_strip_n(21504, 3584, device=fake_cuda) == 3584
@@ -2557,6 +2559,89 @@ def test_compile_stack_handles_none_anatomy_guard_cleanly() -> None:
     )
     with pytest.raises(ValueError, match="Unknown anatomy_guard"):
         pack_eng.CrystalMultiLoRAEngine.compile_stack([item_bad], anatomy_guard_override="per_lora")
+
+
+# =============================================================================
+# Test 24: P1-4 — `Alpha v0.4-Surgical` 12 GB Strip Widget & `audit_loaded_alpha_v03_module` Causal Heads
+# =============================================================================
+
+def test_p1_4_alpha_v04_surgical_12gb_strip_widget_and_audit_causal_heads() -> None:
+    """Verify (1) `MAINodes_H3AlphaV03Loader.INPUT_TYPES()` exposes backward-compatible optional
+    `int8_w8a8_n_strip` (`auto` / `3584` / `1792`, default `auto`), (2) `resolve_int8_w8a8_n_strip`
+    and `AlphaV03CrystalLinear` honor `auto` (1792 on <=12.5 GiB, 3584 on >=16 GiB) vs explicit
+    `3584`/`1792` overrides, and (3) `audit_loaded_alpha_v03_module` preserves `causal_heads_json`
+    even when causal-head blocks are promoted to `corotated_int8` (`Alpha v0.4-Surgical`)."""
+    # 1. Backward-compatible optional widget schema
+    inp = nodes_mod.MAINodes_H3AlphaV03Loader.INPUT_TYPES()
+    opt_keys = list(inp["optional"].keys())
+    assert opt_keys[:4] == [
+        "early_sigma_steps",
+        "early_sigma_cutoff",
+        "verify_crystal_integrity",
+        "audio_w4a8_split",
+    ]
+    assert opt_keys[4] == "int8_w8a8_n_strip"
+    assert inp["optional"]["int8_w8a8_n_strip"][0] == ["auto", "3584", "1792"]
+    assert inp["optional"]["int8_w8a8_n_strip"][1]["default"] == "auto"
+
+    # 2. Strip resolution semantics across 12 GB vs 96 GB GPUs
+    assert v03ops.resolve_int8_w8a8_n_strip("auto") == (3584, True)
+    assert v03ops.resolve_int8_w8a8_n_strip("3584") == (3584, False)
+    assert v03ops.resolve_int8_w8a8_n_strip("1792") == (1792, False)
+    assert v03ops.resolve_int8_w8a8_n_strip(None) == (None, False)
+    with pytest.raises(ValueError, match="Unsupported int8_w8a8_n_strip"):
+        v03ops.resolve_int8_w8a8_n_strip("4096")
+
+    fake_cuda = torch.device("cuda", 0)
+    orig_total_fn = v03ops._get_cuda_total_memory_bytes
+    try:
+        # 12 GB card: "auto" -> 1792, explicit "3584" -> 3584, explicit "1792" -> 1792
+        v03ops._get_cuda_total_memory_bytes = lambda _d: int(12.0 * (1024 ** 3))
+        for mode_s, expected_sn in (("auto", 1792), ("3584", 3584), ("1792", 1792)):
+            lin = v03ops.AlphaV03CrystalLinear(256, 28672, int8_w8a8_n_strip=mode_s)
+            sn = v03ops._choose_int8_strip_n(
+                28672,
+                lin.int8_w8a8_n_strip,
+                device=fake_cuda,
+                auto_lowvram_strip=lin.int8_w8a8_auto_lowvram_strip,
+            )
+            assert sn == expected_sn, f"12 GB mode={mode_s!r} resolved {sn}, expected {expected_sn}"
+
+        # 96 GB card: "auto" -> 3584, explicit "3584" -> 3584, explicit "1792" -> 1792
+        v03ops._get_cuda_total_memory_bytes = lambda _d: int(96.0 * (1024 ** 3))
+        for mode_s, expected_sn in (("auto", 3584), ("3584", 3584), ("1792", 1792)):
+            lin = v03ops.AlphaV03CrystalLinear(256, 28672, int8_w8a8_n_strip=mode_s)
+            sn = v03ops._choose_int8_strip_n(
+                28672,
+                lin.int8_w8a8_n_strip,
+                device=fake_cuda,
+                auto_lowvram_strip=lin.int8_w8a8_auto_lowvram_strip,
+            )
+            assert sn == expected_sn, f"96 GB mode={mode_s!r} resolved {sn}, expected {expected_sn}"
+    finally:
+        v03ops._get_cuda_total_memory_bytes = orig_total_fn
+
+    # 3. `audit_loaded_alpha_v03_module` preserves `causal_heads_json` when blocks are promoted to `corotated_int8`
+    dit, meta = _build_loaded_synthetic_dit(runtime_mode="balanced_w4a8_early_sigma")
+    # Simulate Alpha v0.4-Surgical promoting block 48 (which has NO head_patch_idx) as a causal-head block
+    meta_v04 = dict(meta)
+    meta_v04["causal_heads_json"] = json.dumps([[0, SYNTH_CAUSAL_HEAD], [48, 3]])
+    # Without metadata, block 48 (pure corotated_int8) would not be visible from module attributes alone
+    audit_no_meta = v03ops.audit_loaded_alpha_v03_module(dit)
+    assert 48 not in audit_no_meta["causal_heads_by_block"]
+
+    # With explicit metadata, block 48's causal head from `causal_heads_json` is preserved!
+    audit_with_meta = v03ops.audit_loaded_alpha_v03_module(dit, metadata=meta_v04)
+    assert audit_with_meta["causal_heads_by_block"] == {0: [SYNTH_CAUSAL_HEAD], 48: [3]}
+
+    # And after attaching via `attach_alpha_v03_runtime_controller`, even zero-arg audit preserves it!
+    mp = _MockComfyModelPatcher(_MockComfyModelWrapper(dit), torch.device("cpu"), torch.device("cpu"))
+    nodes_mod.attach_alpha_v03_runtime_controller(mp, metadata=meta_v04)
+    audit_attached = v03ops.audit_loaded_alpha_v03_module(dit)
+    assert audit_attached["causal_heads_by_block"] == {0: [SYNTH_CAUSAL_HEAD], 48: [3]}
+    # Ensure `_h3_alpha_v03_metadata` is invisible to state_dict()
+    assert "_h3_alpha_v03_metadata" not in dit.state_dict()
+
 
 
 

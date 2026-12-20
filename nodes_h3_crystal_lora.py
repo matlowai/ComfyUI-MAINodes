@@ -157,6 +157,8 @@ def attach_alpha_v03_runtime_controller(
         early_sigma_steps=early_sigma_steps,
         early_sigma_cutoff=early_sigma_cutoff,
     )
+    if metadata is not None:
+        object.__setattr__(root_mod, "_h3_alpha_v03_metadata", dict(metadata))
     if hasattr(model_patcher, "model_options") and isinstance(model_patcher.model_options, dict):
         model_patcher.model_options["h3_alpha_v03_controller"] = ctrl
         model_patcher.model_options["h3_alpha_v03_runtime_mode"] = runtime_mode
@@ -221,7 +223,7 @@ def load_h3_alpha_v03_checkpoint(
     preunpack_fp4: str | bool = "auto",
     use_kconcat_nvfp4: bool = True,
     w4a8_n_strip: int = v03ops.DEFAULT_W4A8_N_STRIP,
-    int8_w8a8_n_strip: Optional[int] = v03ops.DEFAULT_INT8_W8A8_N_STRIP,
+    int8_w8a8_n_strip: Optional[int | str] = "auto",
     audio_w4a8_split: bool = False,
 ) -> Any:
     """Load an `8.25 GB` Alpha v0.3 `.safetensors` checkpoint into a ComfyUI `ModelPatcher`."""
@@ -231,6 +233,7 @@ def load_h3_alpha_v03_checkpoint(
         raise ValueError(
             f"Unsupported runtime_mode={runtime_mode!r}; expected one of {v03ops.VALID_RUNTIME_MODES}"
         )
+    v03ops.resolve_int8_w8a8_n_strip(int8_w8a8_n_strip)
 
     torch_dtype = _DTYPE_MAP[compute_dtype]
     path = Path(checkpoint_path)
@@ -307,7 +310,7 @@ def load_h3_alpha_v03_checkpoint(
 
     if verify_crystal_integrity:
         root_mod = pack_eng._extract_diffusion_root(model_patcher)
-        audit = v03ops.audit_loaded_alpha_v03_module(root_mod)
+        audit = v03ops.audit_loaded_alpha_v03_module(root_mod, metadata=metadata)
         log.info(
             "[MAINodes_H3AlphaV03Loader] Loaded %d Lambda-16 + %d head-patched + %d INT8 + %d dense layers (%.3f GB)",
             audit["lambda16_layers"],
@@ -346,6 +349,7 @@ class MAINodes_H3AlphaV03Loader:
                 "early_sigma_cutoff": ("FLOAT", {"default": 0.965, "min": 0.0, "max": 1.0, "step": 0.005}),
                 "verify_crystal_integrity": ("BOOLEAN", {"default": False}),
                 "audio_w4a8_split": ("BOOLEAN", {"default": False}),
+                "int8_w8a8_n_strip": (list(v03ops.VALID_INT8_W8A8_N_STRIP_MODES), {"default": "auto"}),
             },
         }
 
@@ -359,6 +363,7 @@ class MAINodes_H3AlphaV03Loader:
         early_sigma_cutoff: float = 0.965,
         verify_crystal_integrity: bool = False,
         audio_w4a8_split: bool = False,
+        int8_w8a8_n_strip: str = "auto",
     ) -> Tuple[Any]:
         ckpt_path = _resolve_diffusion_path(unet_name)
         model_patcher = load_h3_alpha_v03_checkpoint(
@@ -369,6 +374,7 @@ class MAINodes_H3AlphaV03Loader:
             early_sigma_steps=early_sigma_steps,
             early_sigma_cutoff=early_sigma_cutoff,
             verify_crystal_integrity=verify_crystal_integrity,
+            int8_w8a8_n_strip=int8_w8a8_n_strip,
             audio_w4a8_split=audio_w4a8_split,
         )
         return (model_patcher,)

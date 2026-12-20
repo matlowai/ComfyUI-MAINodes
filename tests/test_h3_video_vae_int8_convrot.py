@@ -1047,4 +1047,198 @@ def test_aoti_subprocess_export_helper_propagates_error_and_builds_path(
         )
 
 
+# =============================================================================
+# Test 9: P1-1 — AOTI Cache Fingerprint Detects Same-Arch Weight Replacement
+# =============================================================================
+
+def test_p1_1_aoti_fingerprint_detects_same_arch_weight_replacement(tmp_path: Path) -> None:
+    """Verify `compute_safetensors_header_fingerprint` & `build_aoti_cache_key` invalidate on
+    same-architecture re-quantized/fine-tuned checkpoints with identical header bytes & file size,
+    including large (> 256 KiB) payloads mutated at 0%, 33%, 66%, or end-64KiB."""
+    import struct as _struct
+
+    # 1. Identical architecture + identical file size + identical header, different weights (seed)
+    ckpt_v1 = _build_synthetic_h3_vae_checkpoint(
+        tmp_path / "h3_v1.safetensors",
+        mode="int8_convrot",
+        include_encoder=False,
+        patch_size=4,
+        seed=101,
+    )
+    ckpt_v2 = _build_synthetic_h3_vae_checkpoint(
+        tmp_path / "h3_v2.safetensors",
+        mode="int8_convrot",
+        include_encoder=False,
+        patch_size=4,
+        seed=202,
+    )
+    assert ckpt_v1.stat().st_size == ckpt_v2.stat().st_size
+    with ckpt_v1.open("rb") as f1, ckpt_v2.open("rb") as f2:
+        h1_len = _struct.unpack("<Q", f1.read(8))[0]
+        h2_len = _struct.unpack("<Q", f2.read(8))[0]
+        assert h1_len == h2_len
+        assert f1.read(h1_len) == f2.read(h2_len)
+
+    fp1 = vae_mod.compute_safetensors_header_fingerprint(ckpt_v1)
+    fp2 = vae_mod.compute_safetensors_header_fingerprint(ckpt_v2)
+    assert fp1 == vae_mod.compute_safetensors_header_fingerprint(ckpt_v1)
+    assert fp1 != fp2
+    k1 = vae_mod.build_aoti_cache_key(ckpt_v1, sm_arch="sm_120", torch_version="2.13.0", os_name="linux", machine="x86_64")
+    k2 = vae_mod.build_aoti_cache_key(ckpt_v2, sm_arch="sm_120", torch_version="2.13.0", os_name="linux", machine="x86_64")
+    assert k1 != k2
+
+    # 2. Large (> 256 KiB) safetensors payload exercising the 4x 64 KiB sampled-slice path
+    big_base = tmp_path / "big_base.safetensors"
+    payload_t = torch.arange(512 * 1024, dtype=torch.uint8)  # 512 KiB payload (> 4 * 64 KiB)
+    save_file({"w": payload_t}, str(big_base))
+    base_bytes = bytearray(big_base.read_bytes())
+    hdr_len = _struct.unpack("<Q", bytes(base_bytes[:8]))[0]
+    payload_start = 8 + hdr_len
+    payload_len = len(base_bytes) - payload_start
+    assert payload_len > 4 * vae_mod._FINGERPRINT_SAMPLE_BYTES
+
+    fp_big_base = vae_mod.compute_safetensors_header_fingerprint(big_base)
+    sample_probes = (
+        ("0pct", 16),
+        ("33pct", (payload_len // 3) + 16),
+        ("66pct", ((2 * payload_len) // 3) + 16),
+        ("end_64k", payload_len - 16),
+    )
+    seen_fps = {fp_big_base}
+    for label, rel_pos in sample_probes:
+        mutated = bytearray(base_bytes)
+        mutated[payload_start + rel_pos] ^= 0xFF
+        mut_path = tmp_path / f"big_mut_{label}.safetensors"
+        mut_path.write_bytes(bytes(mutated))
+        assert mut_path.stat().st_size == big_base.stat().st_size
+        fp_mut = vae_mod.compute_safetensors_header_fingerprint(mut_path)
+        assert fp_mut != fp_big_base, f"Mutation at {label} was not detected!"
+        seen_fps.add(fp_mut)
+    assert len(seen_fps) == 5
+
+
+# =============================================================================
+# Test 10: P1-2 — `make_linear` Fails Closed on Missing/Invalid INT8 `weight_scale`
+# =============================================================================
+
+def test_p1_2_make_linear_fails_closed_on_missing_or_invalid_int8_weight_scale(tmp_path: Path) -> None:
+    """Verify INT8 linear weights without valid companion `*.weight_scale` fail closed with
+    `ValueError` naming the exact key instead of silently casting raw int8 codes to FP16."""
+    from safetensors import safe_open as _safe_open
+
+    base_ckpt = _build_synthetic_h3_vae_checkpoint(
+        tmp_path / "h3_int8_valid.safetensors",
+        mode="int8_convrot",
+        include_encoder=False,
+        patch_size=4,
+    )
+    with _safe_open(str(base_ckpt), framework="pt", device="cpu") as sf:
+        base_meta = dict(sf.metadata() or {})
+        base_tensors = {k: sf.get_tensor(k) for k in sf.keys()}
+
+    # Case 1: Missing scale on a later layer (block 1 ff.w2) -> load_decoder_model_from_checkpoint raises
+    missing_key = "decoder.transformer_blocks.1.ff.w2.weight_scale"
+    sd_missing_later = {k: v for k, v in base_tensors.items() if k != missing_key}
+    ckpt_missing_later = tmp_path / "h3_missing_later_scale.safetensors"
+    save_file(sd_missing_later, str(ckpt_missing_later), metadata=base_meta)
+    with pytest.raises(ValueError, match=missing_key.replace(".", r"\.")):
+        vae_mod.load_decoder_model_from_checkpoint(ckpt_missing_later, device="cpu")
+
+    # Case 2: Missing scale on block 0 to_qkv -> inspect_h3_vae_checkpoint fails immediately
+    blk0_scale = "decoder.transformer_blocks.0.attn.to_qkv.weight_scale"
+    sd_missing_blk0 = {k: v for k, v in base_tensors.items() if k != blk0_scale}
+    ckpt_missing_blk0 = tmp_path / "h3_missing_blk0_scale.safetensors"
+    save_file(sd_missing_blk0, str(ckpt_missing_blk0), metadata=base_meta)
+    with pytest.raises(ValueError, match=blk0_scale.replace(".", r"\.")):
+        vae_mod.inspect_h3_vae_checkpoint(ckpt_missing_blk0)
+
+    # Case 3: Non-finite scale tensor (NaN) -> fails closed naming the exact key
+    nan_scale_key = "decoder.transformer_blocks.1.attn.to_out.weight_scale"
+    sd_nan_scale = dict(base_tensors)
+    bad_scale = base_tensors[nan_scale_key].clone()
+    bad_scale.view(-1)[0] = float("nan")
+    sd_nan_scale[nan_scale_key] = bad_scale
+    ckpt_nan_scale = tmp_path / "h3_nan_scale.safetensors"
+    save_file(sd_nan_scale, str(ckpt_nan_scale), metadata=base_meta)
+    with pytest.raises(ValueError, match=nan_scale_key.replace(".", r"\.")):
+        vae_mod.load_decoder_model_from_checkpoint(ckpt_nan_scale, device="cpu")
+
+
+# =============================================================================
+# Test 11: P1-3 — `ViT3DBlock` Non-Finite Guard (0 Graph Breaks + Outer Boundary Fail-Closed)
+# =============================================================================
+
+def test_p1_3_vit3d_nonfinite_guard_zero_graph_breaks_and_outer_decode_boundary(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify (1) `_BlockStack` compiles with 0 Dynamo graph breaks, (2) eager `ViT3DBlock`
+    logs a throttled warning on non-finite attention output while preserving upstream FP16
+    `torch.nan_to_num` ±Inf clamping, and (3) outer `decode`/`decode_tiled` fails closed on NaN/Inf."""
+    ckpt = _build_synthetic_h3_vae_checkpoint(
+        tmp_path / "h3_nonfinite.safetensors",
+        mode="int8_convrot",
+        include_encoder=False,
+        patch_size=4,
+    )
+    vae = vae_mod.load_h3_int8_convrot_vae(
+        ckpt,
+        compile_backend="eager_int8_slow_optin",
+        device="cpu",
+    )
+    model = vae.first_stage_model
+
+    # 1. Verify 0 graph breaks in TorchDynamo trace of `_BlockStack`
+    stack = vae_mod._BlockStack(model.blocks).eval()
+    h = torch.randn((1, 21, model.dim), dtype=torch.float16)
+    cos, sin = model._build_rope_tensors(1, 4, 4, torch.device("cpu"), torch.float16)
+    with torch.inference_mode():
+        expl = torch._dynamo.explain(stack)(h, cos, sin)
+    assert expl.graph_break_count == 0, f"Unexpected Dynamo graph breaks: {expl.break_reasons}"
+
+    # 2. Eager ViT3DBlock throttled warning on non-finite attention output (+Inf clamped cleanly)
+    blk0 = model.blocks[0]
+    orig_sdpa = blk0._sdpa
+
+    def _inf_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        out = orig_sdpa(q, k, v).contiguous().clone()
+        out.view(-1)[0] = float("inf")
+        return out
+
+    monkeypatch.setattr(blk0, "_sdpa", _inf_sdpa)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="MAINodes.h3_video_vae_int8_convrot"):
+        with torch.inference_mode():
+            for _ in range(5):
+                y_blk = blk0(h, cos, sin)
+                assert torch.isfinite(y_blk).all()
+    assert blk0._nonfinite_attn_events == 5
+    warn_recs = [r for r in caplog.records if "Non-finite attention output" in r.message]
+    assert len(warn_recs) == blk0._nonfinite_attn_warn_limit
+    monkeypatch.setattr(blk0, "_sdpa", orig_sdpa)
+
+    # 3. Outer decode / decode_tiled boundary fails closed on NaN or Inf (never silently clamps Inf!)
+    z_nan = torch.randn((1, 24, 2, 4, 4), dtype=torch.float32)
+    z_nan[0, 0, 0, 0, 0] = float("nan")
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="MAINodes.h3_video_vae_int8_convrot"):
+        with pytest.raises(RuntimeError, match="Non-finite values detected in tiled_decode"):
+            vae.decode_tiled(z_nan)
+    assert any("Non-finite values detected in tiled_decode" in r.message for r in caplog.records)
+
+    # Also catch +Inf injected in proj_out BEFORE `_finalize_pixels` `.clamp_(0.0, 1.0)` could mask it!
+    orig_bias = model.proj_out.bias.detach().clone()
+    try:
+        with torch.no_grad():
+            model.proj_out.bias.fill_(float("inf"))
+        z_ok = torch.randn((1, 24, 2, 4, 4), dtype=torch.float32)
+        with pytest.raises(RuntimeError, match="Non-finite values detected in tiled_decode"):
+            vae.decode(z_ok)
+    finally:
+        with torch.no_grad():
+            model.proj_out.bias.copy_(orig_bias)
+
+
+
 
