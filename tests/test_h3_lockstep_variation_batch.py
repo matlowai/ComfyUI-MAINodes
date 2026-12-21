@@ -1,0 +1,797 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Zero-GPU real-contract CPU fixtures & workflow gates for `h3_lockstep_variation_batch.py`
+and Phase-2 Active-Token FFN Packing (`h3_diff_branch_alpha.py`) (< 2 s on CPU).
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import re
+import sys
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
+for _p in (str(REPO_ROOT), str(FIXTURES_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import h3_alpha_v03_ops as alpha_ops
+import h3_diff_branch_alpha as diff_branch
+import h3_lockstep_variation_batch as lockstep
+import nodes_h3_crystal_lora as crystal_nodes
+from h3_real_contract_fixtures import make_nested_av_latent
+
+ALL_NODE_MAPPINGS: Dict[str, Any] = {
+    **lockstep.NODE_CLASS_MAPPINGS,
+    **diff_branch.NODE_CLASS_MAPPINGS,
+    **crystal_nodes.NODE_CLASS_MAPPINGS,
+}
+
+CONNECTION_TYPES = {
+    "MODEL", "CONDITIONING", "LATENT", "IMAGE", "VAE", "CLIP", "CONTROL_NET",
+    "NOISE", "GUIDER", "SAMPLER", "SIGMAS", "MASK", "AUDIO", "VIDEO",
+    "H3_LORA_STACK", "H3_ATTENTION_COUPLERS", "KVDECK_TEXT_BRICK",
+    "H3_DIFF_BRANCH_CACHE", "H3_VARIATION_STACK",
+}
+
+FORBIDDEN_SUBSTRINGS = (
+    "/mnt/" + "weights",
+    "/mnt/" + "work",
+    "/home/" + "dylan",
+)
+PRIVATE_IP_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"
+)
+
+
+# =============================================================================
+# Real-Contract CPU MiniMax-H3 Multi-Block Model Fixture
+# (Matches exact comfy/ldm/minimax/model.py DiTBlock / Attention / MLP / AdalnProj / FinalLayer!)
+# =============================================================================
+
+class _RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, (x.shape[-1],), weight=self.weight.to(device=x.device, dtype=x.dtype), eps=self.eps)
+
+
+class _SpyLinear(nn.Linear):
+    """Linear spy recording row counts seen in every call (fail-closed anti-bypass!)."""
+
+    def __init__(self, in_f: int, out_f: int, bias: bool = False) -> None:
+        super().__init__(in_f, out_f, bias=bias)
+        self.seen_row_counts: List[int] = []
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        self.seen_row_counts.append(int(input.shape[0]))
+        return super().forward(input)
+
+
+class _ContractH3Attention(nn.Module):
+    def __init__(self, hidden: int, heads: int, head_dim: int, *, use_lambda16: bool = False, seed: int = 1) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = head_dim
+        inner = heads * head_dim
+        if use_lambda16:
+            self.qkv_proj: nn.Module = _make_lambda16_cpu_linear(hidden, inner * 3, seed=seed + 1)
+            self.out_proj: nn.Module = _make_lambda16_cpu_linear(inner, hidden, seed=seed + 2)
+        else:
+            self.qkv_proj = _SpyLinear(hidden, inner * 3, bias=False)
+            self.out_proj = _SpyLinear(inner, hidden, bias=False)
+        self.q_norm = _RMSNorm(head_dim, eps=1e-5)
+        self.k_norm = _RMSNorm(head_dim, eps=1e-5)
+
+    def forward(self, x: torch.Tensor, rope_freqs: Any = None, transformer_options: Dict[str, Any] = {}) -> torch.Tensor:
+        s = int(x.shape[0])
+        inner = self.heads * self.head_dim
+        q, k, v = self.qkv_proj(x).split(inner, dim=-1)
+        q4, k4 = lockstep._apply_qk_norm_and_rope(self, q, k, rope_freqs)
+        v4 = v.reshape(s, self.heads, self.head_dim).transpose(0, 1).unsqueeze(0)
+        out = F.scaled_dot_product_attention(q4, k4, v4).transpose(1, 2).reshape(s, inner)
+        return self.out_proj(out)
+
+
+class _ContractH3MLP(nn.Module):
+    def __init__(self, hidden: int, ffn: int, *, use_lambda16: bool = False, seed: int = 10) -> None:
+        super().__init__()
+        if use_lambda16:
+            self.fc1: nn.Module = _make_lambda16_cpu_linear(hidden, ffn * 2, seed=seed + 1)
+            self.fc2: nn.Module = _make_lambda16_cpu_linear(ffn, hidden, seed=seed + 2)
+        else:
+            self.fc1 = _SpyLinear(hidden, ffn * 2, bias=False)
+            self.fc2 = _SpyLinear(ffn, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.fc1(x)
+        g, v = h.chunk(2, dim=-1)
+        return self.fc2(F.silu(g) * v)
+
+
+class _ContractAdalnProj(nn.Module):
+    def __init__(self, t_dim: int, hidden: int, expand: int, modalities: int) -> None:
+        super().__init__()
+        self.expand = expand
+        self.modalities = modalities
+        self.hidden = hidden
+        self.linear = nn.Linear(t_dim, expand * hidden * modalities, bias=True)
+        with torch.no_grad():
+            self.linear.weight.mul_(0.05)
+            self.linear.bias.zero_()
+
+    def forward(self, t_emb: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        x = self.linear(F.silu(t_emb))
+        x = x.reshape(int(x.shape[0]) * self.modalities, self.expand * self.hidden)
+        return x.chunk(self.expand, dim=-1)
+
+
+class _ContractDiTBlock(nn.Module):
+    def __init__(
+        self,
+        hidden: int,
+        heads: int,
+        head_dim: int,
+        ffn: int,
+        t_dim: int,
+        *,
+        fail_on_call: Optional[int] = None,
+        use_lambda16: bool = False,
+        seed: int = 100,
+    ) -> None:
+        super().__init__()
+        self.norm1 = _RMSNorm(hidden, eps=1e-5)
+        self.norm2 = _RMSNorm(hidden, eps=1e-5)
+        self.attn = _ContractH3Attention(hidden, heads, head_dim, use_lambda16=use_lambda16, seed=seed)
+        self.mlp = _ContractH3MLP(hidden, ffn, use_lambda16=use_lambda16, seed=seed + 20)
+        self.adaln_proj = _ContractAdalnProj(t_dim, hidden, 6, 3)
+        self._fail_on_call = fail_on_call
+        self._calls = 0
+
+    def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+        self._calls += 1
+        if self._fail_on_call is not None and self._calls >= self._fail_on_call:
+            raise RuntimeError("injected_block_failure")
+        attn_fn = self.attn if attention is None else attention
+        s1, sc1, g1, s2, sc2, g2 = self.adaln_proj(t_emb)
+        h = lockstep._mod_scale_shift(self.norm1(x), s1, sc1, mod_segments)
+        x = lockstep._mod_gate(x, g1, attn_fn(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
+        h = lockstep._mod_scale_shift(self.norm2(x), s2, sc2, mod_segments)
+        return lockstep._mod_gate(x, g2, self.mlp(h), mod_segments)
+
+
+class _ContractFinalLayer(nn.Module):
+    def __init__(self, hidden: int, t_dim: int, video_dim: int, audio_dim: int) -> None:
+        super().__init__()
+        self.video_dim = video_dim
+        self.pdd_steps = 1
+        self.norm = _RMSNorm(hidden, eps=1e-5)
+        self.adaln_proj = _ContractAdalnProj(t_dim, hidden, 2, 1)
+        self.video_out = nn.Linear(hidden, video_dim, bias=True)
+        self.audio_out = nn.Linear(hidden, audio_dim, bias=True)
+
+    def forward(self, x, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids):
+        shift, scale = self.adaln_proj(t_emb)
+        va, vb, vr = video_seg
+        hv = (self.norm(x[va:vb]) * (1.0 + scale[vr]) + shift[vr]).to(torch.float32)
+        out = [self.video_out(hv)]
+        if audio_seg is not None:
+            aa, ab, ar = audio_seg
+            ha = (self.norm(x[aa:ab]) * (1.0 + scale[ar]) + shift[ar]).to(torch.float32)
+            out.append(self.audio_out(ha))
+        return out
+
+
+class _ContractMiniMaxH3Model(nn.Module):
+    """Exact mirror of `comfy.ldm.minimax.model.MiniMaxH3Model` on lightweight CPU dimensions."""
+
+    def __init__(
+        self,
+        *,
+        num_layers: int = 3,
+        hidden_size: int = 32,
+        heads: int = 4,
+        head_dim: int = 8,
+        ffn_hidden_size: int = 64,
+        latents_dim: int = 4,
+        audio_latents_dim: int = 32,
+        text_dim: int = 32,
+        t_dim: int = 16,
+        use_lambda16: bool = False,
+        fail_block_idx: Optional[int] = None,
+        seed: int = 77,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.dtype = torch.float32
+        self.hidden_size = hidden_size
+        self.patch_size = (1, 2, 2)
+        self.latents_dim = latents_dim
+        self.audio_latents_dim = audio_latents_dim
+        self.sigma_shift_video = 12.0
+        self.sigma_shift_audio = 3.0
+
+        video_patch_dim = latents_dim * 4
+        self.video_patch_proj = nn.Linear(video_patch_dim, hidden_size, bias=True)
+        self.audio_patch_proj = nn.Linear(audio_latents_dim, hidden_size, bias=True)
+        self.condition_proj = nn.Linear(text_dim, hidden_size, bias=True)
+        self.time_proj = nn.Linear(1, t_dim, bias=True)
+        self.rope = nn.Module()
+        # Partial rotary: 3 axes * (head_dim // 4) -> rot_dim = 6 for head_dim=8 (or 192 for head_dim=64)
+        inv_len = max(1, (head_dim // 2) // 3)
+        self.rope.register_buffer("inv_freq", torch.linspace(1.0, 0.01, inv_len, dtype=torch.float32))
+
+        self.blocks = nn.ModuleList([
+            _ContractDiTBlock(
+                hidden_size, heads, head_dim, ffn_hidden_size, t_dim,
+                use_lambda16=use_lambda16, seed=seed + 100 * (i + 1),
+            )
+            for i in range(num_layers)
+        ])
+        self.final_layer = _ContractFinalLayer(hidden_size, t_dim, video_patch_dim, audio_latents_dim)
+        self._fail_block_idx = fail_block_idx
+        if fail_block_idx is not None:
+            orig_attn = self.blocks[fail_block_idx].attn.forward
+
+            def _exploding_attn(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("injected_mid_block_exception")
+
+            # Attach hook on qkv_proj so it fires EVEN inside lockstep hooked attn!
+            self.blocks[fail_block_idx].attn.qkv_proj.register_forward_pre_hook(
+                lambda _m, _inp: (_ for _ in ()).throw(RuntimeError("injected_mid_block_exception"))
+            )
+            _ = orig_attn
+
+    def preprocess_text_embeds(self, text_states: torch.Tensor) -> torch.Tensor:
+        if int(text_states.shape[-1]) == self.hidden_size:
+            return text_states
+        return self.condition_proj(text_states)
+
+    def rope_freqs(self, position_ids: torch.Tensor, device: torch.device) -> torch.Tensor:
+        pos = position_ids.to(device=device, dtype=torch.float32)
+        inv = self.rope.inv_freq.to(device=device)
+        per_axis = pos.unsqueeze(-1) * inv.view(1, 1, -1)
+        t_f, h_f, w_f = per_axis.unbind(dim=1)
+        half = torch.cat((t_f, h_f, w_f), dim=-1)
+        return torch.cat((half, half), dim=-1)
+
+    def _embed_and_pack(self, video_x, audio_x, context, layout, payload, transformer_options):
+        b, c, t, h, w = video_x.shape
+        pt, ph, pw = self.patch_size
+        vr = video_x.reshape(b, c, t // pt, pt, h // ph, ph, w // pw, pw)
+        vr = torch.einsum("nctrhpwq->nthwcrpq", vr).reshape(-1, c * pt * ph * pw)
+        vid_emb = self.video_patch_proj(vr.to(torch.float32)).to(context.dtype)
+        aud_emb = None
+        if audio_x is not None:
+            ar = audio_x[0].permute(1, 2, 0).reshape(-1, audio_x.shape[1])
+            aud_emb = self.audio_patch_proj(ar.to(torch.float32)).to(context.dtype)
+        txt = context[0]
+        out = torch.empty((layout.seq_len, self.hidden_size), device=video_x.device, dtype=context.dtype)
+        voff = aoff = 0
+        for a, b_end, kind in layout.segments:
+            n = b_end - a
+            if kind == "text":
+                out[a:b_end] = txt
+            elif kind == "video":
+                out[a:b_end] = vid_emb[voff : voff + n]
+                voff += n
+            else:
+                assert aud_emb is not None
+                out[a:b_end] = aud_emb[aoff : aoff + n]
+                aoff += n
+        return out
+
+    def _time_embedding(self, unique_t, device, dtype):
+        tv = torch.tensor(unique_t, dtype=torch.float32, device=device).unsqueeze(-1)
+        return self.time_proj(tv).to(dtype)
+
+    def forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
+        vid, aud = x[0], x[1]
+        orig_t, orig_h, orig_w = vid.shape[2], vid.shape[3], vid.shape[4]
+        vid_pad = lockstep._pad_to_patch_size(vid, self.patch_size)
+        lt, lh, lw = vid_pad.shape[2], vid_pad.shape[3], vid_pad.shape[4]
+        at = aud.shape[-1]
+        payload = minimax_payload or {}
+        layout = lockstep._build_layout_for_dm(self, context.shape[1], lt, lh, lw, at, payload)
+        sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
+        t_v = float(1.0 - sigma_v.item())
+        t_a = float(1.0 - lockstep._time_shift_sigma(sigma_v, self.sigma_shift_video, self.sigma_shift_audio).item())
+        seg_t = {"text": t_v, "video": t_v, "audio": t_a}
+        unique_t = sorted({t_v, t_a})
+        t_row = {tv: i for i, tv in enumerate(unique_t)}
+        mod_segs = lockstep._build_mod_segments(layout, t_row, seg_t, None)
+        h = self._embed_and_pack(vid_pad, aud, context, layout, payload, transformer_options)
+        t_emb = self._time_embedding(unique_t, vid.device, context.dtype)
+        rf = lockstep._rope_rotation_table(self.rope_freqs(layout.position_ids, vid.device), h.dtype)
+        for blk in self.blocks:
+            h = blk(h, t_emb, mod_segs, rf, transformer_options=transformer_options)
+        va, vb, _ = next(s for s in layout.segments if s[2] == "video")
+        aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
+        v_r, a_r = self.final_layer(h, t_emb, (va, vb, t_row[t_v]), (aa, ab, t_row[t_a]), sigma_v, None, None)
+        v_out = lockstep._unpatchify_video(v_r, lt, lh // 2, lw // 2, self.latents_dim, self.patch_size)[:, :, :orig_t, :orig_h, :orig_w]
+        a_out = lockstep._unpack_audio(a_r)
+        return [-v_out.to(vid.dtype), -a_out.to(aud.dtype)]
+
+
+class _ContractModelPatcher:
+    def __init__(self, dm: _ContractMiniMaxH3Model) -> None:
+        self.diffusion_model = dm
+        self.model = SimpleNamespace(
+            diffusion_model=dm,
+            model_sampling=SimpleNamespace(shift=12.0, audio_shift=3.0, audio_scale=4.0),
+            latent_shapes=None,
+            get_dtype_inference=lambda: dm.dtype,
+            audio_scale=lambda: 4.0,
+        )
+        self.load_device = torch.device("cpu")
+        self.model_options: Dict[str, Any] = {}
+
+    def get_model_object(self, name: str) -> Any:
+        return getattr(self.model, name)
+
+
+def _make_lambda16_cpu_linear(in_f: int, out_f: int, *, seed: int = 1) -> alpha_ops.AlphaV03CrystalLinear:
+    """Create a real `AlphaV03CrystalLinear` (`crystal_kind='lambda16'`, `w4a8` tier) on CPU."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    n_groups = in_f // 256
+    bits = 36
+    tbl = alpha_ops.get_bw16_subblock4x4_tables(bits)
+    codes = torch.randint(0, min(tbl.total_points, 1 << 20), (out_f, n_groups * 16), generator=gen, dtype=torch.int64)
+    packed = alpha_ops.pack_bw16_codes(codes, bits=bits).contiguous()
+    scales_raw = torch.rand((out_f, n_groups), generator=gen, dtype=torch.float32) * 0.02 + 0.005
+    alpha_w = max(float(scales_raw.amax().item()) / 128.0, 1e-6)
+    w_scale = (scales_raw / alpha_w).clamp(max=448.0).to(torch.float8_e4m3fn).contiguous()
+
+    lin = alpha_ops.AlphaV03CrystalLinear(
+        in_f,
+        out_f,
+        bias=False,
+        compute_dtype=torch.float32,
+        runtime_mode="balanced_w4a8_early_sigma",
+        bits=bits,
+        use_triton_if_available=False,
+    )
+    lin.load_lambda16_tensors(packed, w_scale, alpha_w)
+    return lin
+
+
+def _make_cond(text_len: int, hidden: int, seed: int, scale: float = 1.0) -> List[List[Any]]:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    t = torch.randn((1, text_len, hidden), generator=gen, dtype=torch.float32) * scale
+    return [[t, {}]]
+
+
+# =============================================================================
+# 1. Core Lockstep K=1 and K=4 Tests (Real NestedTensor AV, 0.0 BG/Audio/Bleed)
+# =============================================================================
+
+@pytest.mark.parametrize("prefer_comfy", [False, True])
+@pytest.mark.parametrize("k_vars", [1, 4])
+def test_lockstep_k1_and_k4_nested_av_exact_zero_bg_audio_and_anti_bypass(
+    prefer_comfy: bool, k_vars: int
+) -> None:
+    dm = _ContractMiniMaxH3Model(num_layers=3, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=101)
+    mp = _ContractModelPatcher(dm)
+
+    # Real MiniMax-H3 NestedTensor AV latent: 5D video (1, 4, 2, 12, 16) + 4D stereo audio (1, 32, 2, 16)
+    nt = make_nested_av_latent(
+        batch=1, vid_channels=4, lt=2, lh=12, lw=16, aud_channels=32, aud_stereo=2, aud_len=16,
+        seed=55, prefer_comfy=prefer_comfy,
+    )
+    assert torch.is_tensor(nt) is False
+    assert not hasattr(nt, "detach")
+
+    # Distinct prompt lengths per variation (L_base=6, L_v1=8, L_v2=5, L_v3=9, L_v4=7) -> tests variable text_len!
+    pos_base = _make_cond(6, 32, seed=1, scale=1.0)
+    var_conds = [
+        _make_cond(8, 32, seed=11, scale=2.5),
+        _make_cond(5, 32, seed=22, scale=2.5),
+        _make_cond(9, 32, seed=33, scale=2.5),
+        _make_cond(7, 32, seed=44, scale=2.5),
+    ]
+
+    # Small spatial ROI mask (~8.3% on 6x8 patch grid -> ~33.3% with 1-hop halo, well below 0.60!)
+    roi_mask = torch.zeros((96, 128), dtype=torch.float32)
+    roi_mask[32:64, 48:80] = 1.0
+
+    sigmas = torch.linspace(1.0, 0.0, steps=5, dtype=torch.float32)  # 4 steps: fork at step 1 -> 3 lockstep steps
+    stack_node = lockstep.MAINodes_H3VariationPromptStack()
+    stack_kwargs: Dict[str, Any] = {
+        "var1_label": "Royal", "var1_strength": 1.5,
+        "var2_label": "Crystal", "var2_strength": 1.5,
+        "var3_label": "Explorer", "var3_strength": 1.5,
+        "var4_label": "Cosmic", "var4_strength": 1.5,
+    }
+    for i in range(k_vars):
+        stack_kwargs[f"positive_var_{i + 1}"] = var_conds[i]
+    var_stack, stack_json = stack_node.build_stack(**stack_kwargs)
+    assert json.loads(stack_json)["count"] == k_vars
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    b_out, v1, v2, v3, v4, tel_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=242731,
+        fork_step=1,
+        step_stride=1,
+        halo_hops=1,
+        dense_fallback_threshold=0.60,
+        reuse_lambda16_w_i8=True,
+        use_spark_kv_compress=False,
+        lock_audio_to_base=True,
+        variation_strength=1.0,
+        roi_mask=roi_mask,
+        variation_stack=var_stack,
+    )
+    tel = json.loads(tel_s)
+
+    # 1. Fail-closed Anti-Bypass checks!
+    assert tel["num_variations"] == k_vars
+    assert tel["lockstep_steps"] == 3
+    assert tel["dense_fallback_triggered"] is False
+    assert tel["ffn_packed_calls"] == 3 * 3 * k_vars  # 3 steps * 3 blocks * K variations
+    assert tel["ffn_packed_tokens_saved"] > 0
+    assert tel["sparse_roi_calls"] == 3 * 3 * k_vars
+    # Verify real SpyLinear inside blocks[0].mlp.fc1 actually received strictly fewer rows than K*S_total!
+    s_full_base = 6 + 32 + 2 * 6 * 8  # text(6) + audio(16*2=32) + video(96) = 134
+    fc1_rows = dm.blocks[0].mlp.fc1.seen_row_counts
+    assert any(r < k_vars * s_full_base and r != s_full_base for r in fc1_rows), (
+        f"Expected packed active rows in mlp.fc1, observed {fc1_rows}"
+    )
+
+    # 2. 1-block transient KV cache MUST NEVER accumulate across blocks!
+    assert tel["max_live_kv_blocks"] == 1
+    assert tel["live_kv_blocks_after"] == 0
+    assert tel["kv_blocks_freed"] == 3 * 3  # 3 lockstep steps * 3 blocks
+    assert tel["blocks_restored"] is True
+
+    # 3. Exact 0.0 outside-ROI background drift & exact 0.0 4D stereo audio drift!
+    assert tel["outside_bg_max_abs_err"] == 0.0
+    assert tel["audio_max_abs_err"] == 0.0
+
+    zb_v, zb_a = b_out["samples"].unbind()
+    assert tuple(zb_v.shape) == (1, 4, 2, 12, 16)
+    assert tuple(zb_a.shape) == (1, 32, 2, 16)
+
+    outs = [v1, v2, v3, v4]
+    for i in range(k_vars):
+        zv, za = outs[i]["samples"].unbind()
+        assert float((za - zb_a).abs().max().item()) == 0.0
+        assert float((zv[:, :, :, 0, 0] - zb_v[:, :, :, 0, 0]).abs().max().item()) == 0.0
+        assert float((zv[:, :, :, -1, -1] - zb_v[:, :, :, -1, -1]).abs().max().item()) == 0.0
+        assert tel["variation_roi_mean_abs_diff"][i] > 1e-4, "Variation must diverge inside ROI!"
+    # Unused variation slots cleanly return Base latent
+    for i in range(k_vars, 4):
+        assert outs[i] is b_out
+
+
+def test_exact_zero_cross_variation_bleed_k4() -> None:
+    """Perturbing Variation 2's prompt aggressively MUST leave Variations 1, 3, 4 bit-exact 0.0 unchanged!"""
+    dm = _ContractMiniMaxH3Model(num_layers=2, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=202)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=2, lh=8, lw=12, aud_len=12, seed=99, prefer_comfy=False)
+    sigmas = torch.linspace(1.0, 0.0, steps=4, dtype=torch.float32)
+    roi_mask = torch.zeros((8, 12), dtype=torch.float32)
+    roi_mask[2:6, 4:8] = 1.0
+
+    pos_base = _make_cond(6, 32, seed=10)
+    v1_c = _make_cond(7, 32, seed=11)
+    v2_c_a = _make_cond(6, 32, seed=12, scale=1.0)
+    v2_c_b = [[v2_c_a[0][0] * -9.0 + 7.5, {}]]  # Massive perturbation ONLY on Variation 2!
+    v3_c = _make_cond(8, 32, seed=13)
+    v4_c = _make_cond(5, 32, seed=14)
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    res_a = sampler.sample_batch(
+        model=mp, positive_base=pos_base, latent_image={"samples": nt}, sigmas=sigmas,
+        seed=7, fork_step=1, halo_hops=1, roi_mask=roi_mask,
+        positive_var_1=v1_c, positive_var_2=v2_c_a, positive_var_3=v3_c, positive_var_4=v4_c,
+    )
+    res_b = sampler.sample_batch(
+        model=mp, positive_base=pos_base, latent_image={"samples": nt}, sigmas=sigmas,
+        seed=7, fork_step=1, halo_hops=1, roi_mask=roi_mask,
+        positive_var_1=v1_c, positive_var_2=v2_c_b, positive_var_3=v3_c, positive_var_4=v4_c,
+    )
+
+    # Variation 2 MUST strongly change inside ROI
+    v2a_vid = res_a[2]["samples"].unbind()[0]
+    v2b_vid = res_b[2]["samples"].unbind()[0]
+    assert float((v2b_vid - v2a_vid).abs().max().item()) > 1e-3
+
+    # Base, Var 1, Var 3, Var 4 MUST have EXACT 0.0 cross-variation bleed!
+    for idx in (0, 1, 3, 4):
+        va_vid, va_aud = res_a[idx]["samples"].unbind()
+        vb_vid, vb_aud = res_b[idx]["samples"].unbind()
+        assert float((vb_vid - va_vid).abs().max().item()) == 0.0, f"Cross-variation bleed on slot {idx}!"
+        assert float((vb_aud - va_aud).abs().max().item()) == 0.0
+
+
+def test_lambda16_design_b_w_i8_reuse_bit_exact_and_zero_leak() -> None:
+    """Real `AlphaV03CrystalLinear` (`Λ16 W4A8`) Design B 1-block `w_i8` reuse:
+    `w_i8_reuses > 0`, bit-exact `0.0` vs `reuse_lambda16_w_i8=False`, and `0 B` cache retained after block exit!"""
+    # Use 256 hidden dim (1 Λ16 group) so real `AlphaV03CrystalLinear` W4A8 path runs on CPU!
+    dm = _ContractMiniMaxH3Model(
+        num_layers=1, hidden_size=256, heads=4, head_dim=64, ffn_hidden_size=256,
+        latents_dim=4, audio_latents_dim=32, text_dim=256, t_dim=16, use_lambda16=True, seed=329,
+    )
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=2, lh=6, lw=8, aud_len=8, seed=329, prefer_comfy=False)
+    sigmas = torch.linspace(1.0, 0.0, steps=3, dtype=torch.float32)
+    roi_mask = torch.zeros((6, 8), dtype=torch.float32)
+    roi_mask[2:4, 2:5] = 1.0
+
+    pos_base = _make_cond(4, 256, seed=1)
+    v1_c = _make_cond(5, 256, seed=2, scale=2.0)
+    v2_c = _make_cond(4, 256, seed=3, scale=2.0)
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    res_reuse = sampler.sample_batch(
+        model=mp, positive_base=pos_base, latent_image={"samples": nt}, sigmas=sigmas,
+        seed=123, fork_step=0, halo_hops=0, reuse_lambda16_w_i8=True, roi_mask=roi_mask,
+        positive_var_1=v1_c, positive_var_2=v2_c,
+    )
+    res_noreuse = sampler.sample_batch(
+        model=mp, positive_base=pos_base, latent_image={"samples": nt}, sigmas=sigmas,
+        seed=123, fork_step=0, halo_hops=0, reuse_lambda16_w_i8=False, roi_mask=roi_mask,
+        positive_var_1=v1_c, positive_var_2=v2_c,
+    )
+    tel_r = json.loads(res_reuse[5])
+    tel_nr = json.loads(res_noreuse[5])
+
+    # 2 steps * 1 block * 4 linears (qkv, out, fc1, fc2) = 8 w_i8 reuse hits!
+    assert tel_r["w_i8_reuses"] == 8
+    assert tel_nr["w_i8_reuses"] == 0
+
+    # Bit-exact 0.0 equivalence between Design B reuse and Design A re-dequant!
+    for slot in (0, 1, 2):
+        va, aa = res_reuse[slot]["samples"].unbind()
+        vb, ab = res_noreuse[slot]["samples"].unbind()
+        assert float((va - vb).abs().max().item()) == 0.0
+        assert float((aa - ab).abs().max().item()) == 0.0
+
+    # Zero dangling w_i8 cache bytes after exit!
+    for blk in dm.blocks:
+        for lin in (blk.attn.qkv_proj, blk.attn.out_proj, blk.mlp.fc1, blk.mlp.fc2):
+            assert lin._lockstep_w_i8_enabled is False
+            assert lin._lockstep_w_i8_cache is None
+
+
+def test_finally_restores_all_patched_block_forwards_on_exception() -> None:
+    """Injecting an exception mid-block MUST still restore every `block.attn.forward` & `block.mlp.forward`!"""
+    dm = _ContractMiniMaxH3Model(num_layers=3, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, fail_block_idx=1)
+    mp = _ContractModelPatcher(dm)
+    orig_attn_fwds = [blk.attn.forward for blk in dm.blocks]
+    orig_mlp_fwds = [blk.mlp.forward for blk in dm.blocks]
+    orig_blk_fwds = [blk.forward for blk in dm.blocks]
+
+    nt = make_nested_av_latent(lt=2, lh=6, lw=8, aud_len=8, seed=17, prefer_comfy=False)
+    sigmas = torch.linspace(1.0, 0.0, steps=3, dtype=torch.float32)
+    roi_mask = torch.zeros((6, 8), dtype=torch.float32)
+    roi_mask[1:3, 2:4] = 1.0
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    with pytest.raises(RuntimeError, match="injected_mid_block_exception"):
+        sampler.sample_batch(
+            model=mp,
+            positive_base=_make_cond(4, 32, seed=1),
+            latent_image={"samples": nt},
+            sigmas=sigmas,
+            seed=1,
+            fork_step=0,
+            roi_mask=roi_mask,
+            positive_var_1=_make_cond(4, 32, seed=2),
+        )
+
+    for bi, blk in enumerate(dm.blocks):
+        assert blk.forward == orig_blk_fwds[bi], f"block[{bi}].forward was not restored!"
+        assert blk.attn.forward == orig_attn_fwds[bi], f"block[{bi}].attn.forward was not restored!"
+        assert blk.mlp.forward == orig_mlp_fwds[bi], f"block[{bi}].mlp.forward was not restored!"
+
+
+def test_dense_fallback_step_stride_auto_mask_spark_and_cfg() -> None:
+    """Verify dense fallback (> 0.60), step_stride=2, auto_mask_box, Spark-25% SDPA, and CFG > 1.0."""
+    dm = _ContractMiniMaxH3Model(num_layers=2, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=505)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=2, lh=8, lw=12, aud_len=8, seed=505, prefer_comfy=False)
+    sigmas = torch.linspace(1.0, 0.0, steps=6, dtype=torch.float32)  # 5 steps
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    # 1) Dense fallback when full-frame mask (100% > 0.60)
+    full_mask = torch.ones((8, 12), dtype=torch.float32)
+    res_dense = sampler.sample_batch(
+        model=mp, positive_base=_make_cond(5, 32, seed=1), latent_image={"samples": nt},
+        sigmas=sigmas, seed=9, fork_step=2, step_stride=1, roi_mask=full_mask,
+        positive_var_1=_make_cond(5, 32, seed=2, scale=2.0),
+    )
+    tel_d = json.loads(res_dense[5])
+    assert tel_d["dense_fallback_triggered"] is True
+    assert tel_d["dense_variation_calls"] == 3 * 2  # 3 post-fork steps * 2 blocks
+    assert tel_d["sparse_roi_calls"] == 0
+
+    # 2) Auto-mask box fallback + step_stride=2 + Spark-25% + CFG=2.0
+    res_stride = sampler.sample_batch(
+        model=mp, positive_base=_make_cond(5, 32, seed=1), latent_image={"samples": nt},
+        sigmas=sigmas, seed=9, fork_step=1, step_stride=2, halo_hops=0,
+        use_spark_kv_compress=True, auto_mask_box="0.25,0.25,0.75,0.75",
+        roi_mask=None, positive_var_1=_make_cond(6, 32, seed=2, scale=2.0),
+        negative=_make_cond(5, 32, seed=3), cfg=2.0,
+    )
+    tel_s = json.loads(res_stride[5])
+    assert tel_s["used_auto_mask_box"] is True
+    assert tel_s["strided_skip_steps"] >= 1
+    assert tel_s["sparse_roi_calls"] > 0
+    assert tel_s["ffn_packed_calls"] > 0
+    assert tel_s["outside_bg_max_abs_err"] == 0.0
+    assert tel_s["audio_max_abs_err"] == 0.0
+
+
+def test_diff_branch_phase2_packed_mlp_and_widget_order_preserved() -> None:
+    """Verify `h3_diff_branch_alpha.packed_active_token_mlp` exactness & `MAINodes_H3DiffBranchCache` widget stability."""
+    mlp = _ContractH3MLP(hidden=32, ffn=64)
+    torch.manual_seed(246)
+    h_base = torch.randn((100, 32), dtype=torch.float32)
+    y_base = mlp(h_base)
+    act_idx = torch.arange(10, 30, dtype=torch.long)  # 20% active
+    h_var = h_base.clone()
+    h_var[act_idx] += 0.5
+
+    stats: Dict[str, Any] = {}
+    y_packed, used = diff_branch.packed_active_token_mlp(mlp, h_var, act_idx, y_base=y_base, stats=stats)
+    assert used is True
+    assert stats["ffn_packed_calls"] == 1
+    assert stats["ffn_packed_tokens_saved"] == 80
+    # Outside active indices -> exact 0.0 vs y_base; inside active indices -> exact match vs dense mlp(h_var)!
+    y_dense = mlp(h_var)
+    inact = torch.ones(100, dtype=torch.bool)
+    inact[act_idx] = False
+    assert float((y_packed[inact] - y_base[inact]).abs().max().item()) == 0.0
+    assert torch.allclose(y_packed[act_idx], y_dense[act_idx], atol=1e-6)
+
+    # Dense fallback above 0.60
+    big_idx = torch.arange(0, 75, dtype=torch.long)
+    _, used_big = diff_branch.packed_active_token_mlp(mlp, h_var, big_idx, y_base=y_base, dense_fallback_threshold=0.60)
+    assert used_big is False
+
+    # MAINodes_H3DiffBranchCache INPUT_TYPES exact widget order unchanged!
+    it = diff_branch.MAINodes_H3DiffBranchCache.INPUT_TYPES()
+    assert list(it["required"].keys()) == [
+        "model", "mode", "enabled", "stride", "warmup_steps", "tail_steps",
+        "delta_ema", "fork_step", "offload_to_cpu", "total_steps_hint",
+    ]
+    assert list(it["optional"].keys()) == ["base_cache", "active_mask"]
+
+
+# =============================================================================
+# 2. Penguin Story Web UI + API Workflow Schema, Layout & Hygiene Gate
+# =============================================================================
+
+def test_penguin_story_workflows_pretty_layout_registration_and_hygiene() -> None:
+    gui_path = REPO_ROOT / "examples" / "h3_penguin_story_fast_variations_batch.json"
+    api_path = REPO_ROOT / "examples" / "h3_penguin_story_fast_variations_batch_api.json"
+    assert gui_path.is_file(), f"Missing Web UI workflow {gui_path}"
+    assert api_path.is_file(), f"Missing API workflow {api_path}"
+
+    # 1. Privacy / hygiene gate: ZERO private paths or private IPs in any new code, test, or workflow JSON!
+    for p in (
+        gui_path,
+        api_path,
+        REPO_ROOT / "h3_lockstep_variation_batch.py",
+        REPO_ROOT / "h3_diff_branch_alpha.py",
+    ):
+        txt = p.read_text(encoding="utf-8")
+        for bad in FORBIDDEN_SUBSTRINGS:
+            assert bad not in txt, f"Forbidden private path {bad!r} in {p.name}"
+        assert PRIVATE_IP_RE.search(txt) is None, f"Private IP found in {p.name}"
+
+    gui = json.loads(gui_path.read_text(encoding="utf-8"))
+    api = json.loads(api_path.read_text(encoding="utf-8"))
+
+    # 2. API workflow validation: all MAINodes_* registered, valid keys, zero dangling links
+    valid_api_ids = set(api.keys())
+    found_sampler_api = False
+    found_stack_api = False
+    for nid, node in api.items():
+        ct = node["class_type"]
+        inps = node.get("inputs", {})
+        if ct == "MAINodes_H3LockstepVariationBatchSampler":
+            found_sampler_api = True
+            assert inps["fork_step"] == 6
+            assert inps["reuse_lambda16_w_i8"] is True
+            assert inps["lock_audio_to_base"] is True
+        if ct == "MAINodes_H3VariationPromptStack":
+            found_stack_api = True
+        if ct.startswith("MAINodes_"):
+            assert ct in ALL_NODE_MAPPINGS, f"Unregistered node {ct} in {api_path.name}"
+            it = ALL_NODE_MAPPINGS[ct].INPUT_TYPES()
+            allowed_keys = set((it.get("required") or {}).keys()) | set((it.get("optional") or {}).keys())
+            req_keys = set((it.get("required") or {}).keys())
+            assert req_keys.issubset(set(inps.keys())), f"{ct} missing required API keys: {req_keys - set(inps.keys())}"
+            extra_keys = set(inps.keys()) - allowed_keys
+            assert not extra_keys, f"{ct} has unknown API keys: {extra_keys}"
+        for k, v in inps.items():
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
+                assert v[0] in valid_api_ids, f"Dangling API link {nid}.{k} -> {v[0]}"
+    assert found_sampler_api and found_stack_api
+
+    # 3. Web UI workflow validation: 4 color-coded groups, >= 2 Note cards, valid links & exact widget counts
+    gui_nodes = gui["nodes"]
+    gui_by_id = {n["id"]: n for n in gui_nodes}
+    assert len(gui["groups"]) == 4
+    assert [g["title"] for g in gui["groups"]] == [
+        "1. Model & VAEs",
+        "2. Base Penguin Story + 3 Variation Prompts",
+        "3. ROI Mask & Lockstep Variation Batch",
+        "4. Decode & Save 4-Way Penguin Story",
+    ]
+    assert sum(1 for n in gui_nodes if n["type"] == "Note") >= 3
+
+    for lid, sid, sslot, did, dslot, _lt in gui["links"]:
+        assert sid in gui_by_id and did in gui_by_id, f"Dangling Web UI link {lid}"
+        assert 0 <= sslot < len(gui_by_id[sid]["outputs"])
+        assert 0 <= dslot < len(gui_by_id[did]["inputs"])
+        assert lid in gui_by_id[sid]["outputs"][sslot]["links"]
+        assert gui_by_id[did]["inputs"][dslot]["link"] == lid
+
+    for n in gui_nodes:
+        ct = n["type"]
+        if ct.startswith("MAINodes_"):
+            assert ct in ALL_NODE_MAPPINGS, f"Unregistered Web UI node {ct}"
+            it = ALL_NODE_MAPPINGS[ct].INPUT_TYPES()
+            expected_widgets = []
+            for sec in ("required", "optional"):
+                for k, spec in (it.get(sec) or {}).items():
+                    cfg = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+                    if cfg.get("forceInput"):
+                        continue
+                    if not (isinstance(spec[0], str) and spec[0] in CONNECTION_TYPES):
+                        expected_widgets.append(k)
+            assert len(n.get("widgets_values", [])) == len(expected_widgets), (
+                f"{ct} widget count mismatch: {len(n.get('widgets_values', []))} != {len(expected_widgets)}"
+            )
+
+    # 4. Pretty layout gate: 0 node overlaps, >= 40px margins, 0 group overlaps, all nodes inside groups!
+    min_margin = 1e9
+    for i in range(len(gui_nodes)):
+        a = gui_nodes[i]
+        ax1, ay1 = a["pos"]
+        ax2, ay2 = ax1 + a["size"][0], ay1 + a["size"][1]
+        for j in range(i + 1, len(gui_nodes)):
+            b = gui_nodes[j]
+            bx1, by1 = b["pos"]
+            bx2, by2 = bx1 + b["size"][0], by1 + b["size"][1]
+            assert not (ax1 < bx2 and ax2 > bx1 and ay1 < by2 and ay2 > by1), (
+                f"UI node overlap: {a['id']} ({a['title']}) vs {b['id']} ({b['title']})"
+            )
+            dx = max(0, max(bx1 - ax2, ax1 - bx2))
+            dy = max(0, max(by1 - ay2, ay1 - by2))
+            min_margin = min(min_margin, max(dx, dy))
+    assert min_margin >= 40, f"Minimum spacing margin too tight: {min_margin}px < 40px"
+
+    groups = gui["groups"]
+    for i in range(len(groups)):
+        gx1, gy1, gw1, gh1 = groups[i]["bounding"]
+        for j in range(i + 1, len(groups)):
+            gx2, gy2, gw2, gh2 = groups[j]["bounding"]
+            assert not (gx1 < gx2 + gw2 and gx1 + gw1 > gx2 and gy1 < gy2 + gh2 and gy1 + gh1 > gy2), (
+                f"Group overlap: {groups[i]['title']} vs {groups[j]['title']}"
+            )
+    for n in gui_nodes:
+        nx1, ny1 = n["pos"]
+        nx2, ny2 = nx1 + n["size"][0], ny1 + n["size"][1]
+        assert any(
+            gx <= nx1 and gy + 45 <= ny1 and nx2 <= gx + gw and ny2 <= gy + gh
+            for gx, gy, gw, gh in (g["bounding"] for g in groups)
+        ), f"Node {n['id']} ({n['title']}) is not cleanly contained inside any group box"

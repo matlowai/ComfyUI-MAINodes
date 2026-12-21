@@ -17,6 +17,7 @@ import threading
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
+import torch.nn.functional as F
 
 try:
     from .brick_dials_ops import adapt_spatial_temporal_mask_to_video_tokens
@@ -26,6 +27,7 @@ except ImportError:  # pragma: no cover - direct test import
 CATEGORY_DIFF_BRANCH: str = "MAINodes/KVDeck Text Bricks"
 DIFF_BRANCH_CACHE_SOCKET: str = "H3_DIFF_BRANCH_CACHE"
 DIFF_BRANCH_MODES: Tuple[str, ...] = ("bypass", "record_base", "replay_diff_branch")
+DEFAULT_FFN_PACK_DENSE_THRESHOLD: float = 0.60
 
 
 def _canonical_branch_kind(cond_or_uncond: Any) -> str:
@@ -98,6 +100,102 @@ def _shapes_match(a: Any, b: Any) -> bool:
     return pa is not None and pb is not None and len(pa) == len(pb) and all(x.shape == y.shape for x, y in zip(pa, pb))
 
 
+def dilate_mask_3d_spatial(mask_thw: torch.Tensor, hops: int = 1) -> torch.Tensor:
+    """Dilate a 3D `(T, H, W)` boolean mask by `hops` spatial 3x3 max-pool iterations."""
+    if mask_thw.ndim != 3:
+        raise ValueError(f"Expected 3D (T, H, W) mask, got shape {tuple(mask_thw.shape)}")
+    cur = mask_thw.bool()
+    n_hops = max(0, int(hops))
+    if n_hops == 0 or not bool(cur.any().item()):
+        return cur
+    x = cur.unsqueeze(1).to(dtype=torch.float32)
+    for _ in range(n_hops):
+        x = F.max_pool2d(x, kernel_size=3, stride=1, padding=1)
+    return (x.squeeze(1) > 0.5).to(dtype=torch.bool)
+
+
+def compute_active_video_token_indices(
+    active_mask: torch.Tensor,
+    lt: int,
+    h_patch: int,
+    w_patch: int,
+    *,
+    halo_hops: int = 0,
+    threshold: float = 0.0,
+    device: Optional[torch.device] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Map 2D/3D/4D ComfyUI `MASK` onto MiniMax-H3 patch-grid video tokens `[T_lat, H_p, W_p]`.
+
+    Returns `(roi_bool_thw, halo_bool_thw, roi_vid_idx, halo_vid_idx)` where `roi_vid_idx` and
+    `halo_vid_idx` are 1D `int64` flat video token indices in `[0, lt * h_patch * w_patch)`.
+    """
+    n_vid = int(lt) * int(h_patch) * int(w_patch)
+    flat = adapt_spatial_temporal_mask_to_video_tokens(
+        active_mask, n_vid=n_vid, lt=int(lt), latent_h=int(h_patch), latent_w=int(w_patch),
+    ).to(dtype=torch.float32)
+    roi_thw = (flat > float(threshold)).reshape(int(lt), int(h_patch), int(w_patch))
+    halo_thw = dilate_mask_3d_spatial(roi_thw, hops=int(halo_hops))
+    if device is not None:
+        roi_thw = roi_thw.to(device=device)
+        halo_thw = halo_thw.to(device=device)
+    roi_vid_idx = torch.nonzero(roi_thw.reshape(-1), as_tuple=False).reshape(-1).to(dtype=torch.long)
+    halo_vid_idx = torch.nonzero(halo_thw.reshape(-1), as_tuple=False).reshape(-1).to(dtype=torch.long)
+    return roi_thw, halo_thw, roi_vid_idx, halo_vid_idx
+
+
+def packed_active_token_mlp(
+    mlp_module: Any,
+    h: torch.Tensor,
+    active_idx: torch.Tensor,
+    y_base: Optional[torch.Tensor] = None,
+    *,
+    dense_fallback_threshold: float = DEFAULT_FFN_PACK_DENSE_THRESHOLD,
+    stats: Optional[Dict[str, Any]] = None,
+    mlp_chunk_tokens: int = 8192,
+) -> Tuple[torch.Tensor, bool]:
+    """Phase-2 Active-Token FFN Packing (`T246`): run `mlp_module` ONLY on `active_idx` rows.
+
+    Returns `(output, used_packed)`. Automatically falls back to dense `mlp_module(h)` when
+    `active_idx.numel() / h.shape[0] > dense_fallback_threshold` so full-frame edits incur
+    zero gather/scatter overhead. When `y_base` is supplied, outside-active rows are bit-exact
+    copies of `y_base` (`max_abs_err == 0.0`).
+    """
+    total_tokens = int(h.shape[0])
+    n_act = int(active_idx.numel())
+    if total_tokens == 0:
+        return h.clone(), False
+    if n_act == 0:
+        if stats is not None:
+            stats["ffn_packed_calls"] = int(stats.get("ffn_packed_calls", 0)) + 1
+            stats["ffn_packed_tokens_saved"] = int(stats.get("ffn_packed_tokens_saved", 0)) + total_tokens
+        return (y_base.clone() if y_base is not None else torch.zeros_like(h)), True
+
+    active_frac = float(n_act) / float(total_tokens)
+    if n_act >= total_tokens or active_frac > float(dense_fallback_threshold):
+        if total_tokens <= mlp_chunk_tokens:
+            return mlp_module(h), False
+        out_dense = torch.empty_like(h)
+        for s0 in range(0, total_tokens, mlp_chunk_tokens):
+            s1 = min(total_tokens, s0 + mlp_chunk_tokens)
+            out_dense[s0:s1] = mlp_module(h[s0:s1])
+        return out_dense, False
+
+    h_act = h.index_select(0, active_idx)
+    if n_act <= mlp_chunk_tokens:
+        y_act = mlp_module(h_act)
+    else:
+        y_act = torch.empty_like(h_act)
+        for s0 in range(0, n_act, mlp_chunk_tokens):
+            s1 = min(n_act, s0 + mlp_chunk_tokens)
+            y_act[s0:s1] = mlp_module(h_act[s0:s1])
+    out = y_base.clone() if y_base is not None else torch.zeros_like(h)
+    out.index_copy_(0, active_idx, y_act)
+    if stats is not None:
+        stats["ffn_packed_calls"] = int(stats.get("ffn_packed_calls", 0)) + 1
+        stats["ffn_packed_tokens_saved"] = int(stats.get("ffn_packed_tokens_saved", 0)) + (total_tokens - n_act)
+    return out, True
+
+
 class H3BaseBranchCache:
     """Thread-safe container for Base branch predictions `v_base` and optional `x_fork`."""
 
@@ -116,6 +214,7 @@ class H3BaseBranchCache:
             "replay_skipped_calls": 0, "replay_fallback_calls": 0, "active_token_fraction": None,
             "active_mask_indices_ready": False, "active_mask_latent_shape": None,
             "active_token_count": None, "total_video_tokens": None,
+            "ffn_packed_calls": 0, "ffn_packed_tokens_saved": 0,
         }
 
     def store_base(self, branch_kind: str, step_idx: int, v_pred: Any, *, sigma: Optional[float] = None) -> None:

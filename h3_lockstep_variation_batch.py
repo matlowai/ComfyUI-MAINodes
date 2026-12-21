@@ -1,0 +1,1732 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Lockstep 1-Block Sparse-ROI Multi-Variation Batch Sampler + Phase-2 Active-Token FFN Packing for MiniMax-H3.
+
+Wires three silicon-verified acceleration phases directly into the real shipped MiniMax-H3 DiT
+`diffusion_model.blocks[i]` (`attn` + `mlp`) runtime with guaranteed `try / finally` restoration:
+
+  1. Phase-1 DiffBranch Prefix-Fork + Optional Step-Stride:
+     - Steps `0 .. fork_step - 1` execute Base ONCE, then fork `1..4` variations from `x_base`.
+     - Optional `step_stride > 1` reuses Base-anchored `Δv` on strided post-fork steps.
+  2. Phase-2 Active-Token FFN Packing (`T246`):
+     - Packs ONLY active ROI (+halo) video tokens + variation text tokens through `blocks[i].mlp`
+       (`fc1` / `fc2`), eliminating FFN compute on frozen background & audio tokens.
+  3. Phase-3 Lockstep 1-Block `(K_bg, V_bg)` Sparse-Query Attention + 1-Block `Λ16` `w_i8` Reuse (`T322`/`T327`/`T329`):
+     - Base (`k=0`) runs full block `i`, caches 1-block transient `(K_base, V_base)` (and on
+       `AlphaV03CrystalLinear` `W4A8`, caches decoded 1-block `w_i8` via Design B).
+     - All `K` variations (`1 <= K <= 4`) immediately run lockstep on block `i` with:
+         * Fused active-token `qkv_proj` / `out_proj` / `mlp` GEMMs across all `K` variations,
+         * Strictly isolated per-variation asymmetric Sparse-Query SDPA (`Q_act_v -> [K_bg, K_act_v]`)
+           guaranteeing exact `0.0` cross-variation bleed,
+         * Exact `0.0` outside-ROI video drift and exact `0.0` 4D stereo `(B, 32, 2, T_a)` audio lock.
+     - Both 1-block `(K_base, V_base)` and 1-block `w_i8` are unconditionally freed after EVERY
+       block `i` (`max_live_kv_blocks <= 1`, zero 50-block VRAM accumulation!).
+
+100% CPU-safe on import (zero top-level `comfy.*` or CUDA initialization).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+try:
+    from .brick_dials_ops import adapt_spatial_temporal_mask_to_video_tokens
+    from .h3_diff_branch_alpha import (
+        DEFAULT_FFN_PACK_DENSE_THRESHOLD,
+        compute_active_video_token_indices,
+        dilate_mask_3d_spatial,
+        packed_active_token_mlp,
+    )
+except ImportError:  # pragma: no cover - direct test import
+    from brick_dials_ops import adapt_spatial_temporal_mask_to_video_tokens  # type: ignore[no-redef]
+    from h3_diff_branch_alpha import (  # type: ignore[no-redef]
+        DEFAULT_FFN_PACK_DENSE_THRESHOLD,
+        compute_active_video_token_indices,
+        dilate_mask_3d_spatial,
+        packed_active_token_mlp,
+    )
+
+log = logging.getLogger("MAINodes.h3_lockstep_variation_batch")
+
+CATEGORY_LOCKSTEP: str = "MAINodes/KVDeck Text Bricks"
+VARIATION_STACK_SOCKET: str = "H3_VARIATION_STACK"
+MAX_VARIATIONS: int = 4
+DEFAULT_AUTO_MASK_BOX: str = "0.20,0.20,0.80,0.85"
+MLP_CHUNK_TOKENS: int = 8192
+SPARK_BLOCK_SIZE: int = 128
+SPARK_KEEP_FRAC: float = 0.25
+
+
+# =============================================================================
+# 1. Container-Safe Helpers (ComfyUI NestedTensor + Flat/5D Latents)
+# =============================================================================
+
+def _is_nested_container(obj: Any) -> bool:
+    return (not torch.is_tensor(obj)) and bool(
+        getattr(obj, "is_nested", False) or (hasattr(obj, "unbind") and callable(obj.unbind))
+    )
+
+
+def _rebuild_nested(template: Any, parts: Sequence[torch.Tensor]) -> Any:
+    cls = type(template)
+    if hasattr(cls, "from_tensors") and callable(cls.from_tensors):
+        return cls.from_tensors(list(parts))
+    return cls(list(parts))
+
+
+def _clone_latent_safe(obj: Any) -> Any:
+    """Clone either a torch.Tensor or a ComfyUI NestedTensor without calling `.detach()` on the container."""
+    if _is_nested_container(obj):
+        return _rebuild_nested(obj, [p.clone() for p in obj.unbind()])
+    return obj.clone()
+
+
+def _latent_to_device_dtype(obj: Any, device: torch.device, dtype: torch.dtype) -> Any:
+    if _is_nested_container(obj):
+        return _rebuild_nested(obj, [p.to(device=device, dtype=dtype) for p in obj.unbind()])
+    return obj.to(device=device, dtype=dtype)
+
+
+def _split_av_parts(obj: Any) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
+    if _is_nested_container(obj):
+        parts = list(obj.unbind())
+        vid = parts[0]
+        aud = parts[1] if len(parts) > 1 else None
+        return vid, aud, parts
+    if isinstance(obj, (list, tuple)):
+        parts = list(obj)
+        vid = parts[0]
+        aud = parts[1] if len(parts) > 1 else None
+        return vid, aud, parts
+    return obj, None, [obj]
+
+
+def _euler_step_latent(x: Any, denoised: Any, sigma_hat: torch.Tensor, dt: torch.Tensor) -> Any:
+    """Exact float32 Euler step supporting both Tensor and NestedTensor AV latents."""
+    if _is_nested_container(x):
+        x_parts = x.unbind()
+        d_parts = denoised.unbind()
+        out_parts: List[torch.Tensor] = []
+        for xp, dp in zip(x_parts, d_parts):
+            xf = xp.to(dtype=torch.float32)
+            df = dp.to(dtype=torch.float32)
+            sh = sigma_hat.to(device=xf.device, dtype=torch.float32)
+            dt_d = dt.to(device=xf.device, dtype=torch.float32)
+            vel = (xf - df) / sh.clamp(min=1e-8)
+            out_parts.append((xf + vel * dt_d).to(dtype=xp.dtype))
+        return _rebuild_nested(x, out_parts)
+    xf = x.to(dtype=torch.float32)
+    df = denoised.to(dtype=torch.float32)
+    sh = sigma_hat.to(device=xf.device, dtype=torch.float32)
+    dt_d = dt.to(device=xf.device, dtype=torch.float32)
+    vel = (xf - df) / sh.clamp(min=1e-8)
+    return (xf + vel * dt_d).to(dtype=x.dtype)
+
+
+def _generate_deterministic_noise(latent_samples: Any, seed: int) -> Any:
+    """Generate deterministic Gaussian noise matching Tensor or NestedTensor AV latent shapes."""
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) & 0xFFFFFFFFFFFFFFFF)
+    if _is_nested_container(latent_samples):
+        parts = [
+            torch.randn(tuple(p.shape), generator=gen, dtype=torch.float32, device="cpu").to(dtype=p.dtype)
+            for p in latent_samples.unbind()
+        ]
+        return _rebuild_nested(latent_samples, parts)
+    return torch.randn(
+        tuple(latent_samples.shape), generator=gen, dtype=torch.float32, device="cpu"
+    ).to(dtype=latent_samples.dtype)
+
+
+def parse_auto_mask_box(box_spec: str, h_lat: int, w_lat: int) -> torch.Tensor:
+    """Parse normalized `'x0,y0,x1,y1'` box string into a 2D `[H_lat, W_lat]` float32 mask."""
+    parts = [tok.strip() for tok in str(box_spec or DEFAULT_AUTO_MASK_BOX).replace(";", ",").split(",") if tok.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"auto_mask_box must have 4 comma-separated floats 'x0,y0,x1,y1', got {box_spec!r}")
+    x0, y0, x1, y1 = [float(p) for p in parts]
+    x0 = max(0.0, min(1.0, x0))
+    y0 = max(0.0, min(1.0, y0))
+    x1 = max(x0, min(1.0, x1))
+    y1 = max(y0, min(1.0, y1))
+    mask = torch.zeros((int(h_lat), int(w_lat)), dtype=torch.float32)
+    ix0 = max(0, min(int(w_lat) - 1, int(math.floor(x0 * w_lat))))
+    ix1 = max(ix0 + 1, min(int(w_lat), int(math.ceil(x1 * w_lat))))
+    iy0 = max(0, min(int(h_lat) - 1, int(math.floor(y0 * h_lat))))
+    iy1 = max(iy0 + 1, min(int(h_lat), int(math.ceil(y1 * h_lat))))
+    if x1 > x0 and y1 > y0:
+        mask[iy0:iy1, ix0:ix1] = 1.0
+    return mask
+
+
+# =============================================================================
+# 2. MiniMax-H3 Math Helpers (RoPE, AdaLN, Patchify, Spark-25% SDPA)
+# =============================================================================
+
+def _time_shift_sigma(sigma: torch.Tensor, from_shift: float, to_shift: float) -> torch.Tensor:
+    base = sigma / (from_shift + sigma * (1.0 - from_shift))
+    return to_shift * base / (1.0 + (to_shift - 1.0) * base)
+
+
+def _pad_to_patch_size(video_x: torch.Tensor, patch_size: Tuple[int, int, int]) -> torch.Tensor:
+    pt, ph, pw = int(patch_size[0]), int(patch_size[1]), int(patch_size[2])
+    t, h, w = int(video_x.shape[2]), int(video_x.shape[3]), int(video_x.shape[4])
+    pad_t = (pt - (t % pt)) % pt
+    pad_h = (ph - (h % ph)) % ph
+    pad_w = (pw - (w % pw)) % pw
+    if pad_t == 0 and pad_h == 0 and pad_w == 0:
+        return video_x
+    return F.pad(video_x, (0, pad_w, 0, pad_h, 0, pad_t), mode="replicate")
+
+
+def _unpatchify_video(
+    rows: torch.Tensor,
+    t: int,
+    h: int,
+    w: int,
+    c: int = 24,
+    patch_size: Tuple[int, int, int] = (1, 2, 2),
+) -> torch.Tensor:
+    pt, ph, pw = int(patch_size[0]), int(patch_size[1]), int(patch_size[2])
+    x = rows.reshape(-1, t, h, w, c, pt, ph, pw)
+    x = torch.einsum("nthwcrpq->nctrhpwq", x)
+    return x.reshape(-1, c, t * pt, h * ph, w * pw)
+
+
+def _unpack_audio(rows: torch.Tensor, ch: int = 2) -> torch.Tensor:
+    t = int(rows.shape[0]) // int(ch)
+    return rows.reshape(ch, t, rows.shape[-1]).permute(2, 0, 1).unsqueeze(0)
+
+
+def _rope_rotation_table(angles: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    half = int(angles.shape[-1]) // 2
+    ang = angles[:, :half]
+    c, s = torch.cos(ang), torch.sin(ang)
+    table = torch.stack([c, -s, s, c], dim=-1).reshape(1, int(angles.shape[0]), 1, half, 2, 2)
+    return table.to(dtype)
+
+
+def _apply_rope_split_half_eager(x: torch.Tensor, freqs_cis: torch.Tensor, rot_dim: int) -> torch.Tensor:
+    """Pure-PyTorch mirror of `comfy_kitchen.apply_rope_split_half1` for partial rotary dims."""
+    if rot_dim <= 0 or rot_dim > int(x.shape[-1]):
+        rot_dim = int(x.shape[-1])
+    x_rot = x[..., :rot_dim]
+    t = x_rot.to(freqs_cis.dtype) if torch.promote_types(x_rot.dtype, freqs_cis.dtype) != freqs_cis.dtype else x_rot
+    diag = freqs_cis.diagonal(dim1=-2, dim2=-1).movedim(-1, -2)
+    out = t.unflatten(-1, (2, -1)) * diag
+    half = rot_dim // 2
+    out[..., 0, :].addcmul_(t[..., half:], freqs_cis[..., 0, 1])
+    out[..., 1, :].addcmul_(t[..., :half], freqs_cis[..., 1, 0])
+    rotated = out.reshape(x_rot.shape).type_as(x)
+    if rot_dim < int(x.shape[-1]):
+        return torch.cat((rotated, x[..., rot_dim:]), dim=-1)
+    return rotated
+
+
+def _apply_qk_norm_and_rope(
+    attn_mod: nn.Module,
+    q_flat: torch.Tensor,
+    k_flat: torch.Tensor,
+    rope_freqs: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply exact MiniMax-H3 per-head `q_norm`/`k_norm` + split-half RoPE -> `[1, H, S, D_h]`."""
+    heads = int(attn_mod.heads)
+    head_dim = int(attn_mod.head_dim)
+    s = int(q_flat.shape[0])
+
+    if rope_freqs is not None and hasattr(attn_mod, "q_norm") and hasattr(attn_mod.q_norm, "weight") and attn_mod.q_norm.weight is not None:
+        q = q_flat.reshape(1, s, heads, head_dim)
+        k = k_flat.reshape(1, s, heads, head_dim)
+        eps = float(getattr(attn_mod.q_norm, "eps", 1e-5))
+        rot_dim = int(rope_freqs.shape[-3]) * 2
+        qw = attn_mod.q_norm.weight
+        kw = attn_mod.k_norm.weight
+        try:
+            import comfy.model_management as comfy_mm  # type: ignore
+            import comfy.quant_ops as comfy_qops  # type: ignore
+
+            qw_c = comfy_mm.cast_to(qw, device=q.device)
+            kw_c = comfy_mm.cast_to(kw, device=k.device)
+            q_out, k_out = comfy_qops.ck.rms_rope_split_half(
+                q, k, rope_freqs, qw_c, kw_c, epsilon=eps, rot_dim=rot_dim
+            )
+            return q_out[0].transpose(0, 1).unsqueeze(0).contiguous(), k_out[0].transpose(0, 1).unsqueeze(0).contiguous()
+        except Exception:
+            qw_c = qw.to(device=q.device, dtype=q.dtype)
+            kw_c = kw.to(device=k.device, dtype=k.dtype)
+            q_n = F.rms_norm(q, (head_dim,), weight=qw_c, eps=eps)
+            k_n = F.rms_norm(k, (head_dim,), weight=kw_c, eps=eps)
+            q_r = _apply_rope_split_half_eager(q_n, rope_freqs, rot_dim)
+            k_r = _apply_rope_split_half_eager(k_n, rope_freqs, rot_dim)
+            return q_r[0].transpose(0, 1).unsqueeze(0).contiguous(), k_r[0].transpose(0, 1).unsqueeze(0).contiguous()
+
+    q_3d = q_flat.reshape(s, heads, head_dim)
+    k_3d = k_flat.reshape(s, heads, head_dim)
+    if hasattr(attn_mod, "q_norm") and attn_mod.q_norm is not None:
+        q_3d = attn_mod.q_norm(q_3d)
+    if hasattr(attn_mod, "k_norm") and attn_mod.k_norm is not None:
+        k_3d = attn_mod.k_norm(k_3d)
+    if rope_freqs is not None:
+        rot_dim = int(rope_freqs.shape[-3]) * 2
+        q_3d = _apply_rope_split_half_eager(q_3d.unsqueeze(0), rope_freqs, rot_dim)[0]
+        k_3d = _apply_rope_split_half_eager(k_3d.unsqueeze(0), rope_freqs, rot_dim)[0]
+    return q_3d.transpose(0, 1).unsqueeze(0).contiguous(), k_3d.transpose(0, 1).unsqueeze(0).contiguous()
+
+
+def _mod_row(vecs: torch.Tensor, row: Any, dtype: torch.dtype) -> torch.Tensor:
+    return vecs[row].to(dtype)
+
+
+def _mod_scale_shift(h: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor, segments: Sequence[Tuple[int, int, Any]]) -> torch.Tensor:
+    for a, b, row in segments:
+        h[a:b].mul_(1.0 + _mod_row(scale, row, h.dtype)).add_(_mod_row(shift, row, h.dtype))
+    return h
+
+
+def _mod_gate(x: torch.Tensor, gate: torch.Tensor, other: torch.Tensor, segments: Sequence[Tuple[int, int, Any]]) -> torch.Tensor:
+    for a, b, row in segments:
+        x[a:b].addcmul_(other[a:b], _mod_row(gate, row, x.dtype))
+    return x
+
+
+def _build_per_token_mod_indices(
+    seq_len: int,
+    segments: Sequence[Tuple[int, int, Any]],
+    device: torch.device,
+) -> torch.Tensor:
+    """Materialize `[seq_len]` LongTensor of AdaLN mod-row indices for fast active-token gather."""
+    idx = torch.zeros((int(seq_len),), dtype=torch.long, device=device)
+    for a, b, row in segments:
+        if torch.is_tensor(row):
+            idx[a:b] = row.to(device=device, dtype=torch.long)
+        else:
+            idx[a:b] = int(row)
+    return idx
+
+
+def _spark25_asymmetric_sdpa(
+    q: torch.Tensor,
+    k_bg: torch.Tensor,
+    v_bg: torch.Tensor,
+    k_act: torch.Tensor,
+    v_act: torch.Tensor,
+    *,
+    keep_frac: float = SPARK_KEEP_FRAC,
+    block_size: int = SPARK_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Optional Spark-25% coarse-pooled top-K KV block selection for asymmetric Sparse-Query SDPA."""
+    s_bg = int(k_bg.shape[2])
+    n_blocks = s_bg // int(block_size)
+    if n_blocks < 4:
+        return F.scaled_dot_product_attention(q, torch.cat([k_bg, k_act], dim=2), torch.cat([v_bg, v_act], dim=2))
+    _, h, _, d = q.shape
+    s_blk = n_blocks * int(block_size)
+    q_mean = q.mean(dim=2, keepdim=True)  # [1, H, 1, D]
+    k_blk = k_bg[:, :, :s_blk, :].reshape(1, h, n_blocks, int(block_size), d).mean(dim=3)
+    scores = torch.matmul(q_mean, k_blk.transpose(-1, -2)).squeeze(2)  # [1, H, NB]
+    k_keep = max(1, int(round(n_blocks * float(keep_frac))))
+    _, top_blks = torch.topk(scores.mean(dim=1).squeeze(0), k=k_keep, dim=0, sorted=False)
+    top_blks, _ = torch.sort(top_blks)
+    offsets = torch.arange(int(block_size), device=q.device, dtype=torch.long)
+    sel_idx = (top_blks.unsqueeze(1) * int(block_size) + offsets.unsqueeze(0)).reshape(-1)
+    if s_blk < s_bg:
+        sel_idx = torch.cat([sel_idx, torch.arange(s_blk, s_bg, device=q.device, dtype=torch.long)], dim=0)
+    k_sel = torch.cat([k_bg.index_select(2, sel_idx), k_act], dim=2)
+    v_sel = torch.cat([v_bg.index_select(2, sel_idx), v_act], dim=2)
+    return F.scaled_dot_product_attention(q, k_sel, v_sel)
+
+
+def _run_native_sdpa(
+    attn_mod: nn.Module,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    transformer_options: Dict[str, Any],
+) -> torch.Tensor:
+    """Run ComfyUI `optimized_attention` when on a real ComfyUI `Attention`, else PyTorch SDPA."""
+    comfy_attn = getattr(attn_mod, "comfy_attention", None)
+    if comfy_attn is not None:
+        try:
+            from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention  # type: ignore
+
+            out = optimized_attention(
+                AttentionTensorContainer(q),
+                AttentionTensorContainer(k),
+                AttentionTensorContainer(v),
+                int(attn_mod.heads),
+                preferred_attention=comfy_attn,
+                mask=None,
+                skip_reshape=True,
+                transformer_options=transformer_options,
+            )
+            return out.squeeze(0)
+        except Exception:
+            pass
+    out = F.scaled_dot_product_attention(q, k, v)
+    return out.transpose(1, 2).reshape(int(q.shape[2]), int(attn_mod.heads) * int(attn_mod.head_dim))
+
+
+# =============================================================================
+# 3. 1-Block `AlphaV03CrystalLinear` `w_i8` Reuse Guard (Design B, T329)
+# =============================================================================
+
+class _LockstepBlockWeightReuseGuard:
+    """Enables 1-block `w_i8` reuse on `AlphaV03CrystalLinear` linears inside ONE DiT block,
+    harvests exact reuse hit counts, and unconditionally frees cached `w_i8` on `__exit__`."""
+
+    def __init__(self, block: nn.Module, enabled: bool) -> None:
+        self.enabled: bool = bool(enabled)
+        self._targets: List[Any] = []
+        self._hits_before: List[int] = []
+        self.reuse_hits_delta: int = 0
+        if self.enabled:
+            for mod in block.modules():
+                if hasattr(mod, "set_lockstep_w_i8_reuse") and hasattr(mod, "clear_lockstep_w_i8_cache"):
+                    self._targets.append(mod)
+
+    def __enter__(self) -> "_LockstepBlockWeightReuseGuard":
+        self._hits_before = []
+        for mod in self._targets:
+            self._hits_before.append(int(getattr(mod, "_lockstep_w_i8_reuse_hits", 0)))
+            mod.set_lockstep_w_i8_reuse(True)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        total_delta = 0
+        for mod, before in zip(self._targets, self._hits_before):
+            after = int(getattr(mod, "_lockstep_w_i8_reuse_hits", 0))
+            total_delta += max(0, after - before)
+            try:
+                mod.set_lockstep_w_i8_reuse(False)
+                mod.clear_lockstep_w_i8_cache()
+            except Exception:
+                pass
+        self.reuse_hits_delta = total_delta
+
+
+# =============================================================================
+# 4. Core Lockstep 1-Block H3 DiT Engine (Real `blocks[i]` Hooks + `try/finally`)
+# =============================================================================
+
+class H3LockstepBlockEngine:
+    """Hooks real MiniMax-H3 `diffusion_model.blocks[i]` (`attn` + `mlp`) for Lockstep 1-Block
+    Base + `K` Sparse-ROI Multi-Variation execution with guaranteed `try / finally` restoration."""
+
+    def __init__(
+        self,
+        dm: nn.Module,
+        *,
+        dense_fallback_threshold: float = DEFAULT_FFN_PACK_DENSE_THRESHOLD,
+        reuse_lambda16_w_i8: bool = True,
+        use_spark_kv_compress: bool = False,
+    ) -> None:
+        self.dm = dm
+        self.dense_fallback_threshold = float(dense_fallback_threshold)
+        self.reuse_lambda16_w_i8 = bool(reuse_lambda16_w_i8)
+        self.use_spark_kv_compress = bool(use_spark_kv_compress)
+        self.telemetry: Dict[str, Any] = {
+            "ffn_packed_calls": 0,
+            "ffn_packed_tokens_saved": 0,
+            "sparse_roi_calls": 0,
+            "dense_variation_calls": 0,
+            "w_i8_reuses": 0,
+            "max_live_kv_blocks": 0,
+            "live_kv_blocks": 0,
+            "kv_blocks_freed": 0,
+            "blocks_restored": True,
+        }
+
+    def run_blocks_lockstep(
+        self,
+        *,
+        h_base: torch.Tensor,
+        h_vars: List[torch.Tensor],
+        t_emb: torch.Tensor,
+        mod_segments_base: Sequence[Tuple[int, int, Any]],
+        mod_segments_vars: Sequence[Sequence[Tuple[int, int, Any]]],
+        layout_base: Any,
+        layouts_vars: Sequence[Any],
+        rope_freqs_base: Optional[torch.Tensor],
+        rope_freqs_vars: Sequence[Optional[torch.Tensor]],
+        rope_freqs_act_vars: Sequence[Optional[torch.Tensor]],
+        act_indices_vars: Sequence[torch.Tensor],
+        bg_indices_base_vars: Sequence[torch.Tensor],
+        text_len_base: int,
+        text_lens_vars: Sequence[int],
+        dense_fallback: bool,
+        transformer_options: Dict[str, Any],
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Run all `dm.blocks[0..N-1]` lockstep with 1-block transient `(K_base, V_base)` & `w_i8` reuse."""
+        blocks = self.dm.blocks
+        device = h_base.device
+        n_vars = len(h_vars)
+        if n_vars == 0:
+            return h_base, []
+
+        # Precompute per-token AdaLN mod-row indices for active tokens of each variation
+        mod_idx_act_vars: List[torch.Tensor] = []
+        for v_i in range(n_vars):
+            full_mod = _build_per_token_mod_indices(int(h_vars[v_i].shape[0]), mod_segments_vars[v_i], device)
+            mod_idx_act_vars.append(full_mod.index_select(0, act_indices_vars[v_i]))
+        act_lengths = [int(a.numel()) for a in act_indices_vars]
+
+        # Optional ComfyUI model_prefetch support (streams 1 block at a time on --lowvram!)
+        prefetch_mod = None
+        prefetch_queue = None
+        try:
+            import comfy.model_prefetch as _mp  # type: ignore
+
+            prefetch_mod = _mp
+            prefetch_queue = _mp.make_prefetch_queue(list(blocks), device, transformer_options)
+        except Exception:
+            prefetch_mod = None
+            prefetch_queue = None
+
+        # Save original bound forwards on EVERY block so `finally:` guarantees 100% clean restoration
+        saved_forwards: List[Tuple[nn.Module, Any, Any, Any]] = []
+        kv_cache: Dict[str, Any] = {}
+        mode_state: Dict[str, Any] = {"mode": "idle"}
+
+        for bi, blk in enumerate(blocks):
+            orig_blk_fwd = blk.forward
+            orig_attn_fwd = blk.attn.forward
+            orig_mlp_fwd = blk.mlp.forward
+            saved_forwards.append((blk, orig_blk_fwd, orig_attn_fwd, orig_mlp_fwd))
+
+            def _make_attn_wrapper(
+                _blk_idx: int,
+                _attn: nn.Module,
+                _orig_attn: Callable[..., torch.Tensor],
+            ) -> Callable[..., torch.Tensor]:
+                def _lockstep_attn_forward(
+                    x_in: Any,
+                    rope_freqs: Any = None,
+                    transformer_options: Dict[str, Any] = {},
+                ) -> Any:
+                    cur_mode = mode_state["mode"]
+                    if cur_mode == "record_base":
+                        s_len = int(x_in.shape[0])
+                        inner = int(_attn.heads) * int(_attn.head_dim)
+                        q_f, k_f, v_f = _attn.qkv_proj(x_in).split(inner, dim=-1)
+                        v_4d = v_f.reshape(s_len, int(_attn.heads), int(_attn.head_dim)).transpose(0, 1).unsqueeze(0).contiguous()
+                        q_4d, k_4d = _apply_qk_norm_and_rope(_attn, q_f, k_f, rope_freqs)
+                        kv_cache["k_base"] = k_4d
+                        kv_cache["v_base"] = v_4d
+                        self.telemetry["live_kv_blocks"] = 1
+                        self.telemetry["max_live_kv_blocks"] = max(int(self.telemetry["max_live_kv_blocks"]), 1)
+                        attn_out = _run_native_sdpa(_attn, q_4d, k_4d, v_4d, transformer_options)
+                        return _attn.out_proj(attn_out)
+
+                    if cur_mode == "sparse_roi_variation":
+                        # x_in is packed `[sum_v N_act_v, D]`; run ONE fused qkv_proj -> per-var isolated SDPA -> ONE fused out_proj!
+                        k_base = kv_cache["k_base"]
+                        v_base = kv_cache["v_base"]
+                        inner = int(_attn.heads) * int(_attn.head_dim)
+                        qkv_pack = _attn.qkv_proj(x_in)
+                        q_p, k_p, v_p = qkv_pack.split(inner, dim=-1)
+                        q_splits = torch.split(q_p, act_lengths, dim=0)
+                        k_splits = torch.split(k_p, act_lengths, dim=0)
+                        v_splits = torch.split(v_p, act_lengths, dim=0)
+
+                        attn_outs: List[torch.Tensor] = []
+                        for v_idx in range(n_vars):
+                            n_act = act_lengths[v_idx]
+                            if n_act == 0:
+                                attn_outs.append(torch.empty((0, inner), device=x_in.device, dtype=x_in.dtype))
+                                continue
+                            q_v, k_v = _apply_qk_norm_and_rope(
+                                _attn, q_splits[v_idx], k_splits[v_idx], rope_freqs_act_vars[v_idx]
+                            )
+                            v_v = (
+                                v_splits[v_idx]
+                                .reshape(n_act, int(_attn.heads), int(_attn.head_dim))
+                                .transpose(0, 1)
+                                .unsqueeze(0)
+                                .contiguous()
+                            )
+                            bg_idx = bg_indices_base_vars[v_idx]
+                            k_bg = k_base.index_select(2, bg_idx)
+                            v_bg = v_base.index_select(2, bg_idx)
+                            if self.use_spark_kv_compress:
+                                a_v = _spark25_asymmetric_sdpa(q_v, k_bg, v_bg, k_v, v_v)
+                                a_v = a_v.transpose(1, 2).reshape(n_act, inner)
+                            else:
+                                k_full = torch.cat([k_bg, k_v], dim=2)
+                                v_full = torch.cat([v_bg, v_v], dim=2)
+                                a_v = F.scaled_dot_product_attention(q_v, k_full, v_full)
+                                a_v = a_v.transpose(1, 2).reshape(n_act, inner)
+                                del k_full, v_full
+                            del q_v, k_v, v_v, k_bg, v_bg
+                            self.telemetry["sparse_roi_calls"] = int(self.telemetry["sparse_roi_calls"]) + 1
+                            attn_outs.append(a_v)
+
+                        attn_pack = torch.cat(attn_outs, dim=0)
+                        del qkv_pack, q_p, k_p, v_p, q_splits, k_splits, v_splits, attn_outs
+                        return _attn.out_proj(attn_pack)
+
+                    return _orig_attn(x_in, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+                return _lockstep_attn_forward
+
+            def _make_mlp_wrapper(
+                _orig_mlp: Callable[..., torch.Tensor],
+            ) -> Callable[..., torch.Tensor]:
+                def _lockstep_mlp_forward(x_in: torch.Tensor) -> torch.Tensor:
+                    cur_mode = mode_state["mode"]
+                    if cur_mode == "packed_ffn":
+                        n_rows = int(x_in.shape[0])
+                        if n_rows == 0:
+                            return x_in.clone()
+                        if n_rows <= MLP_CHUNK_TOKENS:
+                            y_p = _orig_mlp(x_in)
+                        else:
+                            y_p = torch.empty_like(x_in)
+                            for s0 in range(0, n_rows, MLP_CHUNK_TOKENS):
+                                s1 = min(n_rows, s0 + MLP_CHUNK_TOKENS)
+                                y_p[s0:s1] = _orig_mlp(x_in[s0:s1])
+                        self.telemetry["ffn_packed_calls"] = int(self.telemetry["ffn_packed_calls"]) + n_vars
+                        saved = sum(max(0, int(h_vars[vi].shape[0]) - act_lengths[vi]) for vi in range(n_vars))
+                        self.telemetry["ffn_packed_tokens_saved"] = int(self.telemetry["ffn_packed_tokens_saved"]) + saved
+                        return y_p
+                    return _orig_mlp(x_in)
+
+                return _lockstep_mlp_forward
+
+            blk.attn.forward = _make_attn_wrapper(bi, blk.attn, orig_attn_fwd)  # type: ignore[method-assign]
+            blk.mlp.forward = _make_mlp_wrapper(orig_mlp_fwd)  # type: ignore[method-assign]
+
+        self.telemetry["blocks_restored"] = False
+        try:
+            for bi, blk in enumerate(blocks):
+                if prefetch_mod is not None and prefetch_queue is not None:
+                    prefetch_mod.prefetch_queue_pop(prefetch_queue, device, blk, malloc_scope="block")
+                transformer_options["block_index"] = bi
+                transformer_options["minimax_h3_layout"] = layout_base
+
+                with _LockstepBlockWeightReuseGuard(blk, enabled=self.reuse_lambda16_w_i8) as w_guard:
+                    try:
+                        # ---------------------------------------------------------
+                        # 1. Base Pass (k=0): full frame, records 1-block (K, V)
+                        # ---------------------------------------------------------
+                        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = blk.adaln_proj(t_emb)
+
+                        mode_state["mode"] = "record_base"
+                        h1_base = _mod_scale_shift(blk.norm1(h_base), shift_msa, scale_msa, mod_segments_base)
+                        attn_base = blk.attn(h1_base, rope_freqs=rope_freqs_base, transformer_options=transformer_options)
+                        del h1_base
+                        h_base = _mod_gate(h_base, gate_msa, attn_base, mod_segments_base)
+                        del attn_base
+
+                        h2_base = _mod_scale_shift(blk.norm2(h_base), shift_mlp, scale_mlp, mod_segments_base)
+                        if int(h2_base.shape[0]) <= MLP_CHUNK_TOKENS:
+                            mlp_base = blk.mlp(h2_base)
+                            h_base = _mod_gate(h_base, gate_mlp, mlp_base, mod_segments_base)
+                            del mlp_base, h2_base
+                        else:
+                            for hs in h2_base.tensor_split(2):
+                                hs.copy_(blk.mlp(hs))
+                            h_base = _mod_gate(h_base, gate_mlp, h2_base, mod_segments_base)
+                            del h2_base
+
+                        # ---------------------------------------------------------
+                        # 2. Variations (v=1..K) on the SAME block `bi`
+                        # ---------------------------------------------------------
+                        if dense_fallback:
+                            mode_state["mode"] = "dense_variation"
+                            for v_i in range(n_vars):
+                                transformer_options["minimax_h3_layout"] = layouts_vars[v_i]
+                                hv = h_vars[v_i]
+                                h1_v = _mod_scale_shift(blk.norm1(hv), shift_msa, scale_msa, mod_segments_vars[v_i])
+                                a_v = blk.attn(h1_v, rope_freqs=rope_freqs_vars[v_i], transformer_options=transformer_options)
+                                del h1_v
+                                hv = _mod_gate(hv, gate_msa, a_v, mod_segments_vars[v_i])
+                                del a_v
+                                h2_v = _mod_scale_shift(blk.norm2(hv), shift_mlp, scale_mlp, mod_segments_vars[v_i])
+                                if int(h2_v.shape[0]) <= MLP_CHUNK_TOKENS:
+                                    m_v = blk.mlp(h2_v)
+                                    hv = _mod_gate(hv, gate_mlp, m_v, mod_segments_vars[v_i])
+                                    del m_v, h2_v
+                                else:
+                                    for hs in h2_v.tensor_split(2):
+                                        hs.copy_(blk.mlp(hs))
+                                    hv = _mod_gate(hv, gate_mlp, h2_v, mod_segments_vars[v_i])
+                                    del h2_v
+                                h_vars[v_i] = hv
+                                self.telemetry["dense_variation_calls"] = int(self.telemetry["dense_variation_calls"]) + 1
+                        else:
+                            # Gather ONLY active ROI(+halo) + text tokens across all K variations
+                            x_act_parts = [
+                                h_vars[v_i].index_select(0, act_indices_vars[v_i]) for v_i in range(n_vars)
+                            ]
+                            x_act_pack = torch.cat(x_act_parts, dim=0)
+                            mod_idx_pack = torch.cat(mod_idx_act_vars, dim=0)
+                            del x_act_parts
+
+                            if int(x_act_pack.shape[0]) > 0:
+                                # AdaLN-1 on active tokens ONLY
+                                h1_pack = blk.norm1(x_act_pack)
+                                h1_pack = h1_pack * (1.0 + scale_msa[mod_idx_pack].to(h1_pack.dtype)) + shift_msa[mod_idx_pack].to(h1_pack.dtype)
+
+                                # Phase-3 Asymmetric Sparse-Query Attention (hooked blk.attn)
+                                mode_state["mode"] = "sparse_roi_variation"
+                                attn_out_pack = blk.attn(h1_pack, rope_freqs=None, transformer_options=transformer_options)
+                                del h1_pack
+                                x_mid_pack = x_act_pack + gate_msa[mod_idx_pack].to(x_act_pack.dtype) * attn_out_pack
+                                del attn_out_pack, x_act_pack
+
+                                # AdaLN-2 + Phase-2 Active-Token FFN Packing (hooked blk.mlp)
+                                h2_pack = blk.norm2(x_mid_pack)
+                                h2_pack = h2_pack * (1.0 + scale_mlp[mod_idx_pack].to(h2_pack.dtype)) + shift_mlp[mod_idx_pack].to(h2_pack.dtype)
+                                mode_state["mode"] = "packed_ffn"
+                                mlp_out_pack = blk.mlp(h2_pack)
+                                del h2_pack
+                                y_act_pack = x_mid_pack + gate_mlp[mod_idx_pack].to(x_mid_pack.dtype) * mlp_out_pack
+                                del x_mid_pack, mlp_out_pack
+                                y_act_splits = torch.split(y_act_pack, act_lengths, dim=0)
+                            else:
+                                y_act_splits = [torch.empty((0, int(h_base.shape[-1])), device=device, dtype=h_base.dtype)] * n_vars
+
+                            # Scatter updated active tokens onto exact Base copy (0.0 BG & audio drift!)
+                            for v_i in range(n_vars):
+                                s_v = int(h_vars[v_i].shape[0])
+                                l_v = int(text_lens_vars[v_i])
+                                h_out_v = torch.empty((s_v, int(h_base.shape[-1])), device=device, dtype=h_base.dtype)
+                                if s_v > l_v:
+                                    h_out_v[l_v:].copy_(h_base[text_len_base:])
+                                if act_lengths[v_i] > 0:
+                                    h_out_v.index_copy_(0, act_indices_vars[v_i], y_act_splits[v_i])
+                                h_vars[v_i] = h_out_v
+                            del y_act_splits
+                    finally:
+                        # Immediately discard 1-block (K_base, V_base) after block `bi` finishes!
+                        if kv_cache:
+                            kv_cache.clear()
+                            self.telemetry["live_kv_blocks"] = 0
+                            self.telemetry["kv_blocks_freed"] = int(self.telemetry["kv_blocks_freed"]) + 1
+                self.telemetry["w_i8_reuses"] = int(self.telemetry["w_i8_reuses"]) + int(w_guard.reuse_hits_delta)
+
+            if prefetch_mod is not None and prefetch_queue is not None:
+                prefetch_mod.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+            return h_base, h_vars
+        finally:
+            # Unconditional restoration of every patched block/attn/mlp forward even on exception!
+            kv_cache.clear()
+            self.telemetry["live_kv_blocks"] = 0
+            for blk, orig_blk_fwd, orig_attn_fwd, orig_mlp_fwd in saved_forwards:
+                blk.forward = orig_blk_fwd  # type: ignore[method-assign]
+                blk.attn.forward = orig_attn_fwd  # type: ignore[method-assign]
+                blk.mlp.forward = orig_mlp_fwd  # type: ignore[method-assign]
+            self.telemetry["blocks_restored"] = True
+
+
+# =============================================================================
+# 5. Full MiniMax-H3 Lockstep Multi-Variation Sampling Driver
+# =============================================================================
+
+def _extract_cond_context_and_payload(
+    cond_entry: Any,
+    dm: Any,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    latent_t: int,
+    lat_h: int,
+    lat_w: int,
+    audio_t: int,
+    seed: int,
+    audio_scale: float,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Extract `(context [1, L, hidden], minimax_payload)` from either ComfyUI processed cond or raw `[[t, meta]]`."""
+    if isinstance(cond_entry, Mapping):
+        mc = cond_entry.get("model_conds") or cond_entry
+        c_cross = mc.get("c_crossattn")
+        if hasattr(c_cross, "cond"):
+            ctx = c_cross.cond
+        elif torch.is_tensor(c_cross):
+            ctx = c_cross
+        else:
+            raise ValueError("Conditioning missing c_crossattn tensor")
+        mp = mc.get("minimax_payload")
+        payload = dict(mp.cond if hasattr(mp, "cond") else (mp if isinstance(mp, Mapping) else {}))
+    elif isinstance(cond_entry, (list, tuple)) and len(cond_entry) > 0:
+        first = cond_entry[0]
+        if isinstance(first, Mapping):
+            return _extract_cond_context_and_payload(
+                first, dm, device, dtype,
+                latent_t=latent_t, lat_h=lat_h, lat_w=lat_w, audio_t=audio_t,
+                seed=seed, audio_scale=audio_scale,
+            )
+        ctx = first[0] if isinstance(first, (list, tuple)) else first
+        meta = first[1] if (isinstance(first, (list, tuple)) and len(first) > 1 and isinstance(first[1], Mapping)) else {}
+        payload = dict(meta.get("minimax_payload") or {})
+        if "minimax_token_tags" in meta and "text_token_tags" not in payload:
+            payload["text_token_tags"] = meta["minimax_token_tags"]
+        if "minimax_keyframes" in meta and "keyframes" not in payload:
+            payload["keyframes"] = meta["minimax_keyframes"]
+        if "minimax_refs" in meta and "refs" not in payload:
+            payload["refs"] = meta["minimax_refs"]
+    elif torch.is_tensor(cond_entry):
+        ctx = cond_entry
+        payload = {}
+    else:
+        raise ValueError(f"Unsupported conditioning container: {type(cond_entry).__name__}")
+
+    if ctx.ndim == 2:
+        ctx = ctx.unsqueeze(0)
+    ctx = ctx.to(device=device, dtype=dtype)
+    if hasattr(dm, "preprocess_text_embeds") and int(ctx.shape[-1]) != int(getattr(dm, "hidden_size", ctx.shape[-1])):
+        ctx = dm.preprocess_text_embeds(ctx)
+    if ("keyframes" in payload or "refs" in payload) and "cond_video_latents" not in payload:
+        kfs = payload.get("keyframes") or []
+        rfs = payload.get("refs") or []
+        payload["cond_video_latents"] = [kf["latent"] for kf in kfs if kf.get("latent") is not None] + [
+            r["latent"] for r in rfs if "latent" in r
+        ]
+        payload["cond_audio_latents"] = [kf["audio_latent"] for kf in kfs if kf.get("audio_latent") is not None] + [
+            r["audio_latent"] for r in rfs if "audio_latent" in r
+        ]
+    payload.setdefault("seed", int(seed))
+    payload.setdefault("audio_scale", float(audio_scale))
+    return ctx, payload
+
+
+def _build_layout_for_dm(
+    dm: Any,
+    text_len: int,
+    latent_t: int,
+    lat_h: int,
+    lat_w: int,
+    audio_t: int,
+    payload: Dict[str, Any],
+) -> Any:
+    """Build or reuse a MiniMax-H3 `PackedLayout` matching `(text_len, latent_t, lat_h, lat_w, audio_t)`."""
+    layout = payload.get("layout")
+    sig = (int(text_len), int(latent_t), int(lat_h), int(lat_w), int(audio_t))
+    if layout is not None and getattr(layout, "signature", None) == sig:
+        return layout
+    if hasattr(dm, "build_layout") and callable(dm.build_layout):
+        return dm.build_layout(text_len, latent_t, lat_h, lat_w, audio_t, payload=payload)
+    try:
+        from comfy.ldm.minimax.model import PackedLayout  # type: ignore
+
+        return PackedLayout(
+            text_len, latent_t, lat_h, lat_w, audio_t,
+            keyframes=payload.get("keyframes"),
+            refs=payload.get("refs"),
+        )
+    except Exception:
+        # Lightweight pure-CPU layout fallback matching exact MiniMaxH3 `[text | audio | video]` order
+        n_vid = int(latent_t) * (int(lat_h) // 2) * (int(lat_w) // 2)
+        n_aud = int(audio_t) * 2
+        segs: List[Tuple[int, int, str]] = [(0, int(text_len), "text")]
+        off = int(text_len)
+        if n_aud > 0:
+            segs.append((off, off + n_aud, "audio"))
+            off += n_aud
+        segs.append((off, off + n_vid, "video"))
+        off += n_vid
+        pos = torch.zeros((off, 3), dtype=torch.float64)
+        pos[:, 0] = torch.arange(off, dtype=torch.float64)
+
+        class _SimpleLayout:
+            pass
+
+        ly = _SimpleLayout()
+        ly.seq_len = off  # type: ignore[attr-defined]
+        ly.segments = segs  # type: ignore[attr-defined]
+        ly.position_ids = pos  # type: ignore[attr-defined]
+        ly.img_update = torch.ones((n_vid,), dtype=torch.bool)  # type: ignore[attr-defined]
+        ly.audio_update = torch.ones((n_aud,), dtype=torch.bool)  # type: ignore[attr-defined]
+        ly.signature = sig  # type: ignore[attr-defined]
+        return ly
+
+
+def _build_mod_segments(
+    layout: Any,
+    t_row: Mapping[float, int],
+    seg_t: Mapping[str, float],
+    text_tags: Optional[torch.Tensor],
+) -> List[Tuple[int, int, Any]]:
+    seg_tag = {"text": 1, "video": 0, "audio": 2, "cond": 0, "ref_img": 0, "cond_audio": 2, "ref_audio": 2}
+    out: List[Tuple[int, int, Any]] = []
+    for a, b, kind in layout.segments:
+        row_base = int(t_row[seg_t[kind]]) * 3
+        if kind == "text" and text_tags is not None:
+            tags = text_tags.view(-1).tolist()
+            run_start = 0
+            n = b - a
+            for i in range(1, n + 1):
+                if i == n or tags[i] != tags[run_start]:
+                    out.append((a + run_start, a + i, row_base + int(tags[run_start])))
+                    run_start = i
+        else:
+            out.append((a, b, row_base + seg_tag.get(kind, 0)))
+    return out
+
+
+def _get_diffusion_model(model_patcher: Any) -> Any:
+    if hasattr(model_patcher, "get_model_object"):
+        try:
+            dm = model_patcher.get_model_object("diffusion_model")
+            if dm is not None:
+                return dm
+        except Exception:
+            pass
+    return getattr(getattr(model_patcher, "model", model_patcher), "diffusion_model", None)
+
+
+def _get_inner_model(model_patcher: Any) -> Any:
+    return getattr(model_patcher, "model", model_patcher)
+
+
+def _get_audio_scale(model_patcher: Any, has_audio: bool) -> float:
+    if not has_audio:
+        return 1.0
+    inner = _get_inner_model(model_patcher)
+    if hasattr(inner, "audio_scale") and callable(inner.audio_scale):
+        try:
+            val = float(inner.audio_scale())
+            if val > 0.0:
+                return val
+        except Exception:
+            pass
+    ms = getattr(inner, "model_sampling", None)
+    if ms is not None and hasattr(ms, "audio_scale"):
+        return float(getattr(ms, "audio_scale"))
+    dm = _get_diffusion_model(model_patcher)
+    if dm is not None and hasattr(dm, "sigma_shift_video") and hasattr(dm, "sigma_shift_audio"):
+        return float(dm.sigma_shift_video) / max(float(dm.sigma_shift_audio), 1e-6)
+    return 1.0
+
+
+def _infer_compute_dtype(inner_model: Any, dm: Any, fallback: torch.dtype = torch.float32) -> torch.dtype:
+    if hasattr(inner_model, "get_dtype_inference") and callable(inner_model.get_dtype_inference):
+        try:
+            dt_inf = inner_model.get_dtype_inference()
+            if isinstance(dt_inf, torch.dtype) and dt_inf.is_floating_point:
+                return dt_inf
+        except Exception:
+            pass
+    dt = getattr(dm, "dtype", None)
+    if isinstance(dt, torch.dtype) and dt.is_floating_point:
+        return dt
+    if hasattr(dm, "blocks") and len(dm.blocks) > 0:
+        n1 = getattr(dm.blocks[0], "norm1", None)
+        w1 = getattr(n1, "weight", None)
+        if torch.is_tensor(w1) and w1.is_floating_point() and not getattr(w1, "is_meta", False):
+            return w1.dtype
+    for p in dm.parameters():
+        if p.is_floating_point() and not getattr(p, "is_meta", False):
+            return p.dtype
+    return fallback
+
+
+@torch.no_grad()
+def run_h3_lockstep_single_step(
+    dm: nn.Module,
+    engine: H3LockstepBlockEngine,
+    *,
+    x_base: Any,
+    x_vars: Sequence[Any],
+    sigma_val: float,
+    ctx_base: torch.Tensor,
+    payload_base: Dict[str, Any],
+    ctx_vars: Sequence[torch.Tensor],
+    payload_vars: Sequence[Dict[str, Any]],
+    halo_vid_idx_list: Sequence[torch.Tensor],
+    halo_active_frac: float,
+    transformer_options: Dict[str, Any],
+) -> Tuple[Any, List[Any]]:
+    """Execute ONE denoising step lockstep across Base + `K` variations through real `dm.blocks[i]`.
+
+    Returns `(v_base, [v_var_0, ..., v_var_{K-1}])` in the exact same latent container type as `x_base`.
+    """
+    vid_base_raw, aud_base_raw, _ = _split_av_parts(x_base)
+    has_audio = aud_base_raw is not None
+    device = vid_base_raw.device
+    compute_dtype = ctx_base.dtype
+    patch_size = tuple(getattr(dm, "patch_size", (1, 2, 2)))
+    orig_t, orig_h, orig_w = int(vid_base_raw.shape[2]), int(vid_base_raw.shape[3]), int(vid_base_raw.shape[4])
+
+    # Exact MiniMax-H3 audio schedule carry scaling (mirrors comfy/ldm/minimax/model.py lines 683-692)
+    scale = float(payload_base.get("audio_scale", 1.0)) if has_audio else 1.0
+    shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", getattr(dm, "sigma_shift_video", 12.0)))
+    shift_a = float(transformer_options.get("minimax_h3_sigma_shift_audio", getattr(dm, "sigma_shift_audio", 3.0)))
+    sigma_v = torch.tensor(float(sigma_val), device=device, dtype=torch.float32).clamp(min=1e-6)
+    sigma_a = _time_shift_sigma(sigma_v, shift_v, shift_a)
+    carry = (sigma_a / sigma_v).to(dtype=aud_base_raw.dtype) if (has_audio and scale != 1.0) else None
+
+    vid_base_pad = _pad_to_patch_size(vid_base_raw, patch_size)
+    aud_base_in = (aud_base_raw * carry) if (has_audio and carry is not None) else aud_base_raw
+    latent_t, lat_h, lat_w = int(vid_base_pad.shape[2]), int(vid_base_pad.shape[3]), int(vid_base_pad.shape[4])
+    audio_t = int(aud_base_in.shape[-1]) if has_audio else 0
+
+    # Layouts for Base + each variation (supports arbitrary differing text prompt lengths!)
+    text_len_base = int(ctx_base.shape[1])
+    layout_base = _build_layout_for_dm(dm, text_len_base, latent_t, lat_h, lat_w, audio_t, payload_base)
+    layouts_vars: List[Any] = []
+    text_lens_vars: List[int] = []
+    for ctx_v, pl_v in zip(ctx_vars, payload_vars):
+        lv = int(ctx_v.shape[1])
+        text_lens_vars.append(lv)
+        layouts_vars.append(_build_layout_for_dm(dm, lv, latent_t, lat_h, lat_w, audio_t, pl_v))
+
+    # Timesteps & AdaLN modulation segments
+    t_v = float(1.0 - sigma_v.item())
+    t_a = float(1.0 - sigma_a.item())
+    vis_aug = float(payload_base.get("visual_cond_noise_aug", 0.999))
+    aud_aug = float(payload_base.get("audio_cond_noise_aug", 1.0))
+    seg_t = {
+        "text": t_v, "video": t_v, "audio": t_a,
+        "cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug),
+        "cond_audio": max(t_a, aud_aug), "ref_audio": max(t_a, aud_aug),
+    }
+    unique_t = sorted({t_v, t_a} | {seg_t[k] for _, _, k in layout_base.segments})
+    t_row = {tv: idx for idx, tv in enumerate(unique_t)}
+    mod_segments_base = _build_mod_segments(layout_base, t_row, seg_t, payload_base.get("text_token_tags"))
+    mod_segments_vars = [
+        _build_mod_segments(ly_v, t_row, seg_t, pl_v.get("text_token_tags"))
+        for ly_v, pl_v in zip(layouts_vars, payload_vars)
+    ]
+
+    # Embed & pack Base + K variations
+    topts = dict(transformer_options)
+    topts["minimax_h3_layout"] = layout_base
+    h_base = dm._embed_and_pack(vid_base_pad, aud_base_in, ctx_base, layout_base, payload_base, topts)
+    h_vars: List[torch.Tensor] = []
+    for xv, ctx_v, ly_v, pl_v in zip(x_vars, ctx_vars, layouts_vars, payload_vars):
+        vid_v_raw, aud_v_raw, _ = _split_av_parts(xv)
+        vid_v_pad = _pad_to_patch_size(vid_v_raw, patch_size)
+        aud_v_in = (aud_v_raw * carry) if (has_audio and aud_v_raw is not None and carry is not None) else aud_v_raw
+        topts["minimax_h3_layout"] = ly_v
+        h_vars.append(dm._embed_and_pack(vid_v_pad, aud_v_in, ctx_v, ly_v, pl_v, topts))
+
+    t_emb = dm._time_embedding(unique_t, device, compute_dtype)
+
+    # RoPE tables (exact coordinate alignment: Variation ROI video tokens inherit Base's exact video RoPE coords!)
+    has_rope = hasattr(dm, "rope_freqs") and callable(dm.rope_freqs) and hasattr(dm, "rope")
+    if has_rope:
+        rope_freqs_base: Optional[torch.Tensor] = _rope_rotation_table(dm.rope_freqs(layout_base.position_ids, device), h_base.dtype)
+    else:
+        rope_freqs_base = None
+
+    va_0, vb_0, _ = next(s for s in layout_base.segments if s[2] == "video")
+    n_vid_tokens = vb_0 - va_0
+
+    act_indices_vars: List[torch.Tensor] = []
+    bg_indices_base_vars: List[torch.Tensor] = []
+    rope_freqs_vars: List[Optional[torch.Tensor]] = []
+    rope_freqs_act_vars: List[Optional[torch.Tensor]] = []
+
+    for v_i, (ly_v, l_v, halo_vid_rel) in enumerate(zip(layouts_vars, text_lens_vars, halo_vid_idx_list)):
+        va_v, vb_v, _ = next(s for s in ly_v.segments if s[2] == "video")
+        roi_rel = halo_vid_rel.to(device=device, dtype=torch.long)
+        # Active indices in variation `v`: [text_v (0..l_v), roi_halo_video (va_v + roi_rel)]
+        txt_idx_v = torch.arange(0, l_v, device=device, dtype=torch.long)
+        act_vid_v = va_v + roi_rel
+        act_idx_v = torch.cat([txt_idx_v, act_vid_v], dim=0)
+        act_indices_vars.append(act_idx_v)
+
+        # Background indices in Base: ALL non-text tokens EXCEPT roi_halo_video (includes cond/ref + audio + BG video!)
+        bg_mask_base = torch.ones((int(layout_base.seq_len),), dtype=torch.bool, device=device)
+        bg_mask_base[:text_len_base] = False
+        if roi_rel.numel() > 0:
+            bg_mask_base[va_0 + roi_rel] = False
+        bg_idx_base = torch.nonzero(bg_mask_base, as_tuple=False).reshape(-1)
+        bg_indices_base_vars.append(bg_idx_base)
+
+        if has_rope and rope_freqs_base is not None:
+            r_v_full = _rope_rotation_table(dm.rope_freqs(ly_v.position_ids, device), h_base.dtype)
+            rope_freqs_vars.append(r_v_full)
+            r_txt_v = r_v_full[:, :l_v]
+            if roi_rel.numel() > 0:
+                r_vid_v = rope_freqs_base.index_select(1, va_0 + roi_rel)
+                rope_freqs_act_vars.append(torch.cat([r_txt_v, r_vid_v], dim=1))
+            else:
+                rope_freqs_act_vars.append(r_txt_v)
+        else:
+            rope_freqs_vars.append(None)
+            rope_freqs_act_vars.append(None)
+
+    dense_fallback = float(halo_active_frac) > float(engine.dense_fallback_threshold)
+
+    # Execute all `dm.blocks[i]` lockstep!
+    h_base_out, h_vars_out = engine.run_blocks_lockstep(
+        h_base=h_base,
+        h_vars=h_vars,
+        t_emb=t_emb,
+        mod_segments_base=mod_segments_base,
+        mod_segments_vars=mod_segments_vars,
+        layout_base=layout_base,
+        layouts_vars=layouts_vars,
+        rope_freqs_base=rope_freqs_base,
+        rope_freqs_vars=rope_freqs_vars,
+        rope_freqs_act_vars=rope_freqs_act_vars,
+        act_indices_vars=act_indices_vars,
+        bg_indices_base_vars=bg_indices_base_vars,
+        text_len_base=text_len_base,
+        text_lens_vars=text_lens_vars,
+        dense_fallback=dense_fallback,
+        transformer_options=topts,
+    )
+
+    # FinalLayer projection -> exact MiniMax-H3 velocity sign (`-video_out`, `-audio_out`) & audio carry
+    def _project_final(h_seq: torch.Tensor, layout_cur: Any, aud_src: Optional[torch.Tensor]) -> Any:
+        va, vb, _ = next(s for s in layout_cur.segments if s[2] == "video")
+        vid_seg = (va, vb, t_row[seg_t["video"]])
+        latents_dim = int(getattr(dm, "latents_dim", vid_base_raw.shape[1]))
+        pdd_steps = int(getattr(dm.final_layer, "pdd_steps", 1))
+        sample_sigmas = topts.get("sample_sigmas")
+        if has_audio:
+            aa, ab, _ = next(s for s in layout_cur.segments if s[2] == "audio")
+            aud_seg = (aa, ab, t_row[seg_t["audio"]])
+            grids = (
+                [_time_shift_sigma(torch.tensor(k / pdd_steps), 1.0, shift_v).item() for k in range(pdd_steps, -1, -1)],
+                [_time_shift_sigma(torch.tensor(k / pdd_steps), 1.0, shift_a).item() for k in range(pdd_steps, -1, -1)],
+            )
+            v_rows, a_rows = dm.final_layer(h_seq, t_emb, vid_seg, aud_seg, sigma_v, sample_sigmas, grids)
+            vid_out = _unpatchify_video(v_rows, latent_t, lat_h // patch_size[1], lat_w // patch_size[2], latents_dim, patch_size)
+            vid_out = -vid_out[:, :, :orig_t, :orig_h, :orig_w].to(dtype=vid_base_raw.dtype)
+            aud_out = -_unpack_audio(a_rows).to(dtype=aud_base_raw.dtype)
+            if scale != 1.0 and aud_src is not None and carry is not None:
+                aud_out = (1.0 - scale) * (aud_src * carry) + (1.0 + (scale - 1.0) * sigma_a).to(aud_out.dtype) * aud_out
+            if _is_nested_container(x_base):
+                return _rebuild_nested(x_base, [vid_out, aud_out])
+            return [vid_out, aud_out]
+        grids_v = ([_time_shift_sigma(torch.tensor(k / pdd_steps), 1.0, shift_v).item() for k in range(pdd_steps, -1, -1)],)
+        (v_rows,) = dm.final_layer(h_seq, t_emb, vid_seg, None, sigma_v, sample_sigmas, grids_v)
+        vid_out = _unpatchify_video(v_rows, latent_t, lat_h // patch_size[1], lat_w // patch_size[2], latents_dim, patch_size)
+        return -vid_out[:, :, :orig_t, :orig_h, :orig_w].to(dtype=vid_base_raw.dtype)
+
+    v_base_out = _project_final(h_base_out, layout_base, aud_base_raw)
+    v_vars_out = [
+        _project_final(hv_out, ly_v, _split_av_parts(xv)[1])
+        for hv_out, ly_v, xv in zip(h_vars_out, layouts_vars, x_vars)
+    ]
+    return v_base_out, v_vars_out
+
+
+def _eval_base_single_step(
+    model_patcher: Any,
+    dm: Any,
+    x_in: Any,
+    sigma_val: float,
+    ctx_base: torch.Tensor,
+    payload_base: Dict[str, Any],
+    transformer_options: Dict[str, Any],
+) -> Any:
+    """Single Base step for pre-fork steps `0..fork_step-1` and strided-skip steps."""
+    vid_raw, aud_raw, _ = _split_av_parts(x_in)
+    device = vid_raw.device
+    ts = torch.tensor([float(sigma_val) * 1000.0], device=device, dtype=torch.float32)
+    topts = dict(transformer_options)
+    if aud_raw is not None:
+        out = dm(
+            [vid_raw, aud_raw],
+            ts,
+            ctx_base,
+            transformer_options=topts,
+            minimax_payload=payload_base,
+        )
+        if _is_nested_container(x_in):
+            return _rebuild_nested(x_in, [out[0], out[1]])
+        return out
+    return dm(
+        vid_raw,
+        ts,
+        ctx_base,
+        transformer_options=topts,
+        minimax_payload=payload_base,
+    )
+
+
+def _apply_variation_velocity_lock(
+    v_base: Any,
+    v_var: Any,
+    roi_mask_5d: torch.Tensor,
+    *,
+    strength: float = 1.0,
+    lock_audio_to_base: bool = True,
+) -> Tuple[Any, torch.Tensor]:
+    """Apply strict ROI velocity lock on video and optional bit-exact `0.0` 4D stereo audio lock."""
+    vb_vid, vb_aud, _ = _split_av_parts(v_base)
+    vv_vid, vv_aud, _ = _split_av_parts(v_var)
+    m = roi_mask_5d.to(device=vb_vid.device, dtype=vb_vid.dtype)
+    delta_vid = vv_vid - vb_vid
+    v_eff_vid = torch.where(m == 0.0, vb_vid, vb_vid + (float(strength) * m) * delta_vid)
+    if vb_aud is not None:
+        v_eff_aud = vb_aud.clone() if lock_audio_to_base else vv_aud
+        if _is_nested_container(v_base):
+            return _rebuild_nested(v_base, [v_eff_vid, v_eff_aud]), delta_vid
+        return [v_eff_vid, v_eff_aud], delta_vid
+    return v_eff_vid, delta_vid
+
+
+def _velocity_to_denoised(x: Any, v_pred: Any, sigma_val: float) -> Any:
+    """MiniMax-H3 `CONST` flow conversion: `x0_hat = x - v * sigma`."""
+    if _is_nested_container(x):
+        return _rebuild_nested(
+            x,
+            [
+                (xp.float() - vp.float() * float(sigma_val)).to(dtype=xp.dtype)
+                for xp, vp in zip(x.unbind(), v_pred.unbind())
+            ],
+        )
+    return (x.float() - v_pred.float() * float(sigma_val)).to(dtype=x.dtype)
+
+
+# =============================================================================
+# 6. ComfyUI Nodes: `MAINodes_H3VariationPromptStack` & `MAINodes_H3LockstepVariationBatchSampler`
+# =============================================================================
+
+class MAINodes_H3VariationPromptStack:
+    """Bundles 1..4 variation prompts (with labels, per-variation strengths, and optional masks)
+    into a single `H3_VARIATION_STACK` wire for `MAINodes_H3LockstepVariationBatchSampler`."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "var1_label": ("STRING", {"default": "Variation 1", "multiline": False}),
+                "var1_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1}),
+                "var2_label": ("STRING", {"default": "Variation 2", "multiline": False}),
+                "var2_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1}),
+                "var3_label": ("STRING", {"default": "Variation 3", "multiline": False}),
+                "var3_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1}),
+                "var4_label": ("STRING", {"default": "Variation 4", "multiline": False}),
+                "var4_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1}),
+            },
+            "optional": {
+                "positive_var_1": ("CONDITIONING", {"tooltip": "Variation 1 conditioning (optional)."}),
+                "positive_var_2": ("CONDITIONING", {"tooltip": "Variation 2 conditioning (optional)."}),
+                "positive_var_3": ("CONDITIONING", {"tooltip": "Variation 3 conditioning (optional)."}),
+                "positive_var_4": ("CONDITIONING", {"tooltip": "Variation 4 conditioning (optional)."}),
+                "mask_var_1": ("MASK", {"tooltip": "Optional per-variation ROI mask override for Variation 1."}),
+                "mask_var_2": ("MASK", {"tooltip": "Optional per-variation ROI mask override for Variation 2."}),
+                "mask_var_3": ("MASK", {"tooltip": "Optional per-variation ROI mask override for Variation 3."}),
+                "mask_var_4": ("MASK", {"tooltip": "Optional per-variation ROI mask override for Variation 4."}),
+            },
+        }
+
+    RETURN_TYPES = (VARIATION_STACK_SOCKET, "STRING")
+    RETURN_NAMES = ("variation_stack", "summary_json")
+    FUNCTION = "build_stack"
+    CATEGORY = CATEGORY_LOCKSTEP
+
+    def build_stack(
+        self,
+        var1_label: str = "Variation 1",
+        var1_strength: float = 1.0,
+        var2_label: str = "Variation 2",
+        var2_strength: float = 1.0,
+        var3_label: str = "Variation 3",
+        var3_strength: float = 1.0,
+        var4_label: str = "Variation 4",
+        var4_strength: float = 1.0,
+        positive_var_1: Any = None,
+        positive_var_2: Any = None,
+        positive_var_3: Any = None,
+        positive_var_4: Any = None,
+        mask_var_1: Optional[torch.Tensor] = None,
+        mask_var_2: Optional[torch.Tensor] = None,
+        mask_var_3: Optional[torch.Tensor] = None,
+        mask_var_4: Optional[torch.Tensor] = None,
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        entries: List[Dict[str, Any]] = []
+        raw = [
+            (var1_label, float(var1_strength), positive_var_1, mask_var_1),
+            (var2_label, float(var2_strength), positive_var_2, mask_var_2),
+            (var3_label, float(var3_strength), positive_var_3, mask_var_3),
+            (var4_label, float(var4_strength), positive_var_4, mask_var_4),
+        ]
+        for idx, (lbl, st, cond, msk) in enumerate(raw, start=1):
+            if cond is not None:
+                entries.append({
+                    "slot": idx,
+                    "label": str(lbl or f"Variation {idx}"),
+                    "strength": float(st),
+                    "conditioning": cond,
+                    "roi_mask": msk,
+                })
+        summary = {
+            "schema": "mainodes.h3.variation_prompt_stack/1",
+            "count": len(entries),
+            "variations": [
+                {"slot": e["slot"], "label": e["label"], "strength": e["strength"], "has_custom_mask": e["roi_mask"] is not None}
+                for e in entries
+            ],
+        }
+        return (entries, json.dumps(summary, separators=(",", ":"), ensure_ascii=False))
+
+
+class MAINodes_H3LockstepVariationBatchSampler:
+    """Lockstep 1-Block Sparse-ROI Multi-Variation Batch Sampler (`T246` + `T322` + `T327` + `T329`).
+
+    Samples Base + `1..4` variations simultaneously from 1 MiniMax-H3 model (`Stock INT8 ConvRot`,
+    `Alpha v0.5b/v0.4 Λ16`, or `BF16`), hooking `diffusion_model.blocks[i]` (`attn` + `mlp`)
+    with 1-block transient `(K_bg, V_bg)` + optional 1-block `Λ16` `w_i8` reuse, Phase-2 Active-Token
+    FFN Packing, and exact `0.0` outside-ROI background & 4D stereo audio lock.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "MiniMax-H3 model (Stock INT8 ConvRot, Alpha Λ16 Pure W4A8, or BF16)."}),
+                "positive_base": ("CONDITIONING", {"tooltip": "Base scene prompt (drives steps 0..fork_step-1, background K/V, and 4D stereo audio)."}),
+                "latent_image": ("LATENT", {"tooltip": "Initial MiniMax-H3 AV latent (NestedTensor [video_5d, audio_4d] or 5D video)."}),
+                "sigmas": ("SIGMAS", {"tooltip": "Sigma schedule from BasicScheduler (e.g. simple, 25 steps)."}),
+                "seed": ("INT", {"default": 242731, "min": 0, "max": 0xFFFFFFFFFFFFFFFF, "control_after_generate": False, "tooltip": "Shared noise seed across Base and all 1..4 variations."}),
+                "fork_step": ("INT", {"default": 6, "min": 0, "max": 200, "tooltip": "Phase-1 DiffBranch prefix-fork step (steps < fork_step run Base ONCE)."}),
+                "step_stride": ("INT", {"default": 1, "min": 1, "max": 6, "tooltip": "Post-fork step stride (1 = every step lockstep; 2 = Base-anchored Δv reuse on alternate steps)."}),
+                "halo_hops": ("INT", {"default": 1, "min": 0, "max": 2, "tooltip": "Spatial 3x3 dilation hops for sparse attention/FFN halo (final velocity lock crops strictly back to un-dilated ROI!)."}),
+                "dense_fallback_threshold": ("FLOAT", {"default": 0.60, "min": 0.05, "max": 1.0, "step": 0.05, "tooltip": "Fallback cleanly to dense block forward when active ROI+halo token fraction exceeds this threshold."}),
+                "reuse_lambda16_w_i8": ("BOOLEAN", {"default": True, "tooltip": "Design B (T329): decode 1-block Λ16 w_i8 ONCE on Base and reuse across all variations before discarding."}),
+                "use_spark_kv_compress": ("BOOLEAN", {"default": False, "tooltip": "Optional Spark-25% coarse-pooled top-K background KV compression for asymmetric Sparse-Query SDPA."}),
+                "lock_audio_to_base": ("BOOLEAN", {"default": True, "tooltip": "Guarantee exact 0.0 4D stereo (B,32,2,T_a) audio lock to Base across all variations."}),
+                "variation_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1, "tooltip": "Global multiplier on variation velocity inside ROI (multiplies per-variation stack strength)."}),
+                "auto_mask_box": ("STRING", {"default": DEFAULT_AUTO_MASK_BOX, "multiline": False, "tooltip": "Fallback normalized ROI box 'x0,y0,x1,y1' used ONLY when roi_mask is not connected."}),
+            },
+            "optional": {
+                "roi_mask": ("MASK", {"tooltip": "Optional 2D [H, W] or 3D [F_pix, H, W] SAM2/SAM3 ROI mask (outside mask stays exact 0.0 locked to Base)."}),
+                "variation_stack": (VARIATION_STACK_SOCKET, {"tooltip": "Optional 1..4 variation stack from MAINodes_H3VariationPromptStack."}),
+                "positive_var_1": ("CONDITIONING", {"tooltip": "Optional direct Variation 1 prompt (if not using variation_stack)."}),
+                "positive_var_2": ("CONDITIONING", {"tooltip": "Optional direct Variation 2 prompt."}),
+                "positive_var_3": ("CONDITIONING", {"tooltip": "Optional direct Variation 3 prompt."}),
+                "positive_var_4": ("CONDITIONING", {"tooltip": "Optional direct Variation 4 prompt."}),
+                "negative": ("CONDITIONING", {"tooltip": "Optional negative conditioning (used when cfg > 1.0)."}),
+                "cfg": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 20.0, "step": 0.5, "tooltip": "CFG scale (1.0 = native MiniMax-H3 single-branch; >1.0 with negative enables CFG)."}),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT", "LATENT", "LATENT", "LATENT", "LATENT", "STRING")
+    RETURN_NAMES = ("base_latent", "var1_latent", "var2_latent", "var3_latent", "var4_latent", "telemetry_json")
+    FUNCTION = "sample_batch"
+    CATEGORY = CATEGORY_LOCKSTEP
+
+    @torch.no_grad()
+    def sample_batch(
+        self,
+        model: Any,
+        positive_base: Any,
+        latent_image: Dict[str, Any],
+        sigmas: torch.Tensor,
+        seed: int = 242731,
+        fork_step: int = 6,
+        step_stride: int = 1,
+        halo_hops: int = 1,
+        dense_fallback_threshold: float = DEFAULT_FFN_PACK_DENSE_THRESHOLD,
+        reuse_lambda16_w_i8: bool = True,
+        use_spark_kv_compress: bool = False,
+        lock_audio_to_base: bool = True,
+        variation_strength: float = 1.0,
+        auto_mask_box: str = DEFAULT_AUTO_MASK_BOX,
+        roi_mask: Optional[torch.Tensor] = None,
+        variation_stack: Optional[Sequence[Mapping[str, Any]]] = None,
+        positive_var_1: Any = None,
+        positive_var_2: Any = None,
+        positive_var_3: Any = None,
+        positive_var_4: Any = None,
+        negative: Any = None,
+        cfg: float = 1.0,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], str]:
+        t_start = time.perf_counter()
+
+        # 1. Collect active variations (1..4) from variation_stack and/or direct sockets
+        var_specs: List[Dict[str, Any]] = []
+        if variation_stack:
+            for item in variation_stack:
+                if item.get("conditioning") is not None and len(var_specs) < MAX_VARIATIONS:
+                    var_specs.append({
+                        "label": str(item.get("label") or f"Variation {len(var_specs) + 1}"),
+                        "strength": float(item.get("strength", 1.0)) * float(variation_strength),
+                        "conditioning": item["conditioning"],
+                        "roi_mask": item.get("roi_mask"),
+                    })
+        for idx, cond in enumerate((positive_var_1, positive_var_2, positive_var_3, positive_var_4), start=1):
+            if cond is not None and len(var_specs) < MAX_VARIATIONS:
+                var_specs.append({
+                    "label": f"Variation {idx}",
+                    "strength": float(variation_strength),
+                    "conditioning": cond,
+                    "roi_mask": None,
+                })
+        n_vars = len(var_specs)
+
+        if not isinstance(latent_image, Mapping) or "samples" not in latent_image:
+            raise ValueError("latent_image must be a ComfyUI LATENT dict containing 'samples'")
+        raw_samples = latent_image["samples"]
+
+        # Load model onto active device if running inside ComfyUI ModelPatcher
+        load_device = getattr(model, "load_device", None)
+        try:
+            import comfy.model_management as comfy_mm  # type: ignore
+
+            if hasattr(model, "model") and hasattr(model, "load_device"):
+                comfy_mm.load_models_gpu([model])
+        except Exception:
+            pass
+
+        dm = _get_diffusion_model(model)
+        if dm is None or not hasattr(dm, "blocks"):
+            raise RuntimeError("MAINodes_H3LockstepVariationBatchSampler requires a MiniMax-H3 model with diffusion_model.blocks")
+        inner_model = _get_inner_model(model)
+
+        if load_device is None:
+            first_p = next((p for p in dm.parameters() if not getattr(p, "is_meta", False)), None)
+            load_device = first_p.device if first_p is not None else torch.device("cpu")
+        load_device = torch.device(load_device)
+        compute_dtype = _infer_compute_dtype(inner_model, dm, fallback=torch.float32)
+
+        if load_device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(load_device)
+
+        # Prepare initial latent & noise matching ComfyUI `MiniMaxH3` contract
+        vid0_cpu, aud0_cpu, _ = _split_av_parts(raw_samples)
+        has_audio = aud0_cpu is not None
+        audio_scale = _get_audio_scale(model, has_audio)
+        latent_shapes = [tuple(int(d) for d in p.shape) for p in _split_av_parts(raw_samples)[2]]
+        if hasattr(inner_model, "latent_shapes"):
+            inner_model.latent_shapes = latent_shapes
+
+        noise_cpu = _generate_deterministic_noise(raw_samples, seed=int(seed))
+        sigmas_f32 = sigmas.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+        total_steps = max(0, int(sigmas_f32.shape[0]) - 1)
+        eff_fork = max(0, min(int(fork_step), total_steps))
+        eff_stride = max(1, int(step_stride))
+
+        x_init_lat = _latent_to_device_dtype(raw_samples, load_device, torch.float32)
+        if hasattr(inner_model, "process_latent_in"):
+            has_nonzero = (
+                any(torch.count_nonzero(p) > 0 for p in x_init_lat.unbind())
+                if _is_nested_container(x_init_lat)
+                else (torch.count_nonzero(x_init_lat) > 0)
+            )
+            if has_nonzero:
+                x_init_lat = inner_model.process_latent_in(x_init_lat)
+
+        noise_dev = _latent_to_device_dtype(noise_cpu, load_device, torch.float32)
+        if total_steps == 0:
+            x_base = x_init_lat
+        else:
+            s0 = float(sigmas_f32[0].item())
+            if _is_nested_container(noise_dev):
+                x_base = _rebuild_nested(
+                    noise_dev,
+                    [s0 * np_ + (1.0 - s0) * lp_ for np_, lp_ in zip(noise_dev.unbind(), x_init_lat.unbind())],
+                )
+            else:
+                x_base = s0 * noise_dev + (1.0 - s0) * x_init_lat
+
+        # Build ROI latent masks (`[1, 1, T_lat, H_lat, W_lat]` for exact velocity lock) and patch-grid indices
+        patch_size = tuple(getattr(dm, "patch_size", (1, 2, 2)))
+        orig_t, orig_h, orig_w = int(vid0_cpu.shape[2]), int(vid0_cpu.shape[3]), int(vid0_cpu.shape[4])
+        pad_h = orig_h + ((patch_size[1] - (orig_h % patch_size[1])) % patch_size[1])
+        pad_w = orig_w + ((patch_size[2] - (orig_w % patch_size[2])) % patch_size[2])
+        h_patch = max(1, pad_h // int(patch_size[1]))
+        w_patch = max(1, pad_w // int(patch_size[2]))
+        n_vid_patch = orig_t * h_patch * w_patch
+
+        default_mask = roi_mask if roi_mask is not None else parse_auto_mask_box(auto_mask_box, orig_h, orig_w)
+        roi_masks_5d: List[torch.Tensor] = []
+        halo_vid_idx_list: List[torch.Tensor] = []
+        roi_fracs: List[float] = []
+        halo_fracs: List[float] = []
+
+        for spec in var_specs:
+            m_src = spec["roi_mask"] if spec["roi_mask"] is not None else default_mask
+            # 1. Exact latent-resolution mask `[1, 1, orig_t, orig_h, orig_w]` for bit-exact velocity lock
+            m_lat_flat = adapt_spatial_temporal_mask_to_video_tokens(
+                m_src, n_vid=orig_t * orig_h * orig_w, lt=orig_t, latent_h=orig_h, latent_w=orig_w
+            ).to(device=load_device, dtype=torch.float32)
+            m_lat_5d = m_lat_flat.reshape(1, 1, orig_t, orig_h, orig_w).contiguous()
+            roi_masks_5d.append(m_lat_5d)
+
+            # 2. Patch-grid mask + optional spatial halo hops for sparse attention/FFN
+            roi_thw, halo_thw, roi_idx, halo_idx = compute_active_video_token_indices(
+                m_src, orig_t, h_patch, w_patch, halo_hops=int(halo_hops), threshold=0.0, device=load_device
+            )
+            halo_vid_idx_list.append(halo_idx)
+            roi_fracs.append(float(roi_idx.numel()) / float(max(1, n_vid_patch)))
+            halo_fracs.append(float(halo_idx.numel()) / float(max(1, n_vid_patch)))
+
+        mean_roi_frac = (sum(roi_fracs) / len(roi_fracs)) if roi_fracs else 0.0
+        max_halo_frac = max(halo_fracs) if halo_fracs else 0.0
+
+        # Extract & preprocess text embeddings ONCE for Base + K variations (+ optional negative)
+        audio_t = int(aud0_cpu.shape[-1]) if has_audio else 0
+        ctx_base, payload_base = _extract_cond_context_and_payload(
+            positive_base, dm, load_device, compute_dtype,
+            latent_t=orig_t, lat_h=pad_h, lat_w=pad_w, audio_t=audio_t,
+            seed=int(seed), audio_scale=audio_scale,
+        )
+        ctx_vars: List[torch.Tensor] = []
+        payload_vars: List[Dict[str, Any]] = []
+        for spec in var_specs:
+            cv, pv = _extract_cond_context_and_payload(
+                spec["conditioning"], dm, load_device, compute_dtype,
+                latent_t=orig_t, lat_h=pad_h, lat_w=pad_w, audio_t=audio_t,
+                seed=int(seed), audio_scale=audio_scale,
+            )
+            ctx_vars.append(cv)
+            payload_vars.append(pv)
+
+        use_cfg = (float(cfg) > 1.0) and (negative is not None)
+        ctx_neg: Optional[torch.Tensor] = None
+        payload_neg: Optional[Dict[str, Any]] = None
+        if use_cfg:
+            ctx_neg, payload_neg = _extract_cond_context_and_payload(
+                negative, dm, load_device, compute_dtype,
+                latent_t=orig_t, lat_h=pad_h, lat_w=pad_w, audio_t=audio_t,
+                seed=int(seed), audio_scale=audio_scale,
+            )
+
+        base_topts = dict(getattr(model, "model_options", {}).get("transformer_options", {}))
+        base_topts["sample_sigmas"] = sigmas_f32.to(device=load_device)
+
+        engine = H3LockstepBlockEngine(
+            dm,
+            dense_fallback_threshold=float(dense_fallback_threshold),
+            reuse_lambda16_w_i8=bool(reuse_lambda16_w_i8),
+            use_spark_kv_compress=bool(use_spark_kv_compress),
+        )
+
+        x_vars: List[Any] = []
+        last_delta_vids: List[Optional[torch.Tensor]] = [None] * n_vars
+        lockstep_steps = 0
+        strided_skip_steps = 0
+        prefork_steps = 0
+
+        for step in range(total_steps):
+            sigma_hat = sigmas_f32[step]
+            sigma_next = sigmas_f32[step + 1]
+            dt = sigma_next - sigma_hat
+            sigma_val = float(sigma_hat.item())
+            if sigma_val <= 0.0:
+                continue
+
+            if n_vars == 0 or step < eff_fork:
+                # Pre-fork (or Base-only): run Base ONCE
+                v_base = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_base, payload_base, base_topts)
+                if use_cfg and ctx_neg is not None and payload_neg is not None:
+                    v_neg = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_neg, payload_neg, base_topts)
+                    v_base = _cfg_combine_latent(v_neg, v_base, float(cfg))
+                x0_base = _velocity_to_denoised(x_base, v_base, sigma_val)
+                x_base = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
+                prefork_steps += 1
+                continue
+
+            if not x_vars:
+                # Fork all K variations cleanly from x_base at `eff_fork`
+                x_vars = [_clone_latent_safe(x_base) for _ in range(n_vars)]
+
+            should_compute_lockstep = (
+                eff_stride <= 1
+                or step == eff_fork
+                or step == (total_steps - 1)
+                or (((step - eff_fork) % eff_stride) == 0)
+                or any(d is None for d in last_delta_vids)
+            )
+
+            if should_compute_lockstep:
+                v_base, v_vars_raw = run_h3_lockstep_single_step(
+                    dm,
+                    engine,
+                    x_base=x_base,
+                    x_vars=x_vars,
+                    sigma_val=sigma_val,
+                    ctx_base=ctx_base,
+                    payload_base=payload_base,
+                    ctx_vars=ctx_vars,
+                    payload_vars=payload_vars,
+                    halo_vid_idx_list=halo_vid_idx_list,
+                    halo_active_frac=max_halo_frac,
+                    transformer_options=base_topts,
+                )
+                if use_cfg and ctx_neg is not None and payload_neg is not None:
+                    v_neg = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_neg, payload_neg, base_topts)
+                    v_base = _cfg_combine_latent(v_neg, v_base, float(cfg))
+                    v_vars_raw = [_cfg_combine_latent(v_neg, vv, float(cfg)) for vv in v_vars_raw]
+
+                v_vars_eff: List[Any] = []
+                for vi in range(n_vars):
+                    v_eff, delta_vid = _apply_variation_velocity_lock(
+                        v_base,
+                        v_vars_raw[vi],
+                        roi_masks_5d[vi],
+                        strength=float(var_specs[vi]["strength"]),
+                        lock_audio_to_base=bool(lock_audio_to_base),
+                    )
+                    last_delta_vids[vi] = delta_vid.detach()
+                    v_vars_eff.append(v_eff)
+                lockstep_steps += 1
+            else:
+                # Strided step: compute Base ONCE and reconstruct variations via cached Δv inside ROI
+                v_base = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_base, payload_base, base_topts)
+                if use_cfg and ctx_neg is not None and payload_neg is not None:
+                    v_neg = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_neg, payload_neg, base_topts)
+                    v_base = _cfg_combine_latent(v_neg, v_base, float(cfg))
+                vb_vid, vb_aud, _ = _split_av_parts(v_base)
+                v_vars_eff = []
+                for vi in range(n_vars):
+                    d_cached = last_delta_vids[vi]
+                    assert d_cached is not None
+                    m = roi_masks_5d[vi].to(device=vb_vid.device, dtype=vb_vid.dtype)
+                    v_eff_vid = torch.where(
+                        m == 0.0,
+                        vb_vid,
+                        vb_vid + (float(var_specs[vi]["strength"]) * m) * d_cached.to(device=vb_vid.device, dtype=vb_vid.dtype),
+                    )
+                    if vb_aud is not None and _is_nested_container(v_base):
+                        v_vars_eff.append(_rebuild_nested(v_base, [v_eff_vid, vb_aud.clone()]))
+                    elif vb_aud is not None:
+                        v_vars_eff.append([v_eff_vid, vb_aud.clone()])
+                    else:
+                        v_vars_eff.append(v_eff_vid)
+                strided_skip_steps += 1
+
+            # Advance Base + all K variations with exact float32 Euler updates
+            x0_base = _velocity_to_denoised(x_base, v_base, sigma_val)
+            x_base = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
+            for vi in range(n_vars):
+                x0_v = _velocity_to_denoised(x_vars[vi], v_vars_eff[vi], sigma_val)
+                x_vars[vi] = _euler_step_latent(x_vars[vi], x0_v, sigma_hat, dt)
+
+        # If fork_step >= total_steps (no post-fork steps ran), materialize x_vars as exact copies of x_base
+        if n_vars > 0 and not x_vars:
+            x_vars = [_clone_latent_safe(x_base) for _ in range(n_vars)]
+
+        # Apply `process_latent_out` (undoes audio_scale cleanly in ComfyUI!)
+        def _finalize_latent(lat_obj: Any) -> Any:
+            out_obj = lat_obj
+            if hasattr(inner_model, "process_latent_out"):
+                out_obj = inner_model.process_latent_out(out_obj)
+            try:
+                import comfy.model_management as comfy_mm  # type: ignore
+
+                out_obj = _latent_to_device_dtype(out_obj, comfy_mm.intermediate_device(), torch.float32)
+            except Exception:
+                out_obj = _latent_to_device_dtype(out_obj, torch.device("cpu"), torch.float32)
+            return out_obj
+
+        final_base = _finalize_latent(x_base)
+        final_vars = [_finalize_latent(xv) for xv in x_vars]
+
+        # Measure exact outside-ROI background drift, 4D stereo audio drift, and inside-ROI divergence!
+        fb_vid, fb_aud, _ = _split_av_parts(final_base)
+        outside_bg_max_abs = 0.0
+        audio_max_abs = 0.0
+        var_roi_mean_diffs: List[float] = []
+        for vi, fv in enumerate(final_vars):
+            fv_vid, fv_aud, _ = _split_av_parts(fv)
+            m_cpu = roi_masks_5d[vi].to(device=fb_vid.device)
+            outside_mask = (m_cpu == 0.0).expand_as(fb_vid)
+            inside_mask = (m_cpu > 0.0).expand_as(fb_vid)
+            diff_v = (fv_vid - fb_vid).abs()
+            if bool(outside_mask.any().item()):
+                outside_bg_max_abs = max(outside_bg_max_abs, float(diff_v[outside_mask].max().item()))
+            if bool(inside_mask.any().item()):
+                var_roi_mean_diffs.append(round(float(diff_v[inside_mask].mean().item()), 6))
+            else:
+                var_roi_mean_diffs.append(0.0)
+            if fb_aud is not None and fv_aud is not None:
+                audio_max_abs = max(audio_max_abs, float((fv_aud - fb_aud).abs().max().item()))
+
+        peak_vram_gib = 0.0
+        if load_device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(load_device)
+            peak_vram_gib = round(float(torch.cuda.max_memory_allocated(load_device)) / float(1024 ** 3), 4)
+
+        wall_s = round(time.perf_counter() - t_start, 4)
+
+        def _wrap_latent(samples_obj: Any) -> Dict[str, Any]:
+            d = dict(latent_image)
+            d.pop("downscale_ratio_spacial", None)
+            d.pop("downscale_ratio_temporal", None)
+            d["samples"] = samples_obj
+            return d
+
+        base_out = _wrap_latent(final_base)
+        var_outs: List[Dict[str, Any]] = [_wrap_latent(fv) for fv in final_vars]
+        while len(var_outs) < MAX_VARIATIONS:
+            var_outs.append(base_out)
+
+        telemetry = {
+            "schema": "mainodes.h3.lockstep_variation_batch/1",
+            "wall_s": wall_s,
+            "peak_vram_gib": peak_vram_gib,
+            "num_variations": n_vars,
+            "variation_labels": [s["label"] for s in var_specs],
+            "total_steps": total_steps,
+            "fork_step": eff_fork,
+            "step_stride": eff_stride,
+            "prefork_steps": prefork_steps,
+            "lockstep_steps": lockstep_steps,
+            "strided_skip_steps": strided_skip_steps,
+            "active_token_frac": round(mean_roi_frac, 6),
+            "halo_active_token_frac": round(max_halo_frac, 6),
+            "halo_hops": int(halo_hops),
+            "dense_fallback_threshold": float(dense_fallback_threshold),
+            "dense_fallback_triggered": bool(max_halo_frac > float(dense_fallback_threshold)),
+            "ffn_packed_calls": int(engine.telemetry["ffn_packed_calls"]),
+            "ffn_packed_tokens_saved": int(engine.telemetry["ffn_packed_tokens_saved"]),
+            "sparse_roi_calls": int(engine.telemetry["sparse_roi_calls"]),
+            "dense_variation_calls": int(engine.telemetry["dense_variation_calls"]),
+            "w_i8_reuses": int(engine.telemetry["w_i8_reuses"]),
+            "max_live_kv_blocks": int(engine.telemetry["max_live_kv_blocks"]),
+            "live_kv_blocks_after": int(engine.telemetry["live_kv_blocks"]),
+            "kv_blocks_freed": int(engine.telemetry["kv_blocks_freed"]),
+            "outside_bg_max_abs_err": outside_bg_max_abs,
+            "audio_max_abs_err": audio_max_abs,
+            "variation_roi_mean_abs_diff": var_roi_mean_diffs,
+            "blocks_restored": bool(engine.telemetry["blocks_restored"]),
+            "used_auto_mask_box": roi_mask is None and all(s["roi_mask"] is None for s in var_specs),
+        }
+        return (
+            base_out,
+            var_outs[0],
+            var_outs[1],
+            var_outs[2],
+            var_outs[3],
+            json.dumps(telemetry, separators=(",", ":"), ensure_ascii=False),
+        )
+
+
+def _cfg_combine_latent(v_uncond: Any, v_cond: Any, cfg: float) -> Any:
+    if _is_nested_container(v_cond):
+        return _rebuild_nested(
+            v_cond,
+            [u + float(cfg) * (c - u) for u, c in zip(v_uncond.unbind(), v_cond.unbind())],
+        )
+    if isinstance(v_cond, (list, tuple)):
+        return [u + float(cfg) * (c - u) for u, c in zip(v_uncond, v_cond)]
+    return v_uncond + float(cfg) * (v_cond - v_uncond)
+
+
+NODE_CLASS_MAPPINGS: Dict[str, Any] = {
+    "MAINodes_H3VariationPromptStack": MAINodes_H3VariationPromptStack,
+    "MAINodes_H3LockstepVariationBatchSampler": MAINodes_H3LockstepVariationBatchSampler,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
+    "MAINodes_H3VariationPromptStack": "H3 Variation Prompt Stack (1-4)",
+    "MAINodes_H3LockstepVariationBatchSampler": "H3 Lockstep Sparse-ROI Variation Batch Sampler",
+}
+
+__all__ = [
+    "CATEGORY_LOCKSTEP",
+    "DEFAULT_AUTO_MASK_BOX",
+    "H3LockstepBlockEngine",
+    "MAINodes_H3LockstepVariationBatchSampler",
+    "MAINodes_H3VariationPromptStack",
+    "MAX_VARIATIONS",
+    "NODE_CLASS_MAPPINGS",
+    "NODE_DISPLAY_NAME_MAPPINGS",
+    "VARIATION_STACK_SOCKET",
+    "parse_auto_mask_box",
+    "run_h3_lockstep_single_step",
+]

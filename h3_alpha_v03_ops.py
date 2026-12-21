@@ -4063,6 +4063,11 @@ class AlphaV03CrystalLinear(nn.Module):
         self._kconcat_cache: Optional[Tuple[Tuple[Any, ...], KConcatNVFP4Pack]] = None
         self._preunpacked_fp4_cache: Optional[Tuple[torch.device, torch.Tensor, int, Optional[Tuple[Any, ...]]]] = None
         self._hp_idx_i64_cache: Optional[Tuple[torch.device, torch.Tensor]] = None
+        # Optional 1-block lockstep decoded INT8 weight reuse cache (Design B, T329; cleared on block exit!)
+        self._lockstep_w_i8_enabled: bool = False
+        self._lockstep_w_i8_cache: Optional[Tuple[torch.device, torch.Tensor, torch.Tensor]] = None
+        self._lockstep_w_i8_reuse_hits: int = 0
+        self._lockstep_w_i8_unpacks: int = 0
 
     @staticmethod
     def _normalize_preunpack_mode(mode: Union[str, bool]) -> str:
@@ -4101,6 +4106,17 @@ class AlphaV03CrystalLinear(nn.Module):
         self._kconcat_cache = None
         self._preunpacked_fp4_cache = None
         self._hp_idx_i64_cache = None
+        self._lockstep_w_i8_cache = None
+
+    def set_lockstep_w_i8_reuse(self, enabled: bool) -> None:
+        """Enable or disable 1-block lockstep decoded `w_i8` reuse (always clears cache when disabled)."""
+        self._lockstep_w_i8_enabled = bool(enabled)
+        if not self._lockstep_w_i8_enabled:
+            self._lockstep_w_i8_cache = None
+
+    def clear_lockstep_w_i8_cache(self) -> None:
+        """Immediately release transient 1-block decoded `w_i8` tensor (0 B cross-block retention)."""
+        self._lockstep_w_i8_cache = None
 
     def transient_cache_nbytes(self) -> int:
         """Exact byte footprint of all currently resident non-persistent runtime caches."""
@@ -4118,6 +4134,8 @@ class AlphaV03CrystalLinear(nn.Module):
             total += int(self._preunpacked_fp4_cache[1].nbytes)
         if self._hp_idx_i64_cache is not None:
             total += int(self._hp_idx_i64_cache[1].nbytes)
+        if self._lockstep_w_i8_cache is not None:
+            total += int(self._lockstep_w_i8_cache[1].nbytes + self._lockstep_w_i8_cache[2].nbytes)
         return total
 
     def reset_parameters(self) -> None:
@@ -5019,6 +5037,49 @@ class AlphaV03CrystalLinear(nn.Module):
         if self.active_precision_tier == "w4a8":
             w4a8_rs, w4a8_gr = self._get_w4a8_scales_transient(w_scale)
             u_sl, v_sl, _ = self._slice_active_uv(use_u, use_v)
+            # Design B (T329): Lockstep 1-block decoded `w_i8` reuse (unpack once on Base, zero dequant on variations!)
+            n_out = int(w_packed.shape[0])
+            if (
+                self._lockstep_w_i8_enabled
+                and self.group_size == 256
+                and (eff_in % 256 == 0)
+                and (n_out % 8 == 0)
+            ):
+                use_tri = bool(self.use_triton_if_available and x2d.is_cuda)
+                cached = self._lockstep_w_i8_cache
+                if cached is not None and cached[0] == dev:
+                    w_i8_cached, rs_cached = cached[1], cached[2]
+                    self._lockstep_w_i8_reuse_hits += 1
+                else:
+                    w_i8_cached = triton_unpack_lambda16_int8(
+                        w_packed, w4a8_gr, bits=self.bits, use_triton=use_tri
+                    )
+                    rs_cached = w4a8_rs
+                    self._lockstep_w_i8_cache = (dev, w_i8_cached, rs_cached)
+                    self._lockstep_w_i8_unpacks += 1
+                x_pad_b = F.pad(x2d, (0, eff_in - in_f), value=0.0) if eff_in > in_f else x2d
+                x_rot_b = rht256_bf16(x_pad_b, seed=self.rht_seed_in, inverse=False, use_triton=use_tri)
+                x_i8_b, s_x_b = quantize_rowwise_int8(x_rot_b, use_triton=use_tri)
+                xv_b: Optional[torch.Tensor] = None
+                u_t_b: Optional[torch.Tensor] = None
+                if u_sl is not None and v_sl is not None and int(u_sl.shape[1]) > 0:
+                    u_t_b = _comfy_cast_to_device(u_sl, dev, run_dtype)
+                    v_t_b = _comfy_cast_to_device(v_sl, dev, run_dtype)
+                    xv_b = torch.matmul(x2d.float(), v_t_b.float()) if dev.type == "cpu" else torch.matmul(x2d, v_t_b)
+                out_i32_b = _int_mm_padded_safe(x_i8_b, w_i8_cached)
+                out_b = apply_i32_rowcol_lr_bias_epilogue(
+                    out_i32_b,
+                    s_x_b,
+                    rs_cached,
+                    xv=xv_b,
+                    u=u_t_b,
+                    bias=bias,
+                    out_dtype=run_dtype,
+                    use_triton=use_tri,
+                )
+                if return_act_int8:
+                    return out_b, x_i8_b, s_x_b
+                return out_b
             return forward_lambda16_w4a8_safe(
                 x2d,
                 w_packed,

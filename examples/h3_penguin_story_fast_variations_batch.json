@@ -1,0 +1,1776 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "revision": 0,
+  "last_node_id": 30,
+  "last_link_id": 39,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MAINodes_H3AlphaV03Loader",
+      "pos": [
+        60,
+        80
+      ],
+      "size": [
+        440,
+        290
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            1,
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load MiniMax-H3 (Pure W4A8 Default)",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3AlphaV03Loader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_alpha_v04_surgical_9p14gb.safetensors",
+        "balanced_w4a8_early_sigma",
+        "bf16",
+        true,
+        0,
+        2.0,
+        false,
+        false,
+        "auto"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [
+        60,
+        418
+      ],
+      "size": [
+        440,
+        120
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            3,
+            4,
+            5,
+            6
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [
+        60,
+        586
+      ],
+      "size": [
+        440,
+        84
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            7,
+            8,
+            9,
+            10,
+            11
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Video VAE",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        60,
+        718
+      ],
+      "size": [
+        440,
+        84
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            12
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Audio VAE (FP32)",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      ]
+    },
+    {
+      "id": 25,
+      "type": "Note",
+      "pos": [
+        60,
+        850
+      ],
+      "size": [
+        440,
+        300
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Model Loader Notes (Alpha Λ16 vs Stock INT8)",
+      "color": "#173040",
+      "bgcolor": "#0e1d26",
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "MODEL LOADER OPTIONS (ZERO CODE CHANGE!)\n- Shipped Default: Node #1 uses MAINodes_H3AlphaV03Loader\n  (Pure W4A8 balanced_w4a8_early_sigma, early_sigma_steps=0).\n  Lockstep Design B (T329) decodes 1-block w_i8 ONCE on Base\n  and reuses it across all 3 variations with 0 stem dequant!\n- Stock INT8 ConvRot: Swap Node #1 with UNETLoader ->\n  minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors.\n- BF16: Works identically with any BF16 H3 checkpoint."
+      ]
+    },
+    {
+      "id": 5,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        610,
+        80
+      ],
+      "size": [
+        490,
+        290
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 7
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            13
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            14
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "Base Penguin Story & 73f 720p AV Latent",
+      "color": "#1d4433",
+      "bgcolor": "#122b20",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description:\n[Shot 1] Wide 35mm nature cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs and drifting snow mist in the distance. A fluffy grey-and-white emperor penguin chick stands center-frame on crisp snow, tilts its head curiously toward the camera, flaps its stubby wings excitedly, and waddles forward a few playful steps across the sparkling ice before letting out a joyful chirp. Locked tripod camera, crisp feather detail, golden polar sunlight, natural snow shadows.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone",
+        1344,
+        768,
+        73
+      ]
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [
+        610,
+        418
+      ],
+      "size": [
+        490,
+        212
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            15
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Variation 1 — Golden Crown & Royal Scarf",
+      "color": "#1d4433",
+      "bgcolor": "#122b20",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description:\n[Shot 1] Wide 35mm cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs. A royal emperor penguin chick wearing a gleaming miniature golden crown tilted on its head and a rich crimson velvet royal scarf wrapped around its neck stands center-frame, tilts its head proudly, flaps its wings excitedly, and waddles forward across the sparkling ice with a joyful chirp. Locked tripod camera, crisp golden crown reflections and woven velvet scarf detail, identical ice shelf background.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone"
+      ]
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "pos": [
+        610,
+        678
+      ],
+      "size": [
+        490,
+        212
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            16
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Variation 2 — Frost-Crystal Glowing Feathers",
+      "color": "#1d4433",
+      "bgcolor": "#122b20",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description:\n[Shot 1] Wide 35mm fantasy cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs. A bioluminescent frost-crystal emperor penguin chick whose fluffy feathers shimmer with translucent icy sapphire crystal facets and soft glowing cyan aurora light stands center-frame, tilts its head curiously, flaps its luminous crystalline wings excitedly, and waddles forward across the snow with a joyful chirp. Locked tripod camera, sparkling prismatic ice-crystal plumage, identical sunlit ice shelf background.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone"
+      ]
+    },
+    {
+      "id": 8,
+      "type": "CLIPTextEncode",
+      "pos": [
+        610,
+        938
+      ],
+      "size": [
+        490,
+        212
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            17
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Variation 3 — Explorer Goggles & Backpack",
+      "color": "#1d4433",
+      "bgcolor": "#122b20",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description:\n[Shot 1] Wide 35mm adventure cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs. An intrepid explorer emperor penguin chick wearing vintage brass-rimmed aviator goggles perched on its forehead and a bright scarlet expedition backpack with rolled yellow sleeping mat stands center-frame, tilts its head eagerly, flaps its wings excitedly, and waddles forward across the snow with a joyful chirp. Locked tripod camera, crisp brass goggle reflections and canvas backpack straps, identical ice shelf background.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone"
+      ]
+    },
+    {
+      "id": 9,
+      "type": "SolidMask",
+      "pos": [
+        1210,
+        80
+      ],
+      "size": [
+        460,
+        118
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [
+            18
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "ROI Canvas (0.0 Frozen Background)",
+      "color": "#633e12",
+      "bgcolor": "#3d270c",
+      "properties": {
+        "Node name for S&R": "SolidMask"
+      },
+      "widgets_values": [
+        0.0,
+        1344,
+        768
+      ]
+    },
+    {
+      "id": 10,
+      "type": "SolidMask",
+      "pos": [
+        1210,
+        246
+      ],
+      "size": [
+        460,
+        118
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [
+            19
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Penguin Subject Patch (1.0 Active ROI)",
+      "color": "#633e12",
+      "bgcolor": "#3d270c",
+      "properties": {
+        "Node name for S&R": "SolidMask"
+      },
+      "widgets_values": [
+        1.0,
+        480,
+        448
+      ]
+    },
+    {
+      "id": 11,
+      "type": "MaskComposite",
+      "pos": [
+        1210,
+        412
+      ],
+      "size": [
+        460,
+        146
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "destination",
+          "type": "MASK",
+          "link": 18
+        },
+        {
+          "name": "source",
+          "type": "MASK",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [
+            20
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Compose Subject ROI Mask (~20.8% Active)",
+      "color": "#633e12",
+      "bgcolor": "#3d270c",
+      "properties": {
+        "Node name for S&R": "MaskComposite"
+      },
+      "widgets_values": [
+        432,
+        224,
+        "add"
+      ]
+    },
+    {
+      "id": 12,
+      "type": "MAINodes_H3VariationPromptStack",
+      "pos": [
+        1210,
+        606
+      ],
+      "size": [
+        460,
+        344
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "positive_var_1",
+          "type": "CONDITIONING",
+          "link": 15
+        },
+        {
+          "name": "positive_var_2",
+          "type": "CONDITIONING",
+          "link": 16
+        },
+        {
+          "name": "positive_var_3",
+          "type": "CONDITIONING",
+          "link": 17
+        },
+        {
+          "name": "positive_var_4",
+          "type": "CONDITIONING",
+          "link": null
+        },
+        {
+          "name": "mask_var_1",
+          "type": "MASK",
+          "link": null
+        },
+        {
+          "name": "mask_var_2",
+          "type": "MASK",
+          "link": null
+        },
+        {
+          "name": "mask_var_3",
+          "type": "MASK",
+          "link": null
+        },
+        {
+          "name": "mask_var_4",
+          "type": "MASK",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "variation_stack",
+          "type": "H3_VARIATION_STACK",
+          "links": [
+            21
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "summary_json",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Penguin 3-Variation Prompt Stack",
+      "color": "#633e12",
+      "bgcolor": "#3d270c",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3VariationPromptStack"
+      },
+      "widgets_values": [
+        "Royal Crown",
+        1.0,
+        "Frost Crystal",
+        1.0,
+        "Explorer Pack",
+        1.0,
+        "Unused Slot 4",
+        1.0
+      ]
+    },
+    {
+      "id": 13,
+      "type": "BasicScheduler",
+      "pos": [
+        1210,
+        998
+      ],
+      "size": [
+        460,
+        152
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            22
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Sigmas (Simple · 25 Steps)",
+      "color": "#633e12",
+      "bgcolor": "#3d270c",
+      "properties": {
+        "Node name for S&R": "BasicScheduler"
+      },
+      "widgets_values": [
+        "simple",
+        25,
+        1.0
+      ]
+    },
+    {
+      "id": 14,
+      "type": "MAINodes_H3LockstepVariationBatchSampler",
+      "pos": [
+        1720,
+        80
+      ],
+      "size": [
+        510,
+        640
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        },
+        {
+          "name": "positive_base",
+          "type": "CONDITIONING",
+          "link": 13
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 14
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 22
+        },
+        {
+          "name": "roi_mask",
+          "type": "MASK",
+          "link": 20
+        },
+        {
+          "name": "variation_stack",
+          "type": "H3_VARIATION_STACK",
+          "link": 21
+        },
+        {
+          "name": "positive_var_1",
+          "type": "CONDITIONING",
+          "link": null
+        },
+        {
+          "name": "positive_var_2",
+          "type": "CONDITIONING",
+          "link": null
+        },
+        {
+          "name": "positive_var_3",
+          "type": "CONDITIONING",
+          "link": null
+        },
+        {
+          "name": "positive_var_4",
+          "type": "CONDITIONING",
+          "link": null
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "base_latent",
+          "type": "LATENT",
+          "links": [
+            23,
+            24
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "var1_latent",
+          "type": "LATENT",
+          "links": [
+            28
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "var2_latent",
+          "type": "LATENT",
+          "links": [
+            32
+          ],
+          "slot_index": 2
+        },
+        {
+          "name": "var3_latent",
+          "type": "LATENT",
+          "links": [
+            36
+          ],
+          "slot_index": 3
+        },
+        {
+          "name": "var4_latent",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 4
+        },
+        {
+          "name": "telemetry_json",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 5
+        }
+      ],
+      "title": "H3 Lockstep Sparse-ROI Variation Batch Sampler",
+      "color": "#633e12",
+      "bgcolor": "#3d270c",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3LockstepVariationBatchSampler"
+      },
+      "widgets_values": [
+        242731,
+        6,
+        1,
+        1,
+        0.6,
+        true,
+        false,
+        true,
+        1.0,
+        "0.20,0.20,0.80,0.85",
+        1.0
+      ]
+    },
+    {
+      "id": 26,
+      "type": "Note",
+      "pos": [
+        1720,
+        768
+      ],
+      "size": [
+        510,
+        382
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Batch-1 vs Batch-4 Speedups, 1-Block VRAM & Exact 0.0 Lock",
+      "color": "#4d3312",
+      "bgcolor": "#2a1c0a",
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "LOCKSTEP SPARSE-ROI SPEEDUPS & VRAM (T246 + T322 + T327 + T329)\n- Batch-1 (Base + 1 Variation @ 10-20% ROI): ~1.76x faster than\n  2x dense renders (~1.08x of a single Base pass!).\n- Batch-4 (Base + 3 Penguin Variations @ ~20.8% ROI): ~3.0x faster\n  than 4x independent dense renders (~1.22x-1.35x of 1 Base pass!).\n- Bounded 1-Block Transient VRAM: Only ~0.97 GiB transient (626 MiB\n  1-block K/V + 368 MiB decoded w_i8), freed after EVERY single block\n  (50x smaller than naive 50-block caching; 0 B leak!).\n- Exact 0.0 Isolation: Background outside ROI mask & 4D stereo\n  audio stay bit-exact 0.0 locked to Base; zero cross-variation bleed.\n- Tip: Replace Node #11 with a SAM2/SAM3 tracked 3D MASK for moving\n  subjects, or raise step_stride=2 for extra post-fork speedup!"
+      ]
+    },
+    {
+      "id": 24,
+      "type": "VAEDecodeAudio",
+      "pos": [
+        2340,
+        1040
+      ],
+      "size": [
+        320,
+        110
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 23
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            26,
+            30,
+            34,
+            38
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Shared 32 kHz Stereo Audio",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 27,
+      "type": "Note",
+      "pos": [
+        2710,
+        1040
+      ],
+      "size": [
+        750,
+        110
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "4-Way Output Note (Exact 0.0 Audio & BG Lock)",
+      "color": "#382248",
+      "bgcolor": "#1f1329",
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "All 4 clips share exact 0.0-locked 32 kHz stereo audio & identical Antarctic ice-shelf background outside the ROI mask.\nInspect telemetry_json (Node #14 output slot 5) for wall_s, peak_vram_gib, ffn_packed_calls, sparse_roi_calls, w_i8_reuses & outside_bg_max_abs_err."
+      ]
+    },
+    {
+      "id": 15,
+      "type": "VAEDecode",
+      "pos": [
+        2340,
+        80
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 24
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            25
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Video · Base Penguin Story",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 16,
+      "type": "CreateVideo",
+      "pos": [
+        2710,
+        80
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 25
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 26
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            27
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux 24 fps AV · Base Penguin Story",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 17,
+      "type": "SaveVideo",
+      "pos": [
+        3080,
+        80
+      ],
+      "size": [
+        380,
+        196
+      ],
+      "flags": {},
+      "order": 20,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 27
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "title": "Save Clip · Base Penguin Story",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/h3_penguin_story_base",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 18,
+      "type": "VAEDecode",
+      "pos": [
+        2340,
+        320
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 28
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            29
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Video · Var 1 · Royal Crown",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 19,
+      "type": "CreateVideo",
+      "pos": [
+        2710,
+        320
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 29
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 30
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            31
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux 24 fps AV · Var 1 · Royal Crown",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 20,
+      "type": "SaveVideo",
+      "pos": [
+        3080,
+        320
+      ],
+      "size": [
+        380,
+        196
+      ],
+      "flags": {},
+      "order": 23,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 31
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "title": "Save Clip · Var 1 · Royal Crown",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/h3_penguin_story_var1_royal",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 21,
+      "type": "VAEDecode",
+      "pos": [
+        2340,
+        560
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 32
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            33
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Video · Var 2 · Frost Crystal",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 22,
+      "type": "CreateVideo",
+      "pos": [
+        2710,
+        560
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 25,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 33
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 34
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            35
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux 24 fps AV · Var 2 · Frost Crystal",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 23,
+      "type": "SaveVideo",
+      "pos": [
+        3080,
+        560
+      ],
+      "size": [
+        380,
+        196
+      ],
+      "flags": {},
+      "order": 26,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 35
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "title": "Save Clip · Var 2 · Frost Crystal",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/h3_penguin_story_var2_crystal",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 28,
+      "type": "VAEDecode",
+      "pos": [
+        2340,
+        800
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 27,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 36
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 11
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            37
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Video · Var 3 · Explorer Backpack",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 29,
+      "type": "CreateVideo",
+      "pos": [
+        2710,
+        800
+      ],
+      "size": [
+        320,
+        196
+      ],
+      "flags": {},
+      "order": 28,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 37
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 38
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            39
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux 24 fps AV · Var 3 · Explorer Backpack",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 30,
+      "type": "SaveVideo",
+      "pos": [
+        3080,
+        800
+      ],
+      "size": [
+        380,
+        196
+      ],
+      "flags": {},
+      "order": 29,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 39
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "title": "Save Clip · Var 3 · Explorer Backpack",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/h3_penguin_story_var3_explorer",
+        "auto",
+        "auto"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      13,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      1,
+      0,
+      14,
+      0,
+      "MODEL"
+    ],
+    [
+      3,
+      2,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      2,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      5,
+      2,
+      0,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      6,
+      2,
+      0,
+      8,
+      0,
+      "CLIP"
+    ],
+    [
+      7,
+      3,
+      0,
+      5,
+      1,
+      "VAE"
+    ],
+    [
+      8,
+      3,
+      0,
+      15,
+      1,
+      "VAE"
+    ],
+    [
+      9,
+      3,
+      0,
+      18,
+      1,
+      "VAE"
+    ],
+    [
+      10,
+      3,
+      0,
+      21,
+      1,
+      "VAE"
+    ],
+    [
+      11,
+      3,
+      0,
+      28,
+      1,
+      "VAE"
+    ],
+    [
+      12,
+      4,
+      0,
+      24,
+      1,
+      "VAE"
+    ],
+    [
+      13,
+      5,
+      0,
+      14,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      14,
+      5,
+      1,
+      14,
+      2,
+      "LATENT"
+    ],
+    [
+      15,
+      6,
+      0,
+      12,
+      0,
+      "CONDITIONING"
+    ],
+    [
+      16,
+      7,
+      0,
+      12,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      17,
+      8,
+      0,
+      12,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      18,
+      9,
+      0,
+      11,
+      0,
+      "MASK"
+    ],
+    [
+      19,
+      10,
+      0,
+      11,
+      1,
+      "MASK"
+    ],
+    [
+      20,
+      11,
+      0,
+      14,
+      4,
+      "MASK"
+    ],
+    [
+      21,
+      12,
+      0,
+      14,
+      5,
+      "H3_VARIATION_STACK"
+    ],
+    [
+      22,
+      13,
+      0,
+      14,
+      3,
+      "SIGMAS"
+    ],
+    [
+      23,
+      14,
+      0,
+      24,
+      0,
+      "LATENT"
+    ],
+    [
+      24,
+      14,
+      0,
+      15,
+      0,
+      "LATENT"
+    ],
+    [
+      25,
+      15,
+      0,
+      16,
+      0,
+      "IMAGE"
+    ],
+    [
+      26,
+      24,
+      0,
+      16,
+      1,
+      "AUDIO"
+    ],
+    [
+      27,
+      16,
+      0,
+      17,
+      0,
+      "VIDEO"
+    ],
+    [
+      28,
+      14,
+      1,
+      18,
+      0,
+      "LATENT"
+    ],
+    [
+      29,
+      18,
+      0,
+      19,
+      0,
+      "IMAGE"
+    ],
+    [
+      30,
+      24,
+      0,
+      19,
+      1,
+      "AUDIO"
+    ],
+    [
+      31,
+      19,
+      0,
+      20,
+      0,
+      "VIDEO"
+    ],
+    [
+      32,
+      14,
+      2,
+      21,
+      0,
+      "LATENT"
+    ],
+    [
+      33,
+      21,
+      0,
+      22,
+      0,
+      "IMAGE"
+    ],
+    [
+      34,
+      24,
+      0,
+      22,
+      1,
+      "AUDIO"
+    ],
+    [
+      35,
+      22,
+      0,
+      23,
+      0,
+      "VIDEO"
+    ],
+    [
+      36,
+      14,
+      3,
+      28,
+      0,
+      "LATENT"
+    ],
+    [
+      37,
+      28,
+      0,
+      29,
+      0,
+      "IMAGE"
+    ],
+    [
+      38,
+      24,
+      0,
+      29,
+      1,
+      "AUDIO"
+    ],
+    [
+      39,
+      29,
+      0,
+      30,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "1. Model & VAEs",
+      "bounding": [
+        30,
+        10,
+        500,
+        1180
+      ],
+      "color": "#2b5c7e",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "2. Base Penguin Story + 3 Variation Prompts",
+      "bounding": [
+        580,
+        10,
+        550,
+        1180
+      ],
+      "color": "#2a5d46",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "3. ROI Mask & Lockstep Variation Batch",
+      "bounding": [
+        1180,
+        10,
+        1080,
+        1180
+      ],
+      "color": "#8a5a1e",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 4,
+      "title": "4. Decode & Save 4-Way Penguin Story",
+      "bounding": [
+        2310,
+        10,
+        1180,
+        1180
+      ],
+      "color": "#5e3a78",
+      "font_size": 22,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.45,
+      "offset": [
+        30,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

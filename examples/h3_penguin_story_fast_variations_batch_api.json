@@ -1,0 +1,442 @@
+{
+  "1": {
+    "class_type": "MAINodes_H3AlphaV03Loader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_alpha_v04_surgical_9p14gb.safetensors",
+      "runtime_mode": "balanced_w4a8_early_sigma",
+      "compute_dtype": "bf16",
+      "use_triton_if_available": true,
+      "early_sigma_steps": 0,
+      "early_sigma_cutoff": 2.0,
+      "verify_crystal_integrity": false,
+      "audio_w4a8_split": false,
+      "int8_w8a8_n_strip": "auto"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 (Pure W4A8 Default)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (FP32)"
+    }
+  },
+  "5": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "prompt": "integrated_multimodal_description:\n[Shot 1] Wide 35mm nature cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs and drifting snow mist in the distance. A fluffy grey-and-white emperor penguin chick stands center-frame on crisp snow, tilts its head curiously toward the camera, flaps its stubby wings excitedly, and waddles forward a few playful steps across the sparkling ice before letting out a joyful chirp. Locked tripod camera, crisp feather detail, golden polar sunlight, natural snow shadows.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone",
+      "width": 1344,
+      "height": 768,
+      "length": 73,
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Base Penguin Story & 73f 720p AV Latent"
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "integrated_multimodal_description:\n[Shot 1] Wide 35mm cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs. A royal emperor penguin chick wearing a gleaming miniature golden crown tilted on its head and a rich crimson velvet royal scarf wrapped around its neck stands center-frame, tilts its head proudly, flaps its wings excitedly, and waddles forward across the sparkling ice with a joyful chirp. Locked tripod camera, crisp golden crown reflections and woven velvet scarf detail, identical ice shelf background.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Variation 1 — Golden Crown & Royal Scarf"
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "integrated_multimodal_description:\n[Shot 1] Wide 35mm fantasy cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs. A bioluminescent frost-crystal emperor penguin chick whose fluffy feathers shimmer with translucent icy sapphire crystal facets and soft glowing cyan aurora light stands center-frame, tilts its head curiously, flaps its luminous crystalline wings excitedly, and waddles forward across the snow with a joyful chirp. Locked tripod camera, sparkling prismatic ice-crystal plumage, identical sunlit ice shelf background.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Variation 2 — Frost-Crystal Glowing Feathers"
+    }
+  },
+  "8": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "integrated_multimodal_description:\n[Shot 1] Wide 35mm adventure cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs. An intrepid explorer emperor penguin chick wearing vintage brass-rimmed aviator goggles perched on its forehead and a bright scarlet expedition backpack with rolled yellow sleeping mat stands center-frame, tilts its head eagerly, flaps its wings excitedly, and waddles forward across the snow with a joyful chirp. Locked tripod camera, crisp brass goggle reflections and canvas backpack straps, identical ice shelf background.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Variation 3 — Explorer Goggles & Backpack"
+    }
+  },
+  "9": {
+    "class_type": "SolidMask",
+    "inputs": {
+      "value": 0.0,
+      "width": 1344,
+      "height": 768
+    },
+    "_meta": {
+      "title": "ROI Canvas (0.0 Frozen Background)"
+    }
+  },
+  "10": {
+    "class_type": "SolidMask",
+    "inputs": {
+      "value": 1.0,
+      "width": 480,
+      "height": 448
+    },
+    "_meta": {
+      "title": "Penguin Subject Patch (1.0 Active ROI)"
+    }
+  },
+  "11": {
+    "class_type": "MaskComposite",
+    "inputs": {
+      "destination": [
+        "9",
+        0
+      ],
+      "source": [
+        "10",
+        0
+      ],
+      "x": 432,
+      "y": 224,
+      "operation": "add"
+    },
+    "_meta": {
+      "title": "Compose Subject ROI Mask (~20.8% Active)"
+    }
+  },
+  "12": {
+    "class_type": "MAINodes_H3VariationPromptStack",
+    "inputs": {
+      "var1_label": "Royal Crown",
+      "var1_strength": 1.0,
+      "var2_label": "Frost Crystal",
+      "var2_strength": 1.0,
+      "var3_label": "Explorer Pack",
+      "var3_strength": 1.0,
+      "var4_label": "Unused Slot 4",
+      "var4_strength": 1.0,
+      "positive_var_1": [
+        "6",
+        0
+      ],
+      "positive_var_2": [
+        "7",
+        0
+      ],
+      "positive_var_3": [
+        "8",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Penguin 3-Variation Prompt Stack"
+    }
+  },
+  "13": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 25,
+      "denoise": 1.0,
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Sigmas (Simple · 25 Steps)"
+    }
+  },
+  "14": {
+    "class_type": "MAINodes_H3LockstepVariationBatchSampler",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive_base": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "5",
+        1
+      ],
+      "sigmas": [
+        "13",
+        0
+      ],
+      "seed": 242731,
+      "fork_step": 6,
+      "step_stride": 1,
+      "halo_hops": 1,
+      "dense_fallback_threshold": 0.6,
+      "reuse_lambda16_w_i8": true,
+      "use_spark_kv_compress": false,
+      "lock_audio_to_base": true,
+      "variation_strength": 1.0,
+      "auto_mask_box": "0.20,0.20,0.80,0.85",
+      "roi_mask": [
+        "11",
+        0
+      ],
+      "variation_stack": [
+        "12",
+        0
+      ],
+      "cfg": 1.0
+    },
+    "_meta": {
+      "title": "H3 Lockstep Sparse-ROI Variation Batch Sampler"
+    }
+  },
+  "24": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "14",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Shared 32 kHz Stereo Audio"
+    }
+  },
+  "15": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "14",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video · Base Penguin Story"
+    }
+  },
+  "16": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "15",
+        0
+      ],
+      "audio": [
+        "24",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux 24 fps AV · Base Penguin Story"
+    }
+  },
+  "17": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/h3_penguin_story_base",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "16",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Clip · Base Penguin Story"
+    }
+  },
+  "18": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "14",
+        1
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video · Var 1 · Royal Crown"
+    }
+  },
+  "19": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "18",
+        0
+      ],
+      "audio": [
+        "24",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux 24 fps AV · Var 1 · Royal Crown"
+    }
+  },
+  "20": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/h3_penguin_story_var1_royal",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "19",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Clip · Var 1 · Royal Crown"
+    }
+  },
+  "21": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "14",
+        2
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video · Var 2 · Frost Crystal"
+    }
+  },
+  "22": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "21",
+        0
+      ],
+      "audio": [
+        "24",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux 24 fps AV · Var 2 · Frost Crystal"
+    }
+  },
+  "23": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/h3_penguin_story_var2_crystal",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "22",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Clip · Var 2 · Frost Crystal"
+    }
+  },
+  "28": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "14",
+        3
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video · Var 3 · Explorer Backpack"
+    }
+  },
+  "29": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "28",
+        0
+      ],
+      "audio": [
+        "24",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux 24 fps AV · Var 3 · Explorer Backpack"
+    }
+  },
+  "30": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/h3_penguin_story_var3_explorer",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "29",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Clip · Var 3 · Explorer Backpack"
+    }
+  }
+}
