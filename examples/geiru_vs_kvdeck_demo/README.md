@@ -1,6 +1,6 @@
 # Geiru vs KVDeck Multi-Room Cutaway & Return Demo
 
-> **Huge thanks to Roy (`geiru_context_suite >= 1.1.49`)** for building Geiru Context Suite and iterating on `H3ClownKeyframe` (`keystone front` / `capstone front` + built-in `front_late_lock` & `back_late_lock`). These two side-by-side workflows let you—and Roy—reproduce our exact **Room A → Cutaway Room B → Return to Room A** test set, poke every dial, and compare or combine both approaches directly in ComfyUI!
+> **Huge thanks to Roy (`geiru_context_suite >= 1.1.49`)** — Roy's Geiru Context Suite (`H3ClownKeyframe` `keystone front` / `capstone front` + built-in `front_late_lock` & `back_late_lock`) was a huge inspiration for taking our LLM **KVDeck** memory primitives and exploring how they apply in MiniMax H3! These two side-by-side workflows let you—and Roy—reproduce our exact **Room A → Cutaway Room B → Return to Room A** test set, poke every dial, and compare or combine both approaches directly in ComfyUI.
 
 > [!IMPORTANT]
 > **Geiru / Clown Version Requirement:** Both workflows use `H3ClownKeyframe` with the `geiru_context_suite >= 1.1.49` 6-widget layout (`enabled`, `placement`, `source_clip`, `latent_folder`, `front_late_lock`, `back_late_lock`). **Update Geiru / Clown (`geiru_context_suite >= 1.1.49`) if you hit missing-node or widget mismatch errors!**
@@ -32,7 +32,7 @@ Both workflows run the exact same 3-shot narrative so results are apples-to-appl
 ### 1. Geiru `keystone front` (`f=0`) vs `capstone front` (`f=102`)
 - **`keystone front` (`f=0`):** Locks Shot 1's opening frame (`f=0`, cleanest un-drifted frame before any mid-clip motion) into Shot 3's latent 0. Great when Room A's state hasn't changed, though if a prop was moved during Shot 1 (like the lifted chalice), `f=0` still shows the chalice on the pedestal.
 - **`capstone front` (`f=102`):** Locks Shot 1's last single-frame latent (`f=102` on a `107f` clip), capturing the room *after* the Shot 1 action while still starting from a clean 1-frame slot.
-- **`front_late_lock` / `back_late_lock`:** Try raising `front_late_lock` (`0 → 2..4`) if you want Shot 3's opening motion to break free before the anchor locks in.
+- **`front_late_lock` / `back_late_lock`:** Inside a continuous same-scene `Geiru Context` chain (`held_0 = True`), raising `front_late_lock` (`0 → 2..4`) lets the carried context frame lead early steps before the keystone locks in. On a hard room cutaway with no carried `Geiru Context` (`held_0 = False`), `H3ClownKeyframe` automatically keeps step-0 lock.
 
 ### 2. KVDeck `H3SceneBankStore` + `H3DynamicRoomBrick` (`AutoShear` + `ProKV-E8P`) + `H3SurgicalRetake`
 - **`MAINodes_H3SceneBankStore`:** Stores the compiled T1 room text brick (`room_a_sanctum`) in RAM-cached scene memory across arbitrary cutaways.
