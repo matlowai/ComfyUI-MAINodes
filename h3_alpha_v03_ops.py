@@ -836,6 +836,157 @@ def decode_bw16_subblock4x4_cpu(codes: np.ndarray, bits: int = DEFAULT_BITS) -> 
     return out
 
 
+_SB4_TORCH_DECODE_CACHE: Dict[Tuple[int, torch.device], Dict[str, Any]] = {}
+
+
+def _get_bw16_subblock4x4_torch_decode_tables(bits: int, device: torch.device | str) -> Dict[str, Any]:
+    """Per-device cached `int64` / `float32` tables for pure-PyTorch on-device `Λ_16` unranking."""
+    dev = torch.device(device)
+    key = (int(bits), dev)
+    cached = _SB4_TORCH_DECODE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    gtbl = get_bw16_subblock4x4_tables_gpu(bits, dev)
+    mn2 = int(gtbl.max_norm2)
+    b_int_pad = int(gtbl.b_int_pad)
+
+    if gtbl.use_u32:
+        cdf_half_i64 = (gtbl.cdf_half.to(torch.int64) & 0xFFFFFFFF).reshape(3, 3, mn2 + 1, 2, 16)[..., :10].contiguous()
+        cdf_int_i64 = (gtbl.cdf_int.to(torch.int64) & 0xFFFFFFFF).reshape(3, 3, mn2 + 1, 2, b_int_pad)[..., : mn2 + 1].contiguous()
+    else:
+        cdf_half_i64 = gtbl.cdf_half.to(torch.int64).reshape(3, 3, mn2 + 1, 2, 16)[..., :10].contiguous()
+        cdf_int_i64 = gtbl.cdf_int.to(torch.int64).reshape(3, 3, mn2 + 1, 2, b_int_pad)[..., : mn2 + 1].contiguous()
+
+    entry = {
+        "max_norm2": mn2,
+        "total_points": int(BW16_SPECS[bits]["total_points"]),
+        "coset_offsets": gtbl.coset_offsets.to(torch.int64),
+        "coset_wcls": gtbl.coset_wcls.to(torch.int64),
+        "half4_lut_u16": gtbl.half4_lut_u16.to(torch.int64),
+        "half4_bkt_off": gtbl.half4_bkt_off.to(torch.int64),
+        "half4_bkt_cnt": gtbl.half4_bkt_cnt.to(torch.int64),
+        "int4_lut_u16": gtbl.int4_lut_u16.to(torch.int64),
+        "int4_par_base": gtbl.int4_par_base.to(torch.int64),
+        "int4_bkt_off": gtbl.int4_bkt_off.to(torch.int64),
+        "int4_bkt_cnt": gtbl.int4_bkt_cnt.to(torch.int64),
+        "cdf_half_i64": cdf_half_i64,
+        "cdf_int_i64": cdf_int_i64,
+        "inv_perms": torch.from_numpy(RM14_INV_PERMS.astype(np.int64).copy()).to(device=dev),
+        "nib_to_val": torch.from_numpy(E2M1_NIBBLE_TO_VAL.astype(np.float32).copy()).to(device=dev),
+    }
+    _SB4_TORCH_DECODE_CACHE[key] = entry
+    return entry
+
+
+@torch.no_grad()
+def decode_bw16_subblock4x4_torch(
+    codes: torch.Tensor,
+    bits: int = DEFAULT_BITS,
+    *,
+    chunk_blocks: int = 262144,
+) -> torch.Tensor:
+    """Vectorized pure-PyTorch on-device `4x4D` homogeneous sub-block unranker (`[...] -> float32 [..., 16]`).
+
+    Stays 100% on `codes.device` (zero `.cpu()` / `.numpy()` bounces) and matches
+    `decode_bw16_subblock4x4_cpu` and the Triton kernels bit-for-bit.
+    """
+    orig_shape = codes.shape
+    dev = codes.device
+    dtbl = _get_bw16_subblock4x4_torch_decode_tables(bits, dev)
+    mn2: int = dtbl["max_norm2"]
+    coset_offsets: torch.Tensor = dtbl["coset_offsets"]
+    coset_wcls: torch.Tensor = dtbl["coset_wcls"]
+    half4_lut_u16: torch.Tensor = dtbl["half4_lut_u16"]
+    half4_bkt_off: torch.Tensor = dtbl["half4_bkt_off"]
+    half4_bkt_cnt: torch.Tensor = dtbl["half4_bkt_cnt"]
+    int4_lut_u16: torch.Tensor = dtbl["int4_lut_u16"]
+    int4_par_base: torch.Tensor = dtbl["int4_par_base"]
+    int4_bkt_off: torch.Tensor = dtbl["int4_bkt_off"]
+    int4_bkt_cnt: torch.Tensor = dtbl["int4_bkt_cnt"]
+    cdf_half_i64: torch.Tensor = dtbl["cdf_half_i64"]
+    cdf_int_i64: torch.Tensor = dtbl["cdf_int_i64"]
+    inv_perms: torch.Tensor = dtbl["inv_perms"]
+    nib_to_val: torch.Tensor = dtbl["nib_to_val"]
+
+    h_lut_max = int(half4_lut_u16.shape[0]) - 1
+    i_lut_max = int(int4_lut_u16.shape[0]) - 1
+
+    flat = codes.reshape(-1).to(torch.int64)
+    n_tot = int(flat.shape[0])
+    out = torch.empty((n_tot, 16), device=dev, dtype=torch.float32)
+
+    for s0 in range(0, n_tot, chunk_blocks):
+        s1 = min(n_tot, s0 + chunk_blocks)
+        c = flat[s0:s1]
+        m = int(c.shape[0])
+        ci = torch.searchsorted(coset_offsets[1:], c, right=True).clamp(0, 31)
+        rem_rank = c - coset_offsets[ci]
+        wcls = coset_wcls[ci]
+        n_half_stages = wcls * 2
+        rem_n2 = torch.full((m,), mn2, device=dev, dtype=torch.int64)
+        need_par = torch.zeros((m,), device=dev, dtype=torch.int64)
+        zero = torch.zeros_like(rem_rank)
+        nibs_perm = torch.empty((m, 16), device=dev, dtype=torch.int64)
+
+        for s in range(3):
+            is_half = s < n_half_stages
+
+            cdf_h_row = cdf_half_i64[wcls, s, rem_n2, need_par]
+            hb = torch.searchsorted(cdf_h_row, rem_rank.unsqueeze(-1), right=True).squeeze(-1).clamp(0, 9)
+            h_prev = torch.where(
+                hb > 0,
+                cdf_h_row.gather(1, (hb - 1).clamp(min=0).unsqueeze(-1)).squeeze(-1),
+                zero,
+            )
+            h_in = (rem_rank - h_prev).clamp(min=0)
+            h_cnt = half4_bkt_cnt[hb]
+            h_next_rem = torch.div(h_in, h_cnt, rounding_mode="floor")
+            h_li = h_in - h_next_rem * h_cnt
+            h_nib16 = half4_lut_u16[(half4_bkt_off[hb] + h_li).clamp(0, h_lut_max)]
+            h_dn2 = 1 + 2 * (hb >> 1)
+            h_dpar = hb & 1
+
+            cdf_i_row = cdf_int_i64[wcls, s, rem_n2, need_par]
+            ib = torch.searchsorted(cdf_i_row, rem_rank.unsqueeze(-1), right=True).squeeze(-1).clamp(0, mn2)
+            i_prev = torch.where(
+                ib > 0,
+                cdf_i_row.gather(1, (ib - 1).clamp(min=0).unsqueeze(-1)).squeeze(-1),
+                zero,
+            )
+            i_in = (rem_rank - i_prev).clamp(min=0)
+            i_cnt = int4_bkt_cnt[ib]
+            i_next_rem = torch.div(i_in, i_cnt, rounding_mode="floor")
+            i_li = i_in - i_next_rem * i_cnt
+            i_nib16 = int4_lut_u16[(int4_bkt_off[ib] + i_li).clamp(0, i_lut_max)]
+            i_dn2 = ib
+            i_dpar = ib & 1
+
+            rem_rank = torch.where(is_half, h_next_rem, i_next_rem)
+            rem_n2 = (rem_n2 - torch.where(is_half, h_dn2, i_dn2)).clamp(min=0)
+            need_par = need_par ^ torch.where(is_half, h_dpar, i_dpar)
+            nib16_s = torch.where(is_half, h_nib16, i_nib16)
+
+            base = s * 4
+            nibs_perm[:, base + 0] = nib16_s & 0xF
+            nibs_perm[:, base + 1] = (nib16_s >> 4) & 0xF
+            nibs_perm[:, base + 2] = (nib16_s >> 8) & 0xF
+            nibs_perm[:, base + 3] = (nib16_s >> 12) & 0xF
+
+        is_h3 = 3 < n_half_stages
+        h3_nib = half4_lut_u16[(need_par * 128 + rem_rank).clamp(0, h_lut_max)]
+        i3_nib = int4_lut_u16[(int4_par_base[need_par] + rem_rank).clamp(0, i_lut_max)]
+        nib16_3 = torch.where(is_h3, h3_nib, i3_nib)
+        nibs_perm[:, 12] = nib16_3 & 0xF
+        nibs_perm[:, 13] = (nib16_3 >> 4) & 0xF
+        nibs_perm[:, 14] = (nib16_3 >> 8) & 0xF
+        nibs_perm[:, 15] = (nib16_3 >> 12) & 0xF
+
+        nibs = torch.gather(nibs_perm, 1, inv_perms[ci])
+        out[s0:s1] = nib_to_val[nibs]
+
+    return out.reshape(*orig_shape, 16)
+
+
 @torch.no_grad()
 def pack_bw16_codes(codes_i64: torch.Tensor, bits: int = DEFAULT_BITS) -> torch.Tensor:
     """Pack `[out_f, n_groups * 16]` `int64` codes into coalesced `uint8 [out_f, n_groups * B_grp]`."""
@@ -2595,10 +2746,8 @@ def unpack_lambda16_rotated_weight(
         )
         return out_bf16 if dtype == torch.bfloat16 else out_bf16.to(dtype=dtype)
 
-    codes = unpack_bw16_codes(packed_codes.detach().cpu(), bits=bits).numpy()
-    q_unscaled = torch.from_numpy(decode_bw16_subblock4x4_cpu(codes.reshape(-1), bits=bits)).to(
-        device=packed_codes.device, dtype=torch.float32
-    ).reshape(out_f, eff_in)
+    codes = unpack_bw16_codes(packed_codes, bits=bits)
+    q_unscaled = decode_bw16_subblock4x4_torch(codes.reshape(-1), bits=bits).reshape(out_f, eff_in)
     s_true = weight_scale.to(device=packed_codes.device, dtype=torch.float32) * float(alpha_w)
     q_rot = (q_unscaled.reshape(out_f, n_groups, group_size) * s_true.unsqueeze(-1)).reshape(out_f, eff_in)
     return q_rot.to(dtype=dtype)
@@ -2676,8 +2825,8 @@ def unpack_lambda16_nibbles_into(
         )
         return out_u8[:n_rows]
 
-    codes = unpack_bw16_codes(packed_codes[row_offset : row_offset + n_rows].detach().cpu(), bits=bits).numpy()
-    q_unscaled = torch.from_numpy(decode_bw16_subblock4x4_cpu(codes.reshape(-1), bits=bits)).reshape(n_rows, eff_in)
+    codes = unpack_bw16_codes(packed_codes[row_offset : row_offset + n_rows], bits=bits)
+    q_unscaled = decode_bw16_subblock4x4_torch(codes.reshape(-1), bits=bits).reshape(n_rows, eff_in)
     nib = e8ops.encode_e2m1_nibbles_torch(q_unscaled).to(device=out_u8.device)
     out_u8[:n_rows, : eff_in // 2].copy_(nib)
     return out_u8[:n_rows]
@@ -2816,8 +2965,8 @@ def unpack_lambda16_int8_l2_slab_into(
         )
         return out_i8[:n_rows]
 
-    codes = unpack_bw16_codes(packed_codes[row_offset : row_offset + n_rows].detach().cpu(), bits=bits).numpy()
-    q_unscaled = torch.from_numpy(decode_bw16_subblock4x4_cpu(codes.reshape(-1), bits=bits)).to(
+    codes = unpack_bw16_codes(packed_codes[row_offset : row_offset + n_rows], bits=bits)
+    q_unscaled = decode_bw16_subblock4x4_torch(codes.reshape(-1), bits=bits).to(
         device=out_i8.device, dtype=torch.float32
     ).reshape(n_rows, n_groups, 256)
     ratio_f32 = group_to_row_ratio[row_offset : row_offset + n_rows].to(device=out_i8.device, dtype=torch.float32)

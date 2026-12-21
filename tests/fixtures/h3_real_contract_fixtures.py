@@ -3,7 +3,7 @@
 
 Replays exact ComfyUI production container & wrapper contracts on CPU in < 100 ms:
   - `DuckNestedTensor`: exact mirror of `comfy.nested_tensor.NestedTensor`
-    (`torch.is_tensor(nt) == False`, no `.detach()`, `.unbind()` -> `[video_5d, audio_3d]`).
+    (`torch.is_tensor(nt) == False`, no `.detach()`, `.unbind()` -> `[video_5d, audio_4d]`).
   - `make_nested_av_latent`: returns real `comfy.nested_tensor.NestedTensor` when importable,
     falling back to `DuckNestedTensor` for bare CI environments.
   - `make_comfy_audio_32khz`: real 32 kHz stereo ComfyUI `AUDIO` dict (`[1, 2, S]`).
@@ -99,18 +99,19 @@ def make_nested_av_latent(
     lt: int = 4,
     lh: int = 6,
     lw: int = 8,
-    aud_channels: int = 8,
+    aud_channels: int = 32,
+    aud_stereo: int = 2,
     aud_len: int = 16,
     dtype: torch.dtype = torch.float32,
     seed: int = 42,
     prefer_comfy: bool = True,
 ) -> Any:
-    """Create a real-contract ComfyUI NestedTensor AV latent `[video_5d, audio_3d]`."""
+    """Create a real-contract ComfyUI NestedTensor AV latent `[video_5d, audio_4d_stereo]`."""
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     video_5d = torch.randn((batch, vid_channels, lt, lh, lw), generator=gen, dtype=dtype)
-    audio_3d = torch.randn((batch, aud_channels, aud_len), generator=gen, dtype=dtype)
+    audio_4d = torch.randn((batch, aud_channels, aud_stereo, aud_len), generator=gen, dtype=dtype)
     nt_cls = _resolve_nested_tensor_cls(prefer_comfy=prefer_comfy)
-    return nt_cls([video_5d, audio_3d])
+    return nt_cls([video_5d, audio_4d])
 
 
 def make_packed_av_latent(
@@ -120,7 +121,8 @@ def make_packed_av_latent(
     lt: int = 4,
     lh: int = 6,
     lw: int = 8,
-    aud_channels: int = 8,
+    aud_channels: int = 32,
+    aud_stereo: int = 2,
     aud_len: int = 16,
     dtype: torch.dtype = torch.float32,
     seed: int = 42,
@@ -128,10 +130,10 @@ def make_packed_av_latent(
     """Create a flat packed 3D AV latent `(B, 1, N_v + N_a)` + `latent_shapes` mirroring live ComfyUI H3."""
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     v_shape = (int(batch), int(vid_channels), int(lt), int(lh), int(lw))
-    a_shape = (int(batch), int(aud_channels), int(aud_len))
+    a_shape = (int(batch), int(aud_channels), int(aud_stereo), int(aud_len))
     video_5d = torch.randn(v_shape, generator=gen, dtype=dtype)
-    audio_3d = torch.randn(a_shape, generator=gen, dtype=dtype)
-    packed = torch.cat([video_5d.reshape(int(batch), 1, -1), audio_3d.reshape(int(batch), 1, -1)], dim=-1)
+    audio_4d = torch.randn(a_shape, generator=gen, dtype=dtype)
+    packed = torch.cat([video_5d.reshape(int(batch), 1, -1), audio_4d.reshape(int(batch), 1, -1)], dim=-1)
     return packed, [v_shape, a_shape]
 
 

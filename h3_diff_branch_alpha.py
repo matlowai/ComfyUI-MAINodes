@@ -187,9 +187,14 @@ def _apply_active_mask_lock(
     c_dict: Optional[Dict[str, Any]] = None,
 ) -> Any:
     if _is_nested_tensor(v_base) and _is_nested_tensor(v_pred):
+        b_parts = v_base.unbind()
+        p_parts = v_pred.unbind()
+        # In multimodal AV NestedTensors (5D video + 4D stereo H3 audio), mask strictly 5D video
+        # and pass 4D stereo audio untouched; fall back to 4D only for image-only batches.
+        target_ndims = (5,) if any(bp.ndim == 5 for bp in b_parts) else (4,)
         out_parts = [
-            _apply_active_mask_lock(bp, pp, active_mask, mask_cache, base_cache) if bp.ndim in (4, 5) else pp
-            for bp, pp in zip(v_base.unbind(), v_pred.unbind())
+            _apply_active_mask_lock(bp, pp, active_mask, mask_cache, base_cache) if bp.ndim in target_ndims else pp
+            for bp, pp in zip(b_parts, p_parts)
         ]
         return _rebuild_nested(v_pred, out_parts)
     shape = tuple(v_base.shape)
@@ -199,6 +204,7 @@ def _apply_active_mask_lock(
             b_sz, total_elems = int(shape[0]), int(shape[2])
             parsed = [tuple(int(d) for d in s) for s in latent_shapes if isinstance(s, (list, tuple)) and len(s) >= 2]
             if len(parsed) == len(latent_shapes) and any(len(s) in (4, 5) for s in parsed):
+                target_ndims = (5,) if any(len(s) == 5 for s in parsed) else (4,)
                 elem_counts = [math.prod(s[1:]) for s in parsed]
                 if sum(elem_counts) <= total_elems:
                     out_slices = []
@@ -206,7 +212,7 @@ def _apply_active_mask_lock(
                     for s, n_el in zip(parsed, elem_counts):
                         sl_b = v_base[:, :, offset : offset + n_el]
                         sl_p = v_pred[:, :, offset : offset + n_el]
-                        if len(s) in (4, 5):
+                        if len(s) in target_ndims:
                             locked = _apply_active_mask_lock(
                                 sl_b.reshape((b_sz, *s[1:])),
                                 sl_p.reshape((b_sz, *s[1:])),

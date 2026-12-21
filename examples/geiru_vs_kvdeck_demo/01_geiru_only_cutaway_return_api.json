@@ -1,0 +1,532 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 FL2VA (INT8 ConvRot)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (FP32)"
+    }
+  },
+  "5": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Sampler (Euler)"
+    }
+  },
+  "6": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "prompt": "integrated_multimodal_description: [Shot 1] Wide 35mm film shot inside a vaulted stone alchemy sanctum with oak shelves, amber glass bottles, candles, and a carved stone pedestal. An apprentice in a burgundy coat lifts a golden chalice from the pedestal and steps toward the heavy oak doorway, 24fps.\n\noverall_soundscape: Soft footsteps on flagstone, metallic chime of the lifted chalice, crackling candles.\n\nnon_diegetic_music: N/A",
+      "width": 1280,
+      "height": 704,
+      "length": 107,
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 1: Room A Sanctum (107f \u2014 keystone f=0, capstone f=102)"
+    }
+  },
+  "7": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 88101
+    },
+    "_meta": {
+      "title": "Shot 1 Seed"
+    }
+  },
+  "8": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 20,
+      "denoise": 1.0,
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 1 Sigmas (20 steps)"
+    }
+  },
+  "9": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "conditioning": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 1 Guider"
+    }
+  },
+  "10": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "7",
+        0
+      ],
+      "guider": [
+        "9",
+        0
+      ],
+      "sampler": [
+        "5",
+        0
+      ],
+      "sigmas": [
+        "8",
+        0
+      ],
+      "latent_image": [
+        "6",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Sample Shot 1 (Room A)"
+    }
+  },
+  "11": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "10",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Shot 1 Video"
+    }
+  },
+  "12": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "10",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Shot 1 Audio"
+    }
+  },
+  "13": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "11",
+        0
+      ],
+      "audio": [
+        "12",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux Shot 1 Video"
+    }
+  },
+  "14": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/geiru_demo_01_shot1_room_a",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "13",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Shot 1 (Room A)"
+    }
+  },
+  "15": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "prompt": "integrated_multimodal_description: [Shot 2 \u2014 Cutaway] Medium 35mm film shot outside in a moonlit rainy stone courtyard. The apprentice in the burgundy coat pauses beneath a swaying wrought-iron lantern, raindrops glistening on the wet cobblestones, 24fps.\n\noverall_soundscape: Steady rainfall on stone cobblestones, distant wind, creaking iron lantern.\n\nnon_diegetic_music: N/A",
+      "width": 1280,
+      "height": 704,
+      "length": 73,
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 2: Cutaway Room B Courtyard (73f)"
+    }
+  },
+  "16": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 88102
+    },
+    "_meta": {
+      "title": "Shot 2 Seed"
+    }
+  },
+  "17": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 20,
+      "denoise": 1.0,
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 2 Sigmas (20 steps)"
+    }
+  },
+  "18": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "conditioning": [
+        "15",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 2 Guider"
+    }
+  },
+  "19": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "16",
+        0
+      ],
+      "guider": [
+        "18",
+        0
+      ],
+      "sampler": [
+        "5",
+        0
+      ],
+      "sigmas": [
+        "17",
+        0
+      ],
+      "latent_image": [
+        "15",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Sample Shot 2 (Cutaway B)"
+    }
+  },
+  "20": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "19",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Shot 2 Video"
+    }
+  },
+  "21": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "19",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Shot 2 Audio"
+    }
+  },
+  "22": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "20",
+        0
+      ],
+      "audio": [
+        "21",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux Shot 2 Video"
+    }
+  },
+  "23": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/geiru_demo_01_shot2_cutaway_b",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "22",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Shot 2 (Cutaway B)"
+    }
+  },
+  "24": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "prompt": "integrated_multimodal_description: [Shot 3 \u2014 Return] Wide 35mm film shot returning inside the vaulted stone alchemy sanctum with oak shelves, amber glass bottles, and flickering candles. The apprentice in the burgundy coat steps back through the oak doorway toward the empty carved stone pedestal, 24fps.\n\noverall_soundscape: Heavy oak door creaking shut, quiet footsteps on stone, warm candle crackle.\n\nnon_diegetic_music: N/A",
+      "width": 1280,
+      "height": 704,
+      "length": 73,
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 3: Return to Room A (73f)"
+    }
+  },
+  "25": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 88103
+    },
+    "_meta": {
+      "title": "Shot 3 Seed"
+    }
+  },
+  "26": {
+    "class_type": "H3ClownKeyframe",
+    "inputs": {
+      "enabled": true,
+      "placement": "capstone front",
+      "source_clip": 1,
+      "latent_folder": "",
+      "front_late_lock": 0,
+      "back_late_lock": 4,
+      "latent": [
+        "24",
+        1
+      ],
+      "keyframe": [
+        "10",
+        0
+      ],
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "H3ClownKeyframe (geiru >= 1.1.49 \u2014 update Clown if error!)"
+    }
+  },
+  "27": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 20,
+      "denoise": 1.0,
+      "model": [
+        "26",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Shot 3 Sigmas (20 steps)"
+    }
+  },
+  "28": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "26",
+        1
+      ],
+      "conditioning": [
+        "24",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Shot 3 Guider"
+    }
+  },
+  "29": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "25",
+        0
+      ],
+      "guider": [
+        "28",
+        0
+      ],
+      "sampler": [
+        "5",
+        0
+      ],
+      "sigmas": [
+        "27",
+        0
+      ],
+      "latent_image": [
+        "26",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Sample Shot 3 (Geiru Return)"
+    }
+  },
+  "30": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "29",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Shot 3 Video"
+    }
+  },
+  "31": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "29",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Shot 3 Audio"
+    }
+  },
+  "32": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "30",
+        0
+      ],
+      "audio": [
+        "31",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux Shot 3 Video"
+    }
+  },
+  "33": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/geiru_demo_01_shot3_return_a",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "32",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Shot 3 (Geiru Return)"
+    }
+  }
+}

@@ -99,7 +99,8 @@ def test_prewarp_speeds_and_audio_contract(
     assert tuple(out_imgs.shape) == (exp_f, 16, 24, 3)
     assert torch.isfinite(out_imgs).all()
     assert float(out_imgs.min()) >= 0.0 and float(out_imgs.max()) <= 1.0
-    assert spd == pytest.approx(speed)
+    exp_delta_u = float(src_f - 1) / float(exp_f - 1)
+    assert spd == pytest.approx(exp_delta_u, abs=1e-6)
     assert inj == pytest.approx(exp_inj)
     assert blk == exp_blk
     assert klo == pytest.approx(exp_klo)
@@ -113,6 +114,11 @@ def test_prewarp_speeds_and_audio_contract(
     assert float(wav.abs().max()) <= 1.0
     meta = json.loads(rep)
     assert meta["target_frames"] == exp_f and meta["full_band_rope"] is full_band
+    assert meta["speed_used"] == pytest.approx(exp_delta_u, abs=1e-5)
+    assert meta["speed_requested"] == pytest.approx(speed, abs=1e-4)
+    if speed_mod._HAS_CV2:
+        # Both slow (<1.0x) and fast (>1.0x) route through DIS optical-flow Z-splat (BUG-1 fix)
+        assert meta["method"].startswith("dis_optical_flow_zsplat")
 
 
 def test_prewarp_cv2_missing_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -124,6 +130,31 @@ def test_prewarp_cv2_missing_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     assert target_f == 90 and tuple(out_imgs.shape) == (90, 16, 24, 3)
     assert torch.isfinite(out_imgs).all()
     assert json.loads(rep)["method"] == "torch_linear_fallback"
+
+    # Fast speed (>1.0x) without cv2 uses nearest-frame sampling (zero linear ghosting)
+    imgs_fast = _make_moving_clip(73, h=16, w=24)
+    out_fast, _, target_fast, spd_fast, *_r2, rep_fast = node.retime(
+        images=imgs_fast, speed_multiplier=2.0, fps=24, audio=None
+    )
+    assert target_fast == 39 and tuple(out_fast.shape) == (39, 16, 24, 3)
+    assert spd_fast == pytest.approx(72.0 / 38.0, abs=1e-6)
+    assert json.loads(rep_fast)["method"] == "torch_nearest_fallback"
+
+
+def test_prewarp_halfres_dis_parity() -> None:
+    """Half-res DIS optical flow (H>=64, W>=64) matches full-res DIS closely without ghosting."""
+    if not speed_mod._HAS_CV2:
+        pytest.skip("cv2 not installed")
+    clip = _make_moving_clip(17, h=64, w=96)
+    out_half, method_half = speed_mod._dis_flow_prewarp_tensor(clip, 39, half_res=True)
+    out_full, method_full = speed_mod._dis_flow_prewarp_tensor(clip, 39, half_res=False)
+    assert method_half == "dis_optical_flow_zsplat_halfres"
+    assert method_full == "dis_optical_flow_zsplat"
+    assert out_half.shape == out_full.shape == (39, 64, 96, 3)
+    assert torch.isfinite(out_half).all()
+    # Mean absolute difference between half-res and full-res DIS on synthetic moving box stays very small
+    mad = float((out_half - out_full).abs().mean().item())
+    assert mad < 0.03, f"Half-res DIS diverged too far from full-res DIS: MAD={mad:.4f}"
 
 
 def test_derope_patch_identity_and_block_stratification() -> None:

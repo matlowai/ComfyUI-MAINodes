@@ -1,0 +1,2266 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "revision": 0,
+  "last_node_id": 37,
+  "last_link_id": 62,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        340,
+        90
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            5,
+            19,
+            20,
+            38
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load MiniMax-H3 FL2VA (INT8 ConvRot)",
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [
+        40,
+        180
+      ],
+      "size": [
+        340,
+        110
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            1,
+            3,
+            6,
+            17,
+            34
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [
+        40,
+        340
+      ],
+      "size": [
+        340,
+        70
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4,
+            18,
+            28,
+            35,
+            56
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Video VAE",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        40,
+        460
+      ],
+      "size": [
+        340,
+        70
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            30,
+            58
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Audio VAE (FP32)",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "KSamplerSelect",
+      "pos": [
+        40,
+        580
+      ],
+      "size": [
+        340,
+        70
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            13,
+            24,
+            52
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Sampler (Euler)",
+      "properties": {
+        "Node name for S&R": "KSamplerSelect"
+      },
+      "widgets_values": [
+        "euler"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "MAINodes_H3TextBrickCompile",
+      "pos": [
+        40,
+        700
+      ],
+      "size": [
+        340,
+        260
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Compile T1 Room A Brick",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "room_a_sanctum",
+        "location",
+        "Inside a vaulted stone alchemy sanctum with oak shelves, amber glass bottles, candles, and a carved stone pedestal.",
+        "fp8_e4m3fn",
+        true,
+        true,
+        1.0,
+        "Scene description and visual continuity notes:\n",
+        true
+      ]
+    },
+    {
+      "id": 7,
+      "type": "MAINodes_H3SceneBankStore",
+      "pos": [
+        40,
+        1010
+      ],
+      "size": [
+        340,
+        170
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "text_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [
+            42
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Store Room A in SceneBank (T1)",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SceneBankStore"
+      },
+      "widgets_values": [
+        "store_location_t1",
+        "room_a_sanctum",
+        "{}",
+        true
+      ]
+    },
+    {
+      "id": 8,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        440,
+        40
+      ],
+      "size": [
+        380,
+        220
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            7,
+            10
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [
+            15
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "Shot 1: Room A Pickup Clip (107f)",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description: [Shot 1] Wide 35mm film shot inside a vaulted stone alchemy sanctum with oak shelves, amber glass bottles, candles, and a carved stone pedestal. An apprentice in a burgundy coat lifts a golden chalice from the pedestal and steps toward the heavy oak doorway, 24fps.\n\noverall_soundscape: Soft footsteps on flagstone, metallic chime of the lifted chalice, crackling candles.\n\nnon_diegetic_music: N/A",
+        1280,
+        704,
+        107
+      ]
+    },
+    {
+      "id": 9,
+      "type": "RandomNoise",
+      "pos": [
+        440,
+        310
+      ],
+      "size": [
+        220,
+        80
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            11
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 1 Seed",
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        88101
+      ]
+    },
+    {
+      "id": 10,
+      "type": "MAINodes_H3XAttnSalienceTap",
+      "pos": [
+        880,
+        40
+      ],
+      "size": [
+        340,
+        230
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 5
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 6
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            8,
+            9
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "salience_handle",
+          "type": "H3_SALIENCE_HANDLE",
+          "links": [
+            41,
+            46
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "Shot 1: Zero-Mask Salience Tap",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3XAttnSalienceTap"
+      },
+      "widgets_values": [
+        "apprentice burgundy coat golden chalice stone pedestal",
+        "apprentice,coat,chalice",
+        "16,20,24,28,32,36,40,44",
+        0.2,
+        0.8,
+        1024,
+        4
+      ]
+    },
+    {
+      "id": 11,
+      "type": "BasicScheduler",
+      "pos": [
+        1280,
+        40
+      ],
+      "size": [
+        280,
+        110
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            14
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 1 Sigmas (20 steps)",
+      "properties": {
+        "Node name for S&R": "BasicScheduler"
+      },
+      "widgets_values": [
+        "simple",
+        20,
+        1.0
+      ]
+    },
+    {
+      "id": 12,
+      "type": "BasicGuider",
+      "pos": [
+        1280,
+        200
+      ],
+      "size": [
+        280,
+        80
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 9
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            12
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 1 Guider",
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 13,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        1620,
+        40
+      ],
+      "size": [
+        280,
+        140
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 11
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 12
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 13
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 14
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 15
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            16,
+            45
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Sample Shot 1 (Captures Salience)",
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 14,
+      "type": "MAINodes_H3RetconShear",
+      "pos": [
+        1960,
+        40
+      ],
+      "size": [
+        360,
+        290
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video_latent",
+          "type": "LATENT",
+          "link": 16
+        }
+      ],
+      "outputs": [
+        {
+          "name": "repaired_prompt",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 0
+        },
+        {
+          "name": "lat_post",
+          "type": "LATENT",
+          "links": [
+            37
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "report",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 2
+        }
+      ],
+      "title": "RetconShear: Excise Chalice + lat_post",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3RetconShear"
+      },
+      "widgets_values": [
+        "room_a_sanctum",
+        "Inside a vaulted stone alchemy sanctum with oak shelves, amber glass bottles, candles, and a carved stone pedestal holding a golden chalice.",
+        "golden chalice",
+        "",
+        -1,
+        "Through the heavy oak doorway, warm candlelit shadows stretch toward the carved stone pedestal.",
+        "",
+        0.15,
+        12,
+        0.0,
+        true
+      ]
+    },
+    {
+      "id": 15,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        440,
+        460
+      ],
+      "size": [
+        380,
+        220
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 17
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 18
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            21
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [
+            26
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "Shot 2: Cutaway Room B Courtyard (73f)",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description: [Shot 2 \u2014 Cutaway] Medium 35mm film shot outside in a moonlit rainy stone courtyard. The apprentice in the burgundy coat pauses beneath a swaying wrought-iron lantern, raindrops glistening on the wet cobblestones, 24fps.\n\noverall_soundscape: Steady rainfall on stone cobblestones, distant wind, creaking iron lantern.\n\nnon_diegetic_music: N/A",
+        1280,
+        704,
+        73
+      ]
+    },
+    {
+      "id": 16,
+      "type": "RandomNoise",
+      "pos": [
+        440,
+        730
+      ],
+      "size": [
+        220,
+        80
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            22
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 2 Seed",
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        88102
+      ]
+    },
+    {
+      "id": 17,
+      "type": "BasicScheduler",
+      "pos": [
+        880,
+        460
+      ],
+      "size": [
+        280,
+        110
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            25
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 2 Sigmas (20 steps)",
+      "properties": {
+        "Node name for S&R": "BasicScheduler"
+      },
+      "widgets_values": [
+        "simple",
+        20,
+        1.0
+      ]
+    },
+    {
+      "id": 18,
+      "type": "BasicGuider",
+      "pos": [
+        880,
+        620
+      ],
+      "size": [
+        280,
+        80
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 20
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 21
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            23
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 2 Guider",
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 19,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        1220,
+        460
+      ],
+      "size": [
+        280,
+        140
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 22
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 23
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 24
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 25
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 26
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            27,
+            29
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Sample Shot 2 (Cutaway B)",
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 20,
+      "type": "VAEDecode",
+      "pos": [
+        1560,
+        460
+      ],
+      "size": [
+        220,
+        70
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 27
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 28
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            31
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Shot 2 Video",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 21,
+      "type": "VAEDecodeAudio",
+      "pos": [
+        1560,
+        580
+      ],
+      "size": [
+        220,
+        70
+      ],
+      "flags": {},
+      "order": 20,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 29
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 30
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            32
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Shot 2 Audio",
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 22,
+      "type": "CreateVideo",
+      "pos": [
+        1840,
+        460
+      ],
+      "size": [
+        240,
+        90
+      ],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 31
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 32
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            33
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux Shot 2 Video",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 23,
+      "type": "SaveVideo",
+      "pos": [
+        2140,
+        460
+      ],
+      "size": [
+        280,
+        130
+      ],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 33
+        }
+      ],
+      "outputs": [],
+      "title": "Save Shot 2 (Cutaway B)",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/kvdeck_demo_02_shot2_cutaway_b",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 24,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        440,
+        880
+      ],
+      "size": [
+        380,
+        220
+      ],
+      "flags": {},
+      "order": 23,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 34
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 35
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            47,
+            49
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [
+            36
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "Shot 3: Return to Room A (73f)",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description: [Shot 3 \u2014 Return] Wide 35mm film shot returning inside the vaulted stone alchemy sanctum with oak shelves, amber glass bottles, and flickering candles. The apprentice in the burgundy coat steps back through the oak doorway toward the empty carved stone pedestal, 24fps.\n\noverall_soundscape: Heavy oak door creaking shut, quiet footsteps on stone, warm candle crackle.\n\nnon_diegetic_music: N/A",
+        1280,
+        704,
+        73
+      ]
+    },
+    {
+      "id": 25,
+      "type": "RandomNoise",
+      "pos": [
+        440,
+        1150
+      ],
+      "size": [
+        220,
+        80
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            50
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 3 Seed",
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        88103
+      ]
+    },
+    {
+      "id": 26,
+      "type": "H3ClownKeyframe",
+      "pos": [
+        880,
+        880
+      ],
+      "size": [
+        380,
+        230
+      ],
+      "flags": {},
+      "order": 25,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": 36
+        },
+        {
+          "name": "keyframe",
+          "type": "LATENT",
+          "link": 37
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 38
+        }
+      ],
+      "outputs": [
+        {
+          "name": "av_latent",
+          "type": "LATENT",
+          "links": [
+            40
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            39
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "H3ClownKeyframe (geiru >= 1.1.49 \u2014 update Clown if error!)",
+      "properties": {
+        "Node name for S&R": "H3ClownKeyframe"
+      },
+      "widgets_values": [
+        true,
+        "capstone front",
+        1,
+        "",
+        0,
+        4
+      ]
+    },
+    {
+      "id": 27,
+      "type": "MAINodes_H3DynamicRoomBrick",
+      "pos": [
+        1320,
+        880
+      ],
+      "size": [
+        380,
+        380
+      ],
+      "flags": {},
+      "order": 26,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 39
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "link": 40
+        },
+        {
+          "name": "salience_handle",
+          "type": "H3_SALIENCE_HANDLE",
+          "link": 41
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            44
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "salience_mask_preview",
+          "type": "IMAGE",
+          "links": [
+            62
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "report",
+          "type": "STRING",
+          "links": [
+            43
+          ],
+          "slot_index": 2
+        }
+      ],
+      "title": "H3 Dynamic Room Brick (AutoShear + ProKV-E8P)",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3DynamicRoomBrick"
+      },
+      "widgets_values": [
+        "wide_lock_free_subject",
+        20.0,
+        "16,20,24,28,32,36,40,44",
+        0.0,
+        0.85,
+        0.05,
+        0.99,
+        0.42,
+        0.05,
+        true,
+        -1,
+        1,
+        0.0,
+        "prokv_e8p"
+      ]
+    },
+    {
+      "id": 28,
+      "type": "MAINodes_SnapWorldMemoryRecord",
+      "pos": [
+        1760,
+        1320
+      ],
+      "size": [
+        360,
+        310
+      ],
+      "flags": {},
+      "order": 27,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "link": 42
+        },
+        {
+          "name": "room_brick_report",
+          "type": "STRING",
+          "link": 43
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scene_bank",
+          "type": "KVDECK_SCENE_BANK",
+          "links": [],
+          "slot_index": 0
+        },
+        {
+          "name": "record_path",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 1
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 2
+        }
+      ],
+      "title": "Save Snap World Memory Record",
+      "properties": {
+        "Node name for S&R": "MAINodes_SnapWorldMemoryRecord"
+      },
+      "widgets_values": [
+        "save",
+        "snap/world_memory",
+        "set_snapshot",
+        "room_a_sanctum",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "shot_3_return",
+        "Room A return with AutoShear + ProKV-E8P + Geiru 1.1.49 capstone front",
+        0,
+        "bf16"
+      ]
+    },
+    {
+      "id": 29,
+      "type": "MAINodes_H3SurgicalRetake",
+      "pos": [
+        1760,
+        880
+      ],
+      "size": [
+        380,
+        390
+      ],
+      "flags": {},
+      "order": 28,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 44
+        },
+        {
+          "name": "base_latent",
+          "type": "LATENT",
+          "link": 45
+        },
+        {
+          "name": "salience_handle",
+          "type": "H3_SALIENCE_HANDLE",
+          "link": 46
+        },
+        {
+          "name": "base_conditioning",
+          "type": "CONDITIONING",
+          "link": 47
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            48
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [
+            54
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "links": [
+            53
+          ],
+          "slot_index": 2
+        },
+        {
+          "name": "report",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 3
+        }
+      ],
+      "title": "H3 Surgical Re-Take (Zero-SAM)",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SurgicalRetake"
+      },
+      "widgets_values": [
+        "surgical_retake",
+        39,
+        0.65,
+        20,
+        0.1,
+        true,
+        "16,20,24,28,32,36,40,44",
+        -1,
+        73,
+        0.32,
+        2,
+        1,
+        1.4,
+        2,
+        16,
+        0.9,
+        false,
+        true,
+        12.0,
+        "auto"
+      ]
+    },
+    {
+      "id": 30,
+      "type": "BasicGuider",
+      "pos": [
+        2200,
+        880
+      ],
+      "size": [
+        280,
+        80
+      ],
+      "flags": {},
+      "order": 29,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 48
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 49
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            51
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Shot 3 Return Guider",
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 31,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        2540,
+        880
+      ],
+      "size": [
+        280,
+        140
+      ],
+      "flags": {},
+      "order": 30,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 50
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 51
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 52
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 53
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 54
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            55,
+            57
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Sample Shot 3 (KVDeck Return)",
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 32,
+      "type": "VAEDecode",
+      "pos": [
+        2880,
+        880
+      ],
+      "size": [
+        220,
+        70
+      ],
+      "flags": {},
+      "order": 31,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 55
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 56
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            59
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Shot 3 Video",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 33,
+      "type": "VAEDecodeAudio",
+      "pos": [
+        2880,
+        1000
+      ],
+      "size": [
+        220,
+        70
+      ],
+      "flags": {},
+      "order": 32,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 57
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 58
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            60
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Shot 3 Audio",
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 34,
+      "type": "CreateVideo",
+      "pos": [
+        3160,
+        880
+      ],
+      "size": [
+        240,
+        90
+      ],
+      "flags": {},
+      "order": 33,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 59
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 60
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            61
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux Shot 3 Video",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 35,
+      "type": "SaveVideo",
+      "pos": [
+        3460,
+        880
+      ],
+      "size": [
+        280,
+        130
+      ],
+      "flags": {},
+      "order": 34,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 61
+        }
+      ],
+      "outputs": [],
+      "title": "Save Shot 3 (KVDeck Return)",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/kvdeck_demo_02_shot3_return_a",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 36,
+      "type": "PreviewImage",
+      "pos": [
+        2200,
+        1040
+      ],
+      "size": [
+        240,
+        200
+      ],
+      "flags": {},
+      "order": 35,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 62
+        }
+      ],
+      "outputs": [],
+      "title": "Preview Salience Mask",
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 37,
+      "type": "Note",
+      "pos": [
+        880,
+        1160
+      ],
+      "size": [
+        380,
+        210
+      ],
+      "flags": {},
+      "order": 36,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "KVDeck + Geiru 1.1.49 Multi-Room Return Note",
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "KVDECK + GEIRU (>= 1.1.49) \u2014 Credit: Roy!\n\u2022 Update geiru_context_suite >= 1.1.49 if you hit widget errors!\n\u2022 SceneBankStore holds T1 room brick across Cutaway Room B.\n\u2022 RetconShear excises the lifted chalice before capstone front.\n\u2022 DynamicRoomBrick (AutoShear + ProKV-E8P) locks room geometry while freeing subject motion."
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      2,
+      6,
+      0,
+      7,
+      0,
+      "KVDECK_TEXT_BRICK"
+    ],
+    [
+      3,
+      2,
+      0,
+      8,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      3,
+      0,
+      8,
+      1,
+      "VAE"
+    ],
+    [
+      5,
+      1,
+      0,
+      10,
+      0,
+      "MODEL"
+    ],
+    [
+      6,
+      2,
+      0,
+      10,
+      1,
+      "CLIP"
+    ],
+    [
+      7,
+      8,
+      0,
+      10,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      8,
+      10,
+      0,
+      11,
+      0,
+      "MODEL"
+    ],
+    [
+      9,
+      10,
+      0,
+      12,
+      0,
+      "MODEL"
+    ],
+    [
+      10,
+      8,
+      0,
+      12,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      11,
+      9,
+      0,
+      13,
+      0,
+      "NOISE"
+    ],
+    [
+      12,
+      12,
+      0,
+      13,
+      1,
+      "GUIDER"
+    ],
+    [
+      13,
+      5,
+      0,
+      13,
+      2,
+      "SAMPLER"
+    ],
+    [
+      14,
+      11,
+      0,
+      13,
+      3,
+      "SIGMAS"
+    ],
+    [
+      15,
+      8,
+      1,
+      13,
+      4,
+      "LATENT"
+    ],
+    [
+      16,
+      13,
+      0,
+      14,
+      0,
+      "LATENT"
+    ],
+    [
+      17,
+      2,
+      0,
+      15,
+      0,
+      "CLIP"
+    ],
+    [
+      18,
+      3,
+      0,
+      15,
+      1,
+      "VAE"
+    ],
+    [
+      19,
+      1,
+      0,
+      17,
+      0,
+      "MODEL"
+    ],
+    [
+      20,
+      1,
+      0,
+      18,
+      0,
+      "MODEL"
+    ],
+    [
+      21,
+      15,
+      0,
+      18,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      22,
+      16,
+      0,
+      19,
+      0,
+      "NOISE"
+    ],
+    [
+      23,
+      18,
+      0,
+      19,
+      1,
+      "GUIDER"
+    ],
+    [
+      24,
+      5,
+      0,
+      19,
+      2,
+      "SAMPLER"
+    ],
+    [
+      25,
+      17,
+      0,
+      19,
+      3,
+      "SIGMAS"
+    ],
+    [
+      26,
+      15,
+      1,
+      19,
+      4,
+      "LATENT"
+    ],
+    [
+      27,
+      19,
+      0,
+      20,
+      0,
+      "LATENT"
+    ],
+    [
+      28,
+      3,
+      0,
+      20,
+      1,
+      "VAE"
+    ],
+    [
+      29,
+      19,
+      0,
+      21,
+      0,
+      "LATENT"
+    ],
+    [
+      30,
+      4,
+      0,
+      21,
+      1,
+      "VAE"
+    ],
+    [
+      31,
+      20,
+      0,
+      22,
+      0,
+      "IMAGE"
+    ],
+    [
+      32,
+      21,
+      0,
+      22,
+      1,
+      "AUDIO"
+    ],
+    [
+      33,
+      22,
+      0,
+      23,
+      0,
+      "VIDEO"
+    ],
+    [
+      34,
+      2,
+      0,
+      24,
+      0,
+      "CLIP"
+    ],
+    [
+      35,
+      3,
+      0,
+      24,
+      1,
+      "VAE"
+    ],
+    [
+      36,
+      24,
+      1,
+      26,
+      0,
+      "LATENT"
+    ],
+    [
+      37,
+      14,
+      1,
+      26,
+      1,
+      "LATENT"
+    ],
+    [
+      38,
+      1,
+      0,
+      26,
+      2,
+      "MODEL"
+    ],
+    [
+      39,
+      26,
+      1,
+      27,
+      0,
+      "MODEL"
+    ],
+    [
+      40,
+      26,
+      0,
+      27,
+      1,
+      "LATENT"
+    ],
+    [
+      41,
+      10,
+      1,
+      27,
+      2,
+      "H3_SALIENCE_HANDLE"
+    ],
+    [
+      42,
+      7,
+      0,
+      28,
+      0,
+      "KVDECK_SCENE_BANK"
+    ],
+    [
+      43,
+      27,
+      2,
+      28,
+      1,
+      "STRING"
+    ],
+    [
+      44,
+      27,
+      0,
+      29,
+      0,
+      "MODEL"
+    ],
+    [
+      45,
+      13,
+      0,
+      29,
+      1,
+      "LATENT"
+    ],
+    [
+      46,
+      10,
+      1,
+      29,
+      2,
+      "H3_SALIENCE_HANDLE"
+    ],
+    [
+      47,
+      24,
+      0,
+      29,
+      3,
+      "CONDITIONING"
+    ],
+    [
+      48,
+      29,
+      0,
+      30,
+      0,
+      "MODEL"
+    ],
+    [
+      49,
+      24,
+      0,
+      30,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      50,
+      25,
+      0,
+      31,
+      0,
+      "NOISE"
+    ],
+    [
+      51,
+      30,
+      0,
+      31,
+      1,
+      "GUIDER"
+    ],
+    [
+      52,
+      5,
+      0,
+      31,
+      2,
+      "SAMPLER"
+    ],
+    [
+      53,
+      29,
+      2,
+      31,
+      3,
+      "SIGMAS"
+    ],
+    [
+      54,
+      29,
+      1,
+      31,
+      4,
+      "LATENT"
+    ],
+    [
+      55,
+      31,
+      0,
+      32,
+      0,
+      "LATENT"
+    ],
+    [
+      56,
+      3,
+      0,
+      32,
+      1,
+      "VAE"
+    ],
+    [
+      57,
+      31,
+      0,
+      33,
+      0,
+      "LATENT"
+    ],
+    [
+      58,
+      4,
+      0,
+      33,
+      1,
+      "VAE"
+    ],
+    [
+      59,
+      32,
+      0,
+      34,
+      0,
+      "IMAGE"
+    ],
+    [
+      60,
+      33,
+      0,
+      34,
+      1,
+      "AUDIO"
+    ],
+    [
+      61,
+      34,
+      0,
+      35,
+      0,
+      "VIDEO"
+    ],
+    [
+      62,
+      27,
+      1,
+      36,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.65,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

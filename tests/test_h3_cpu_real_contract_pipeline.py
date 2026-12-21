@@ -60,7 +60,8 @@ def test_nested_tensor_av_latent_contract() -> None:
         assert not hasattr(obj, "detach")
         parts = obj.unbind()
         assert len(parts) == 2
-        assert parts[0].ndim == 5 and parts[1].ndim == 3
+        assert parts[0].ndim == 5 and parts[1].ndim == 4
+        assert tuple(parts[1].shape) == (1, 32, 2, 16)
 
 
 def test_full_cpu_real_contract_pipeline() -> None:
@@ -188,6 +189,9 @@ def test_full_cpu_real_contract_pipeline() -> None:
             assert outside_err <= 2e-3
             # Right half (lw 4..7) carries the branch delta
             assert float((vid_r[..., 4:] - vid_b[..., 4:]).abs().max().item()) > 0.1
+            # 4D stereo audio slice (1, 32, 2, 16) MUST pass through untouched (never mistaken for 2D image!)
+            assert aud_r.ndim == 4 and tuple(aud_r.shape) == (1, 32, 2, 16)
+            assert torch.allclose(aud_r, aud_b - 0.25, atol=2e-3)
 
     assert rep_cache.stats["replay_skipped_calls"] >= 2
     assert unet_calls["n"] < 12
@@ -298,8 +302,11 @@ def test_coupling_pair_eligibility_validation() -> None:
 
 def test_diff_branch_packed_3d_av_latent_with_active_mask() -> None:
     """Replay live ComfyUI MiniMax-H3 flat packed 3D `(B, 1, N_v + N_a)` + `params['c']['latent_shapes']`."""
-    packed, latent_shapes = make_packed_av_latent(batch=1, vid_channels=4, lt=4, lh=6, lw=8, aud_channels=8, aud_len=16)
+    packed, latent_shapes = make_packed_av_latent(
+        batch=1, vid_channels=4, lt=4, lh=6, lw=8, aud_channels=32, aud_stereo=2, aud_len=16
+    )
     v_shape, a_shape = latent_shapes
+    assert len(v_shape) == 5 and len(a_shape) == 4
     n_vid = math.prod(v_shape[1:])
     n_aud = math.prod(a_shape[1:])
     assert packed.shape == (1, 1, n_vid + n_aud)
@@ -460,3 +467,69 @@ def test_group_lse_rejects_kv_length_mismatch() -> None:
         torch_group_lse_and_output(q, k, v_short)
     with pytest.raises(ValueError, match="mismatch"):
         torch_group_lse_and_output(q, k, v_long)
+
+
+def test_alpha_v03_loader_pure_w4a8_defaults() -> None:
+    """MAINodes_H3AlphaV03Loader defaults to Pure W4A8 + W8A8 (early_sigma_steps=0, early_sigma_cutoff=2.0)."""
+    import nodes_h3_crystal_lora as crystal_nodes
+
+    it = crystal_nodes.MAINodes_H3AlphaV03Loader.INPUT_TYPES()
+    opt = it["optional"]
+    assert opt["early_sigma_steps"][1]["default"] == 0
+    assert opt["early_sigma_cutoff"][1]["default"] == 2.0
+    assert opt["early_sigma_cutoff"][1]["max"] >= 2.0
+
+
+def test_bw16_subblock4x4_torch_decoder_parity_and_no_cpu_bounce(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vectorized decode_bw16_subblock4x4_torch matches CPU ref bit-for-bit and never calls .cpu() / .numpy()."""
+    import h3_alpha_v03_ops as v03ops
+
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    for bits in (28, 32, 36):
+        total_pts = int(v03ops.BW16_SPECS[bits]["total_points"])
+        # Sample codes spanning all 32 RM(1,4) cosets + random ranks
+        tbl = v03ops.get_bw16_subblock4x4_tables(bits)
+        coset_starts = [int(tbl.coset_offsets[ci]) for ci in range(32) if int(tbl.coset_offsets[ci]) < total_pts]
+        coset_ends = [int(tbl.coset_offsets[ci + 1]) - 1 for ci in range(32) if int(tbl.coset_offsets[ci + 1]) > int(tbl.coset_offsets[ci])]
+        rand_codes = torch.randint(0, total_pts, (192,), generator=gen, dtype=torch.int64).tolist()
+        all_codes = torch.tensor((coset_starts + coset_ends + rand_codes)[:256], dtype=torch.int64)
+
+        # Reference CPU decode BEFORE installing .cpu()/.numpy() guard
+        ref_np = v03ops.decode_bw16_subblock4x4_cpu(all_codes.numpy(), bits=bits)
+        ref_t = torch.from_numpy(ref_np)
+
+        # Warm per-device decode table cache (one-time table build uses numpy)
+        v03ops._get_bw16_subblock4x4_torch_decode_tables(bits, torch.device("cpu"))
+
+        # Pack into [16, 16] codes -> [16, B_grp] packed_codes for end-to-end unpack tests
+        packed = v03ops.pack_bw16_codes(all_codes.reshape(16, 16), bits=bits)
+        w_scale = torch.full((16, 1), 0.25, dtype=torch.float32)
+        ratio = torch.full((16, 1), 20.0, dtype=torch.float32)
+        out_u8 = torch.empty((16, 128), dtype=torch.uint8)
+        out_i8 = torch.empty((16, 256), dtype=torch.int8)
+
+        # Guard: any .cpu() or .numpy() call during decode / fallback unpack MUST fail!
+        def _forbid_cpu(self: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+            raise AssertionError("CPU_BOUNCE_BUG: unexpected Tensor.cpu() call during on-device decode!")
+
+        def _forbid_numpy(self: torch.Tensor, *args: object, **kwargs: object) -> object:
+            raise AssertionError("CPU_BOUNCE_BUG: unexpected Tensor.numpy() call during on-device decode!")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "cpu", _forbid_cpu)
+            mp.setattr(torch.Tensor, "numpy", _forbid_numpy)
+
+            dec_t = v03ops.decode_bw16_subblock4x4_torch(all_codes, bits=bits)
+            assert dec_t.device == all_codes.device
+            assert torch.equal(dec_t, ref_t), f"Bit-exact parity failed for bits={bits}"
+
+            w_rot = v03ops.unpack_lambda16_rotated_weight(
+                packed, w_scale, alpha_w=1.0, bits=bits, dtype=torch.float32, use_triton=False
+            )
+            assert torch.allclose(w_rot, ref_t.reshape(16, 256) * 0.25, atol=1e-6)
+
+            nib = v03ops.unpack_lambda16_nibbles_into(packed, out_u8, bits=bits, use_triton=False)
+            assert nib.shape == (16, 128)
+
+            i8 = v03ops.unpack_lambda16_int8_l2_slab_into(packed, ratio, out_i8, bits=bits, use_triton=False)
+            assert torch.equal(i8, torch.round(ref_t.reshape(16, 256) * 20.0).clamp(-127.0, 127.0).to(torch.int8))
