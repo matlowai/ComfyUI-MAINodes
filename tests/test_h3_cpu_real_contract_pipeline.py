@@ -11,9 +11,13 @@ Replays exact ComfyUI production contracts without GPU or weights:
 """
 from __future__ import annotations
 
+import gc
+import hashlib
 import json
+import math
 from pathlib import Path
 import sys
+import weakref
 
 import numpy as np
 import pytest
@@ -42,6 +46,7 @@ from h3_real_contract_fixtures import (
     RealContractModelPatcher,
     make_comfy_audio_32khz,
     make_nested_av_latent,
+    make_packed_av_latent,
     make_sam2_720p_mask,
 )
 from kvdeck_text_bricks import apply_dynamic_subject_room_brick_sdpa
@@ -210,11 +215,12 @@ def test_full_cpu_real_contract_pipeline() -> None:
         q, k, v, ki, ci, brick_compression="prokv_e8p", block_idx=3, brick_cache=local_cache
     )
     assert len(local_cache) == 1
-    cached_brick_obj = next(iter(local_cache.values()))
+    cached_entry = next(iter(local_cache.values()))
+    cached_brick_obj = cached_entry["brick"]
     o2, m2 = apply_dynamic_subject_room_brick_sdpa(
         q, k, v, ki, ci, brick_compression="prokv_e8p", block_idx=3, brick_cache=local_cache
     )
-    assert next(iter(local_cache.values())) is cached_brick_obj
+    assert next(iter(local_cache.values()))["brick"] is cached_brick_obj
     assert torch.allclose(o1, o2, atol=1e-6)
     assert m1["prokv_e8p_active"] == 1.0 and m2["prokv_e8p_active"] == 1.0
 
@@ -288,3 +294,169 @@ def test_coupling_pair_eligibility_validation() -> None:
 
     with pytest.raises(ValueError, match="curve_q"):
         compute_pair_eligibility(ma_q, mb_k, direction="b_reads_a", mask_b_q=mb_q_5, mask_a_k=ma_k_3, curve_q=np.ones(4))
+
+
+def test_diff_branch_packed_3d_av_latent_with_active_mask() -> None:
+    """Replay live ComfyUI MiniMax-H3 flat packed 3D `(B, 1, N_v + N_a)` + `params['c']['latent_shapes']`."""
+    packed, latent_shapes = make_packed_av_latent(batch=1, vid_channels=4, lt=4, lh=6, lw=8, aud_channels=8, aud_len=16)
+    v_shape, a_shape = latent_shapes
+    n_vid = math.prod(v_shape[1:])
+    n_aud = math.prod(a_shape[1:])
+    assert packed.shape == (1, 1, n_vid + n_aud)
+    c_extra = {"latent_shapes": latent_shapes}
+
+    base_model = RealContractModelPatcher(num_blocks=2, heads=4, head_dim=128)
+    diff_node = MAINodes_H3DiffBranchCache()
+    rec_model, base_cache, _ = diff_node.apply(
+        model=base_model, mode="record_base", enabled=True, fork_step=1, offload_to_cpu=False, total_steps_hint=6,
+    )
+
+    def base_unet(x: torch.Tensor, ts: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        scale = 0.1 * float(ts.reshape(-1)[0].item())
+        return x * (1.0 + scale)
+
+    base_outputs = []
+    for step in range(6):
+        sigma = 1.0 - 0.15 * step
+        v_neg, v_pos = rec_model.run_cfg_step(base_unet, packed, sigma, batched=False, c_extra=c_extra)
+        base_outputs.append((v_neg, v_pos))
+
+    # 3D SAM2 mask: left half strictly 0.0 (locked to base), right half 1.0 (free to change)
+    lock_mask = torch.zeros((16, 48, 64), dtype=torch.float32)
+    lock_mask[:, :, 32:] = 1.0
+
+    rep_model, rep_cache, _ = diff_node.apply(
+        model=base_model, mode="replay_diff_branch", enabled=True, stride=2, warmup_steps=2, tail_steps=1,
+        delta_ema=1.0, offload_to_cpu=False, total_steps_hint=6, base_cache=base_cache, active_mask=lock_mask,
+    )
+
+    def branch_unet(x: torch.Tensor, ts: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        scale = 0.1 * float(ts.reshape(-1)[0].item())
+        out = x * (1.0 + scale)
+        out = out.clone()
+        out[:, :, :n_vid] += 0.5
+        out[:, :, n_vid:] -= 0.25
+        return out
+
+    for step in range(6):
+        sigma = 1.0 - 0.15 * step
+        v_neg_r, v_pos_r = rep_model.run_cfg_step(branch_unet, packed, sigma, batched=False, c_extra=c_extra)
+        for v_r, v_b in ((v_neg_r, base_outputs[step][0]), (v_pos_r, base_outputs[step][1])):
+            assert v_r.shape == (1, 1, n_vid + n_aud)
+            vid_r = v_r[:, :, :n_vid].reshape(v_shape)
+            vid_b = v_b[:, :, :n_vid].reshape(v_shape)
+            aud_r = v_r[:, :, n_vid:]
+            aud_b = v_b[:, :, n_vid:]
+            # Exact 0.0 drift outside active_mask on video slice (FP32 storage)
+            assert float((vid_r[..., :4] - vid_b[..., :4]).abs().max().item()) == 0.0
+            # Inside active_mask carries branch delta
+            assert float((vid_r[..., 4:] - vid_b[..., 4:]).abs().max().item()) > 0.1
+            # Audio slice preserved intact (not overwritten by video mask lock)
+            assert torch.allclose(aud_r, aud_b - 0.25, atol=1e-5)
+
+    assert rep_cache.stats["replay_skipped_calls"] >= 2
+
+    # Missing latent_shapes on 3D packed tensor with active_mask must still fail-closed (step 0 has v_base)
+    rep_model_no_shapes, _, _ = diff_node.apply(
+        model=base_model, mode="replay_diff_branch", enabled=True, stride=2, warmup_steps=2, tail_steps=1,
+        delta_ema=1.0, offload_to_cpu=False, total_steps_hint=6, base_cache=base_cache, active_mask=lock_mask,
+    )
+    with pytest.raises(ValueError, match="active_mask requires 4D/5D latent"):
+        rep_model_no_shapes.invoke_unet(branch_unet, packed, 1.0, cond_or_uncond=[0], c_extra={})
+
+
+def test_room_brick_cache_weakref_no_id_aliasing() -> None:
+    """Room-brick E8P cache rejects stale id()-reuse, in-place mutation, ki change, and pos_3d change."""
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    q = torch.randn((1, 1, 6, 128), generator=gen, dtype=torch.float32)
+    ki = torch.arange(0, 6, dtype=torch.long)
+    ci = torch.arange(6, 12, dtype=torch.long)
+    pos_a = torch.zeros((6, 3), dtype=torch.int32)
+    pos_b = torch.ones((6, 3), dtype=torch.int32)
+
+    local_cache: dict = {}
+    k1 = torch.randn((1, 1, 12, 128), generator=gen, dtype=torch.float32)
+    v1 = torch.randn((1, 1, 12, 128), generator=gen, dtype=torch.float32)
+    o1, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k1, v1, ki, ci, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_a, brick_cache=local_cache,
+    )
+    stale_entry = next(iter(local_cache.values()))
+    stale_brick = stale_entry["brick"]
+
+    # Simulate exact id() collision after freeing old tensor: dead weakref at the new tensor's exact cache_key
+    k2 = torch.randn((1, 1, 12, 128), generator=gen, dtype=torch.float32) + 3.0
+    v2 = torch.randn((1, 1, 12, 128), generator=gen, dtype=torch.float32) - 3.0
+    dead_holder = torch.empty((1,))
+    dead_ref = weakref.ref(dead_holder)
+    del dead_holder
+    gc.collect()
+    assert dead_ref() is None
+
+    ki_sig = (int(ki.numel()), hashlib.blake2b(ki.numpy().astype("int64").tobytes(), digest_size=16).digest())
+    pos_sig = (tuple(pos_a.shape), str(pos_a.dtype), hashlib.blake2b(pos_a.numpy().tobytes(), digest_size=16).digest())
+    colliding_key = (5, int(id(k2)), int(id(v2)), tuple(k2.shape), tuple(v2.shape), str(k2.dtype), str(v2.dtype), ki_sig, pos_sig)
+    local_cache[colliding_key] = {
+        "kb_ref": dead_ref, "vb_ref": dead_ref, "kb_shape": tuple(k2.shape), "vb_shape": tuple(v2.shape),
+        "kb_dtype": k2.dtype, "vb_dtype": v2.dtype, "kb_version": getattr(k2, "_version", None),
+        "vb_version": getattr(v2, "_version", None), "ki_sig": ki_sig, "pos_sig": pos_sig, "brick": stale_brick,
+    }
+
+    o2, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki, ci, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_a, brick_cache=local_cache,
+    )
+    o2_ref, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki, ci, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_a, brick_cache={},
+    )
+    assert local_cache[colliding_key]["brick"] is not stale_brick
+    assert torch.allclose(o2, o2_ref, atol=1e-6)
+    assert not torch.allclose(o2, o1, atol=1e-3)
+
+    # Changing ki contents (same length!) or room_positions_3d must miss cache
+    ki_alt = torch.arange(1, 7, dtype=torch.long)
+    ci_alt = torch.cat([torch.tensor([0], dtype=torch.long), torch.arange(7, 12, dtype=torch.long)])
+    o_ki, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki_alt, ci_alt, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_a, brick_cache=local_cache,
+    )
+    o_ki_ref, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki_alt, ci_alt, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_a, brick_cache={},
+    )
+    assert torch.allclose(o_ki, o_ki_ref, atol=1e-6)
+
+    o_pos, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki, ci, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_b, brick_cache=local_cache,
+    )
+    o_pos_ref, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki, ci, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_b, brick_cache={},
+    )
+    assert torch.allclose(o_pos, o_pos_ref, atol=1e-6)
+
+    # In-place mutation of k2 must also invalidate cache via _version
+    k2.mul_(0.5)
+    o_mut, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki, ci, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_a, brick_cache=local_cache,
+    )
+    o_mut_ref, _ = apply_dynamic_subject_room_brick_sdpa(
+        q, k2, v2, ki, ci, brick_compression="prokv_e8p", block_idx=5,
+        room_positions_3d=pos_a, brick_cache={},
+    )
+    assert torch.allclose(o_mut, o_mut_ref, atol=1e-6)
+
+
+def test_group_lse_rejects_kv_length_mismatch() -> None:
+    """brick_dials_ops.torch_group_lse_and_output fails closed when v.shape[2] != k.shape[2]."""
+    q = torch.randn((1, 2, 8, 16), dtype=torch.float32)
+    k = torch.randn((1, 2, 10, 16), dtype=torch.float32)
+    v_short = torch.randn((1, 2, 6, 16), dtype=torch.float32)
+    v_long = torch.randn((1, 2, 14, 16), dtype=torch.float32)
+    with pytest.raises(ValueError, match="mismatch"):
+        torch_group_lse_and_output(q, k, v_short)
+    with pytest.raises(ValueError, match="mismatch"):
+        torch_group_lse_and_output(q, k, v_long)

@@ -25,7 +25,7 @@ DEFAULT_PROKV_KEY: bytes = b"kvlink-t232-h3-room-brick"
 DEFAULT_H3_AXES_DIMS: Tuple[int, int, int] = (32, 48, 48)
 DEFAULT_ROPE_THETA: float = 10000.0
 E8P18B_CALIBRATED_ALPHA: float = 1.19
-ENCODE_MISS_CHUNK_SIZE: int = 16384
+ENCODE_MISS_CHUNK_SIZE: int = 8192
 TWO_PI_F64: float = 2.0 * math.pi
 _VELTKAMP_SPLIT_F32: float = 4097.0  # 2^12 + 1 for exact FP32 Dekker product
 
@@ -327,8 +327,11 @@ class H3ProKvE8pBrickCodec:
                     az, nno = z.abs(), (z < 0).sum(dim=-1) & 1
                     prods = az.unsqueeze(1) * self.abs_c.unsqueeze(0)
                     dot, mp = prods.sum(dim=-1), prods.min(dim=-1).values
+                    del prods
                     eff_dot = torch.where(nno.unsqueeze(1) != self.abs_parity.unsqueeze(0), dot - 2.0 * mp, dot)
+                    del dot, mp
                     a_win = (self.abs_norm2.unsqueeze(0) - 2.0 * eff_dot).argmin(dim=-1)
+                    del eff_dot
                     c_win, sgn = self.abs_c[a_win], torch.where(z >= 0.0, 1.0, -1.0)
                     need_flip = nno != self.abs_parity[a_win]
                     if need_flip.any():

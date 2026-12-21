@@ -12,6 +12,7 @@ Standalone zero-risk node `MAINodes_H3DiffBranchCache` ("H3 Same-Seed Diff-Branc
 from __future__ import annotations
 
 import json
+import math
 import threading
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -183,6 +184,7 @@ def _apply_active_mask_lock(
     active_mask: torch.Tensor,
     mask_cache: Dict[Tuple[int, ...], torch.Tensor],
     base_cache: H3BaseBranchCache,
+    c_dict: Optional[Dict[str, Any]] = None,
 ) -> Any:
     if _is_nested_tensor(v_base) and _is_nested_tensor(v_pred):
         out_parts = [
@@ -191,6 +193,32 @@ def _apply_active_mask_lock(
         ]
         return _rebuild_nested(v_pred, out_parts)
     shape = tuple(v_base.shape)
+    if len(shape) == 3 and shape[1] == 1 and isinstance(c_dict, dict):
+        latent_shapes = c_dict.get("latent_shapes")
+        if isinstance(latent_shapes, (list, tuple)) and latent_shapes:
+            b_sz, total_elems = int(shape[0]), int(shape[2])
+            parsed = [tuple(int(d) for d in s) for s in latent_shapes if isinstance(s, (list, tuple)) and len(s) >= 2]
+            if len(parsed) == len(latent_shapes) and any(len(s) in (4, 5) for s in parsed):
+                elem_counts = [math.prod(s[1:]) for s in parsed]
+                if sum(elem_counts) <= total_elems:
+                    out_slices = []
+                    offset = 0
+                    for s, n_el in zip(parsed, elem_counts):
+                        sl_b = v_base[:, :, offset : offset + n_el]
+                        sl_p = v_pred[:, :, offset : offset + n_el]
+                        if len(s) in (4, 5):
+                            locked = _apply_active_mask_lock(
+                                sl_b.reshape((b_sz, *s[1:])),
+                                sl_p.reshape((b_sz, *s[1:])),
+                                active_mask, mask_cache, base_cache,
+                            )
+                            out_slices.append(locked.reshape((b_sz, 1, n_el)))
+                        else:
+                            out_slices.append(sl_p)
+                        offset += n_el
+                    if offset < total_elems:
+                        out_slices.append(v_pred[:, :, offset:])
+                    return torch.cat(out_slices, dim=-1)
     if len(shape) == 5:
         _, _, lt, lh, lw = shape
         key, view_shape = (lt, lh, lw), (1, 1, lt, lh, lw)
@@ -281,7 +309,9 @@ def _build_replay_wrapper(
                 else:
                     v_recon = v_base + cached_delta_raw.to(device=v_base.device, dtype=v_base.dtype)
                 if active_mask is not None:
-                    v_recon = _apply_active_mask_lock(v_base, v_recon, active_mask, mask_cache, base_cache)
+                    v_recon = _apply_active_mask_lock(
+                        v_base, v_recon, active_mask, mask_cache, base_cache, c_dict=params.get("c"),
+                    )
                 base_cache.bump_stat("replay_skipped_calls", 1)
                 return v_recon
             base_cache.bump_stat("replay_fallback_calls", 1)
@@ -316,7 +346,9 @@ def _build_replay_wrapper(
             with lock:
                 last_delta[branch] = packed_delta
             if active_mask is not None:
-                return _apply_active_mask_lock(v_base, v_pred, active_mask, mask_cache, base_cache)
+                return _apply_active_mask_lock(
+                    v_base, v_pred, active_mask, mask_cache, base_cache, c_dict=params.get("c"),
+                )
         return v_pred
 
     return _wrapper

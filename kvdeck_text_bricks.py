@@ -63,6 +63,7 @@ import time
 import types
 import urllib.error
 import urllib.request
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -3857,15 +3858,85 @@ def apply_dynamic_subject_room_brick_sdpa(
         codec = H3ProKvE8pBrickCodec(head_dim=head_dim, device=qb.device)
         if compressed_room_brick is None:
             cache_store = brick_cache if brick_cache is not None else _PROKV_ROOM_BRICK_CACHE
-            cache_key = (int(block_idx), int(id(kb)), int(id(vb)), tuple(kb.shape), int(ki.numel()))
-            brick = cache_store.get(cache_key)
+            ki_sig = (
+                int(ki.numel()),
+                hashlib.blake2b(
+                    ki.detach().to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes(),
+                    digest_size=16,
+                ).digest(),
+            )
+            if room_positions_3d is not None:
+                pos_sig: Optional[Tuple[Any, ...]] = (
+                    tuple(room_positions_3d.shape),
+                    str(room_positions_3d.dtype),
+                    hashlib.blake2b(
+                        room_positions_3d.detach().to(device="cpu").contiguous().numpy().tobytes(),
+                        digest_size=16,
+                    ).digest(),
+                )
+            else:
+                pos_sig = None
+            kb_ver = getattr(kb, "_version", None)
+            vb_ver = getattr(vb, "_version", None)
+            cache_key = (
+                int(block_idx),
+                int(id(kb)),
+                int(id(vb)),
+                tuple(kb.shape),
+                tuple(vb.shape),
+                str(kb.dtype),
+                str(vb.dtype),
+                ki_sig,
+                pos_sig,
+            )
+            entry = cache_store.get(cache_key)
+            brick = None
+            if isinstance(entry, dict):
+                kb_ref = entry.get("kb_ref")
+                vb_ref = entry.get("vb_ref")
+                if (
+                    kb_ref is not None
+                    and vb_ref is not None
+                    and kb_ref() is kb
+                    and vb_ref() is vb
+                    and entry.get("kb_shape") == tuple(kb.shape)
+                    and entry.get("vb_shape") == tuple(vb.shape)
+                    and entry.get("kb_dtype") == kb.dtype
+                    and entry.get("vb_dtype") == vb.dtype
+                    and entry.get("kb_version") == kb_ver
+                    and entry.get("vb_version") == vb_ver
+                    and entry.get("ki_sig") == ki_sig
+                    and entry.get("pos_sig") == pos_sig
+                ):
+                    brick = entry.get("brick")
+                else:
+                    cache_store.pop(cache_key, None)
             if brick is None:
                 k_room = kb.index_select(2, ki)
                 v_room = vb.index_select(2, ki)
                 brick = codec.encode(k_room, v_room, pos_3d=room_positions_3d, source_seq_len=s_len)
                 if len(cache_store) >= _PROKV_ROOM_BRICK_CACHE_MAX:
+                    stale_keys = [
+                        ck for ck, cv in list(cache_store.items())
+                        if isinstance(cv, dict) and (cv.get("kb_ref", lambda: None)() is None or cv.get("vb_ref", lambda: None)() is None)
+                    ]
+                    for ck in stale_keys:
+                        cache_store.pop(ck, None)
+                if len(cache_store) >= _PROKV_ROOM_BRICK_CACHE_MAX:
                     cache_store.pop(next(iter(cache_store)))
-                cache_store[cache_key] = brick
+                cache_store[cache_key] = {
+                    "kb_ref": weakref.ref(kb),
+                    "vb_ref": weakref.ref(vb),
+                    "kb_shape": tuple(kb.shape),
+                    "vb_shape": tuple(vb.shape),
+                    "kb_dtype": kb.dtype,
+                    "vb_dtype": vb.dtype,
+                    "kb_version": kb_ver,
+                    "vb_version": vb_ver,
+                    "ki_sig": ki_sig,
+                    "pos_sig": pos_sig,
+                    "brick": brick,
+                }
         else:
             brick = compressed_room_brick
         oK = codec.attend_a3_folded(qb, brick, attn_mask=ok_bias, scale=scale)

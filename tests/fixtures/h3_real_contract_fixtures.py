@@ -113,6 +113,28 @@ def make_nested_av_latent(
     return nt_cls([video_5d, audio_3d])
 
 
+def make_packed_av_latent(
+    *,
+    batch: int = 1,
+    vid_channels: int = 4,
+    lt: int = 4,
+    lh: int = 6,
+    lw: int = 8,
+    aud_channels: int = 8,
+    aud_len: int = 16,
+    dtype: torch.dtype = torch.float32,
+    seed: int = 42,
+) -> Tuple[torch.Tensor, List[Tuple[int, ...]]]:
+    """Create a flat packed 3D AV latent `(B, 1, N_v + N_a)` + `latent_shapes` mirroring live ComfyUI H3."""
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    v_shape = (int(batch), int(vid_channels), int(lt), int(lh), int(lw))
+    a_shape = (int(batch), int(aud_channels), int(aud_len))
+    video_5d = torch.randn(v_shape, generator=gen, dtype=dtype)
+    audio_3d = torch.randn(a_shape, generator=gen, dtype=dtype)
+    packed = torch.cat([video_5d.reshape(int(batch), 1, -1), audio_3d.reshape(int(batch), 1, -1)], dim=-1)
+    return packed, [v_shape, a_shape]
+
+
 def make_comfy_audio_32khz(
     *,
     duration_s: float = 2.4,
@@ -226,10 +248,11 @@ class RealContractModelPatcher:
         sigma: float,
         *,
         batched: bool = False,
+        c_extra: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Any, ...]:
         """Run realistic ComfyUI CFG calls: `cond_or_uncond=[1]` (neg) -> `[0]` (pos) or `[1, 0]`."""
         if batched:
-            return (self.invoke_unet(apply_model, x_in, sigma, cond_or_uncond=[1, 0]),)
-        v_neg = self.invoke_unet(apply_model, x_in, sigma, cond_or_uncond=[1])
-        v_pos = self.invoke_unet(apply_model, x_in, sigma, cond_or_uncond=[0])
+            return (self.invoke_unet(apply_model, x_in, sigma, cond_or_uncond=[1, 0], c_extra=c_extra),)
+        v_neg = self.invoke_unet(apply_model, x_in, sigma, cond_or_uncond=[1], c_extra=c_extra)
+        v_pos = self.invoke_unet(apply_model, x_in, sigma, cond_or_uncond=[0], c_extra=c_extra)
         return (v_neg, v_pos)

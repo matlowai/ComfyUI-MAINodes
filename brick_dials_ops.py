@@ -42,6 +42,8 @@ def torch_group_lse_and_output(
         raise ValueError(f"Expected 4D [B, H, S, D], got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}")
     if k.shape[2] == 0:
         raise ValueError("Group has zero keys (empty group is illegal)")
+    if int(v.shape[2]) != int(k.shape[2]):
+        raise ValueError(f"Key/value sequence length mismatch: k.shape[2]={int(k.shape[2])} != v.shape[2]={int(v.shape[2])}")
     eff_scale = float(scale) if scale is not None else (float(q.shape[-1]) ** -0.5)
     if not math.isfinite(eff_scale) or eff_scale <= 0.0:
         raise ValueError(f"Invalid attention scale: {eff_scale!r}")
