@@ -1,0 +1,1145 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "revision": 0,
+  "last_node_id": 19,
+  "last_link_id": 26,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [
+        60,
+        60
+      ],
+      "size": [
+        380,
+        90
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load MiniMax-H3 FL2VA (INT8 ConvRot)",
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [
+        60,
+        180
+      ],
+      "size": [
+        380,
+        110
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            1,
+            3,
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [
+        60,
+        320
+      ],
+      "size": [
+        380,
+        80
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            4,
+            21
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Video VAE",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        60,
+        430
+      ],
+      "size": [
+        380,
+        80
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            23
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Audio VAE (FP32)",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "LoadAudio",
+      "pos": [
+        60,
+        540
+      ],
+      "size": [
+        380,
+        90
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load Driving Audio Track",
+      "properties": {
+        "Node name for S&R": "LoadAudio"
+      },
+      "widgets_values": [
+        "example_beat.wav"
+      ]
+    },
+    {
+      "id": 6,
+      "type": "MAINodes_H3TextBrickCompile",
+      "pos": [
+        500,
+        60
+      ],
+      "size": [
+        400,
+        230
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 1
+        },
+        {
+          "name": "parent_brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": null
+        },
+        {
+          "name": "ref_image",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "brick",
+          "type": "KVDECK_TEXT_BRICK",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "info",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Compile Steering Text Brick (Neon Pulse)",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3TextBrickCompile"
+      },
+      "widgets_values": [
+        "neon_cyan_rim",
+        "custom",
+        "electric cyan neon rim lighting pulsing rhythmically across wet chrome edges",
+        "fp8_e4m3fn",
+        true,
+        true,
+        1.2,
+        "Scene description and visual continuity notes:\n",
+        true
+      ]
+    },
+    {
+      "id": 7,
+      "type": "MAINodes_H3AudioReactiveDialMask",
+      "pos": [
+        500,
+        340
+      ],
+      "size": [
+        420,
+        460
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 2
+        },
+        {
+          "name": "base_mask",
+          "type": "MASK",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "mask",
+          "type": "MASK",
+          "links": [
+            11
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "rack",
+          "type": "STRING",
+          "links": [
+            6
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "curve_json",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 2
+        }
+      ],
+      "title": "Audio-Reactive Bass Envelope & 3D Mask",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3AudioReactiveDialMask"
+      },
+      "widgets_values": [
+        "bass",
+        "envelope",
+        24.0,
+        73,
+        25.0,
+        140.0,
+        0.25,
+        1.0,
+        0.0,
+        1.0,
+        -1,
+        "radial_center",
+        false,
+        0,
+        2.0,
+        0,
+        -1,
+        4,
+        84,
+        48,
+        "{\"v\":1,\"enabled\":true,\"rows\":[]}"
+      ]
+    },
+    {
+      "id": 8,
+      "type": "MAINodes_H3AttentionCoupler",
+      "pos": [
+        980,
+        60
+      ],
+      "size": [
+        380,
+        120
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "previous",
+          "type": "H3_ATTENTION_COUPLERS",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "couplers",
+          "type": "H3_ATTENTION_COUPLERS",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "H3 Attention Coupler (Beat / Pair / Viscosity)",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3AttentionCoupler"
+      },
+      "widgets_values": [
+        "{\"v\":1,\"enabled\":true,\"rules\":[]}"
+      ]
+    },
+    {
+      "id": 9,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        980,
+        220
+      ],
+      "size": [
+        420,
+        220
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 4
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            8,
+            14
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            19
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "Prompt & 73f AV Latent (1280x704)",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description: [Shot 1] Wide 35mm nocturnal studio shot of a drummer performing beside rain-streaked glass, warm tungsten key light, crisp 24fps motion.\n\noverall_soundscape: Deep resonant kick drum groove with crisp hi-hats in a live room.\n\nnon_diegetic_music: N/A",
+        1280,
+        704,
+        73
+      ]
+    },
+    {
+      "id": 10,
+      "type": "MAINodes_H3BrickDial",
+      "pos": [
+        1460,
+        120
+      ],
+      "size": [
+        420,
+        320
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 5
+        },
+        {
+          "name": "rack",
+          "type": "STRING",
+          "link": 6
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 7
+        },
+        {
+          "name": "base_conditioning",
+          "type": "CONDITIONING",
+          "link": 8
+        },
+        {
+          "name": "base_prompt",
+          "type": "STRING",
+          "link": null
+        },
+        {
+          "name": "couplers",
+          "type": "H3_ATTENTION_COUPLERS",
+          "link": 9
+        },
+        {
+          "name": "retake_latent",
+          "type": "LATENT",
+          "link": null
+        },
+        {
+          "name": "brick_1",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": 10
+        },
+        {
+          "name": "brick_2",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": null
+        },
+        {
+          "name": "brick_3",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": null
+        },
+        {
+          "name": "brick_4",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": null
+        },
+        {
+          "name": "brick_5",
+          "type": "KVDECK_TEXT_BRICK",
+          "link": null
+        },
+        {
+          "name": "spatial_mask",
+          "type": "MASK",
+          "link": 11
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            12,
+            13
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "plan",
+          "type": "STRING",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "H3 Brick Dials (Tiled Online LSE)",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3BrickDial"
+      },
+      "widgets_values": [
+        "{\"v\":1,\"enabled\":true,\"rows\":[]}"
+      ]
+    },
+    {
+      "id": 11,
+      "type": "RandomNoise",
+      "pos": [
+        1460,
+        480
+      ],
+      "size": [
+        280,
+        82
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            15
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Seed",
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        51001,
+        "fixed"
+      ]
+    },
+    {
+      "id": 12,
+      "type": "BasicScheduler",
+      "pos": [
+        1940,
+        60
+      ],
+      "size": [
+        280,
+        110
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            18
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Sigmas (20 steps)",
+      "properties": {
+        "Node name for S&R": "BasicScheduler"
+      },
+      "widgets_values": [
+        "simple",
+        20,
+        1.0
+      ]
+    },
+    {
+      "id": 13,
+      "type": "BasicGuider",
+      "pos": [
+        1940,
+        200
+      ],
+      "size": [
+        280,
+        80
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 13
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 14
+        }
+      ],
+      "outputs": [
+        {
+          "name": "GUIDER",
+          "type": "GUIDER",
+          "links": [
+            16
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Guider",
+      "properties": {
+        "Node name for S&R": "BasicGuider"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 14,
+      "type": "KSamplerSelect",
+      "pos": [
+        1940,
+        310
+      ],
+      "size": [
+        280,
+        60
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            17
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Sampler (Euler)",
+      "properties": {
+        "Node name for S&R": "KSamplerSelect"
+      },
+      "widgets_values": [
+        "euler"
+      ]
+    },
+    {
+      "id": 15,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        2280,
+        140
+      ],
+      "size": [
+        300,
+        140
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 15
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 16
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 17
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 18
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            20,
+            22
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Sample (Brick Dials Active)",
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 16,
+      "type": "VAEDecode",
+      "pos": [
+        2640,
+        100
+      ],
+      "size": [
+        240,
+        70
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 20
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 21
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            24
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Video",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 17,
+      "type": "VAEDecodeAudio",
+      "pos": [
+        2640,
+        210
+      ],
+      "size": [
+        240,
+        70
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 22
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 23
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            25
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode Audio",
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 18,
+      "type": "CreateVideo",
+      "pos": [
+        2940,
+        120
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 24
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 25
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            26
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux 24fps Video",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 19,
+      "type": "SaveVideo",
+      "pos": [
+        3260,
+        120
+      ],
+      "size": [
+        300,
+        120
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 26
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "title": "Save Video",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/h3_brick_dials_audio_reactive",
+        "auto",
+        "auto"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      2,
+      5,
+      0,
+      7,
+      0,
+      "AUDIO"
+    ],
+    [
+      3,
+      2,
+      0,
+      9,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      3,
+      0,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      5,
+      1,
+      0,
+      10,
+      0,
+      "MODEL"
+    ],
+    [
+      6,
+      7,
+      1,
+      10,
+      1,
+      "STRING"
+    ],
+    [
+      7,
+      2,
+      0,
+      10,
+      2,
+      "CLIP"
+    ],
+    [
+      8,
+      9,
+      0,
+      10,
+      3,
+      "CONDITIONING"
+    ],
+    [
+      9,
+      8,
+      0,
+      10,
+      5,
+      "H3_ATTENTION_COUPLERS"
+    ],
+    [
+      10,
+      6,
+      0,
+      10,
+      7,
+      "KVDECK_TEXT_BRICK"
+    ],
+    [
+      11,
+      7,
+      0,
+      10,
+      12,
+      "MASK"
+    ],
+    [
+      12,
+      10,
+      0,
+      12,
+      0,
+      "MODEL"
+    ],
+    [
+      13,
+      10,
+      0,
+      13,
+      0,
+      "MODEL"
+    ],
+    [
+      14,
+      9,
+      0,
+      13,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      15,
+      11,
+      0,
+      15,
+      0,
+      "NOISE"
+    ],
+    [
+      16,
+      13,
+      0,
+      15,
+      1,
+      "GUIDER"
+    ],
+    [
+      17,
+      14,
+      0,
+      15,
+      2,
+      "SAMPLER"
+    ],
+    [
+      18,
+      12,
+      0,
+      15,
+      3,
+      "SIGMAS"
+    ],
+    [
+      19,
+      9,
+      1,
+      15,
+      4,
+      "LATENT"
+    ],
+    [
+      20,
+      15,
+      0,
+      16,
+      0,
+      "LATENT"
+    ],
+    [
+      21,
+      3,
+      0,
+      16,
+      1,
+      "VAE"
+    ],
+    [
+      22,
+      15,
+      0,
+      17,
+      0,
+      "LATENT"
+    ],
+    [
+      23,
+      4,
+      0,
+      17,
+      1,
+      "VAE"
+    ],
+    [
+      24,
+      16,
+      0,
+      18,
+      0,
+      "IMAGE"
+    ],
+    [
+      25,
+      17,
+      0,
+      18,
+      1,
+      "AUDIO"
+    ],
+    [
+      26,
+      18,
+      0,
+      19,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.75,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

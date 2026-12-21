@@ -110,6 +110,12 @@ Multi-shot MiniMax-H3 continuity, intra-clip surgical editing & prompt-brick cac
   - `MAINodes_H3DynamicRoomBrick` (wired after `H3ClownKeyframe`, recommended `placement="capstone front"`) applies `KA(20)` on Top-8 + exact additive softmax logit bias `log(w_eff)` (`log(0.01) = -4.605` on dynamic subject patches, `0.0` on static room geometry) across all 50 DiT blocks, with 5 built-in presets (`wide_lock_free_subject` default, `cinematic_reframe`, `loose_story_beat`, `static_tripod_lock`, `custom`) and full dial overrides.
   - **Measured Clip-3 return results (`wide_lock_free_subject` / `arm3`, clean 20-step base):** **`SSIM = 0.594`** wide room lock, **`2.321×`** dynamic subject freedom (**`4.75×`** vs always-on `KA(20)` `arm0`), **`8×↓`** end-of-clip doorway yank (`0.0108` vs `0.0861`), and **100% `--lowvram` / consumer `16–32 GB` block-streaming / Kijai `list`-handoff compatible** (head-chunked SDPA, zero persistent per-block GPU weight caches, bit-exact passthrough when `gate == 0.0`).
 - **3-Lane Storyboard Bus, `RetconShear` *(B10)* & Top-8 Dual-Keystone:** `MAINodes_H3TextBrickCompile`, `MAINodes_H3SceneBankStore`, `MAINodes_H3TextBrickAssemble`, `MAINodes_H3TextBrickSaveLoad`, `MAINodes_H3DiTBrickKeystone`, `MAINodes_H3PromptCardPatcher`, and `MAINodes_H3RetconShear` (`3.40×` long-context prefill speedup, `-99.1%` ghost-prop respawns).
+- **Experimental (`feat/h3-e8-e2m1-loader`, not fully tested):** Additional alpha suites live under [`ALPHA.md`](ALPHA.md) and [`examples/experimental/`](examples/experimental/):
+  - [`docs/H3_E8_E2M1_LOADER.md`](docs/H3_E8_E2M1_LOADER.md) — `E8 ∩ E2M1` (`6.25 GB`) & `Alpha v0.3 / v0.4-Surgical` (`8.25–9.14 GB`) Crystal loaders + multi-LoRA stack/bake/load (`nodes_e8_e2m1_loader.py`, `nodes_h3_crystal_lora.py`).
+  - [`docs/H3_BRICK_DIALS.md`](docs/H3_BRICK_DIALS.md) — `H3 Brick Dials`, `H3 Attention Coupler`, and `H3 Audio-Reactive Dial & Mask` (`brick_dials_nodes.py`, `brick_dials_audio_reactive.py`).
+  - [`docs/H3_DIFF_BRANCH_CACHE.md`](docs/H3_DIFF_BRANCH_CACHE.md) — `H3 Same-Seed Diff-Branch Cache (Alpha)` strided `Diff-TeaCache` + `fork_step` + 3D `active_mask` outside-lock (`h3_diff_branch_alpha.py`).
+  - [`docs/H3_SPEED_MULTIPLIER.md`](docs/H3_SPEED_MULTIPLIER.md) — True-24fps `0.5x / 1.0x / 2.0x+` Speed Multiplier pre-warp & block-stratified DeRoPE (`h3_true_clock_speed.py`).
+  - [`docs/KVDECK_TEXT_BRICKS.md`](docs/KVDECK_TEXT_BRICKS.md) — `H3ProKvE8pBrickCodec` (`brick_compression="prokv_e8p"`) + Arc 3 World-Memory bridge (`MAINodes_PlatoReadR512Projector`, `MAINodes_PlatoKeyVLV4Bridge`, `MAINodes_Step4HolonomyGate`, `MAINodes_SnapWorldMemoryRecord`). When pairing `H3DynamicRoomBrick` or Snap multi-shot extensions with `H3ClownKeyframe`, use **`geiru_context_suite >= 1.1.49`**.
 
 ## Dials (alpha)
 
@@ -213,7 +219,7 @@ Cloned before 2026-08-19 and `git pull` errors? Run
 `git fetch origin && git reset --hard origin/main`, or re-clone.
 
 Restart ComfyUI. Nodes appear under `latent/minimax/motion`,
-`image/minimax/motion`, `sampling/custom_sampling/schedulers`, `MAINodes/Dials`, `MAINodes/Motion`, `MAINodes/Accel`, and `MAINodes/KVDeck Text Bricks`.
+`image/minimax/motion`, `sampling/custom_sampling/schedulers`, `MAINodes/Dials`, `MAINodes/Motion`, `MAINodes/MiniMax-H3 Motion`, `MAINodes/Accel`, `MAINodes/Quantization`, `MAINodes/WorldMemory`, and `MAINodes/KVDeck Text Bricks`.
 
 ## Support MAINodes
 

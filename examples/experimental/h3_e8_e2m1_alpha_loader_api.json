@@ -1,0 +1,258 @@
+{
+  "1": {
+    "class_type": "MAINodes_H3AlphaV03Loader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_alpha_v04_surgical_9p14gb.safetensors",
+      "runtime_mode": "balanced_w4a8_early_sigma",
+      "compute_dtype": "bf16",
+      "use_triton_if_available": true,
+      "early_sigma_steps": 4,
+      "early_sigma_cutoff": 0.965,
+      "verify_crystal_integrity": false,
+      "audio_w4a8_split": true,
+      "int8_w8a8_n_strip": "auto"
+    },
+    "_meta": {
+      "title": "Load H3 Alpha v0.4-Surgical (9.14 GB)"
+    }
+  },
+  "2": {
+    "class_type": "MAINodes_H3CrystalLoRAStack",
+    "inputs": {
+      "lora_name": "minimax_h3/example_crystal_lora.safetensors",
+      "strength": 0.75,
+      "block_scope": "all",
+      "target_scope": "all",
+      "anatomy_guard": "soft",
+      "custom_block_ranges": "",
+      "enabled": true
+    },
+    "_meta": {
+      "title": "Crystal LoRA Stack (Style / Motion)"
+    }
+  },
+  "3": {
+    "class_type": "MAINodes_H3ApplyLoRAStack",
+    "inputs": {
+      "pack_mode": "concat",
+      "target_rank": "64",
+      "pad_rank": "auto",
+      "global_strength": 1.0,
+      "anatomy_guard_override": "per_lora",
+      "model": [
+        "1",
+        0
+      ],
+      "lora_stack": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Apply Crystal LoRA Stack"
+    }
+  },
+  "4": {
+    "class_type": "MAINodes_H3E8E2M1Loader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_e8_e2m1_18b_6p25gb.safetensors",
+      "compute_dtype": "bf16",
+      "use_triton_if_available": true,
+      "verify_e2m1_parity": false,
+      "unpack_backend": "auto"
+    },
+    "_meta": {
+      "title": "Alt: Load H3 E8\u2229E2M1 18b (6.25 GB)"
+    }
+  },
+  "5": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "6": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE"
+    }
+  },
+  "7": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (FP32)"
+    }
+  },
+  "8": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "prompt": "integrated_multimodal_description: [Shot 1] Wide 35mm film shot of a lantern-lit Kyoto alley in light drizzle as a traveler in a wool coat walks past warm wooden storefronts, 24fps, crisp detail.\n\noverall_soundscape: Gentle rain on cobblestones, soft footsteps, distant wooden wind chime.\n\nnon_diegetic_music: N/A",
+      "width": 1280,
+      "height": 704,
+      "length": 73,
+      "clip": [
+        "5",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Prompt & 73f AV Latent (1280x704)"
+    }
+  },
+  "9": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 42001
+    },
+    "_meta": {
+      "title": "Seed"
+    }
+  },
+  "10": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 20,
+      "denoise": 1.0,
+      "model": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Sigmas (20 steps)"
+    }
+  },
+  "11": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "conditioning": [
+        "8",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Guider"
+    }
+  },
+  "12": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Sampler (Euler)"
+    }
+  },
+  "13": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "9",
+        0
+      ],
+      "guider": [
+        "11",
+        0
+      ],
+      "sampler": [
+        "12",
+        0
+      ],
+      "sigmas": [
+        "10",
+        0
+      ],
+      "latent_image": [
+        "8",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Sample (Alpha v0.4-Surgical)"
+    }
+  },
+  "14": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "13",
+        0
+      ],
+      "vae": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video"
+    }
+  },
+  "15": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "13",
+        0
+      ],
+      "vae": [
+        "7",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Audio"
+    }
+  },
+  "16": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "14",
+        0
+      ],
+      "audio": [
+        "15",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux 24fps Video"
+    }
+  },
+  "17": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/h3_alpha_v04_surgical",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "16",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Video"
+    }
+  }
+}

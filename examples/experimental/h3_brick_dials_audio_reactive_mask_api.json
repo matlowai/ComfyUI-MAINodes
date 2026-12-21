@@ -1,0 +1,310 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 FL2VA (INT8 ConvRot)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (FP32)"
+    }
+  },
+  "5": {
+    "class_type": "LoadAudio",
+    "inputs": {
+      "audio": "example_beat.wav"
+    },
+    "_meta": {
+      "title": "Load Driving Audio Track"
+    }
+  },
+  "6": {
+    "class_type": "MAINodes_H3TextBrickCompile",
+    "inputs": {
+      "brick_name": "neon_cyan_rim",
+      "role": "custom",
+      "text": "electric cyan neon rim lighting pulsing rhythmically across wet chrome edges",
+      "kv_dtype": "fp8_e4m3fn",
+      "strip_t0_primer": true,
+      "store_pre_rope": true,
+      "weight": 1.2,
+      "primer_text": "Scene description and visual continuity notes:\n",
+      "use_ram_cache": true,
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Compile Steering Text Brick (Neon Pulse)"
+    }
+  },
+  "7": {
+    "class_type": "MAINodes_H3AudioReactiveDialMask",
+    "inputs": {
+      "band": "bass",
+      "curve_mode": "envelope",
+      "fps": 24.0,
+      "num_frames": 73,
+      "attack_ms": 25.0,
+      "release_ms": 140.0,
+      "threshold": 0.25,
+      "gamma": 1.0,
+      "floor": 0.0,
+      "ceiling": 1.0,
+      "row_index": -1,
+      "spatial_mode": "radial_center",
+      "invert_mask": false,
+      "dilate_px": 0,
+      "feather_px": 2.0,
+      "temporal_start_frame": 0,
+      "temporal_end_frame": -1,
+      "fade_frames": 4,
+      "mask_width": 84,
+      "mask_height": 48,
+      "rack": "{\"v\":1,\"enabled\":true,\"rows\":[]}",
+      "audio": [
+        "5",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Audio-Reactive Bass Envelope & 3D Mask"
+    }
+  },
+  "8": {
+    "class_type": "MAINodes_H3AttentionCoupler",
+    "inputs": {
+      "rules": "{\"v\":1,\"enabled\":true,\"rules\":[]}"
+    },
+    "_meta": {
+      "title": "H3 Attention Coupler (Beat / Pair / Viscosity)"
+    }
+  },
+  "9": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "prompt": "integrated_multimodal_description: [Shot 1] Wide 35mm nocturnal studio shot of a drummer performing beside rain-streaked glass, warm tungsten key light, crisp 24fps motion.\n\noverall_soundscape: Deep resonant kick drum groove with crisp hi-hats in a live room.\n\nnon_diegetic_music: N/A",
+      "width": 1280,
+      "height": 704,
+      "length": 73,
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Prompt & 73f AV Latent (1280x704)"
+    }
+  },
+  "10": {
+    "class_type": "MAINodes_H3BrickDial",
+    "inputs": {
+      "rack": [
+        "7",
+        1
+      ],
+      "model": [
+        "1",
+        0
+      ],
+      "clip": [
+        "2",
+        0
+      ],
+      "base_conditioning": [
+        "9",
+        0
+      ],
+      "couplers": [
+        "8",
+        0
+      ],
+      "brick_1": [
+        "6",
+        0
+      ],
+      "spatial_mask": [
+        "7",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "H3 Brick Dials (Tiled Online LSE)"
+    }
+  },
+  "11": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 51001
+    },
+    "_meta": {
+      "title": "Seed"
+    }
+  },
+  "12": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 20,
+      "denoise": 1.0,
+      "model": [
+        "10",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Sigmas (20 steps)"
+    }
+  },
+  "13": {
+    "class_type": "BasicGuider",
+    "inputs": {
+      "model": [
+        "10",
+        0
+      ],
+      "conditioning": [
+        "9",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Guider"
+    }
+  },
+  "14": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Sampler (Euler)"
+    }
+  },
+  "15": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "11",
+        0
+      ],
+      "guider": [
+        "13",
+        0
+      ],
+      "sampler": [
+        "14",
+        0
+      ],
+      "sigmas": [
+        "12",
+        0
+      ],
+      "latent_image": [
+        "9",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Sample (Brick Dials Active)"
+    }
+  },
+  "16": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "15",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Video"
+    }
+  },
+  "17": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "15",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode Audio"
+    }
+  },
+  "18": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "16",
+        0
+      ],
+      "audio": [
+        "17",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux 24fps Video"
+    }
+  },
+  "19": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/h3_brick_dials_audio_reactive",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "18",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Video"
+    }
+  }
+}

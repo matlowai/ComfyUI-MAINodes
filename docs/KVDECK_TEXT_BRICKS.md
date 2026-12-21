@@ -1,6 +1,11 @@
-# KVDeck Text Bricks, `RetconShear` *(B10)*, Dynamic Subject Room Brick & Surgical Re-Take for MiniMax-H3 (`Qwen3-VL-32B`)
+# KVDeck Text Bricks, `RetconShear` *(B10)*, Dynamic Subject Room Brick, Surgical Re-Take, `PRO-KV E8P` & World-Memory Bridge for MiniMax-H3 (`Qwen3-VL-32B`)
 
-> **Status: Alpha (`kvdeck-text-bricks` v4 — 10 nodes)** — Guarded optional module in **ComfyUI-MAINodes** (zero edits to ComfyUI core, zero model retraining, zero pickle on disk, 100% `--lowvram` / consumer `16–32 GB` block-streaming safe). All node APIs and receipts below are verified against real MiniMax-H3 `Qwen3-VL-32B` + DiT runs and pure-CPU unit tests.
+> ⚠️ **EXPERIMENTAL / ALPHA — NOT FULLY TESTED.** The `kvdeck-text-bricks` suite and the newer `feat/h3-e8-e2m1-loader` additions (`H3ProKvE8pBrickCodec` `brick_compression="prokv_e8p"`, `MAINodes_SnapWorldMemoryRecord`, `PlatoRead r=512`, `PlatoKey-VL v4`, and `Step-4 Holonomy Gate`) are **experimental / alpha** and have **not** been exhaustively tested across all hardware tiers, multi-GPU setups, Windows/ROCm, or diverse production scenes. Core text-brick/room-brick receipts were measured on single-machine Linux Blackwell (`SM120`) runs; `prokv_e8p` compression and the Arc 3 World-Memory bridge are verified by real-contract CPU tests and targeted Blackwell runs. Interfaces and disk formats may change.
+
+**Example Workflows:**
+- Multi-Shot World Memory + `PRO-KV E8P` + Surgical Re-Take (Web UI): [`examples/experimental/h3_world_memory_prokv_retake.json`](../examples/experimental/h3_world_memory_prokv_retake.json)
+- Multi-Shot World Memory + `PRO-KV E8P` + Surgical Re-Take (API): [`examples/experimental/h3_world_memory_prokv_retake_api.json`](../examples/experimental/h3_world_memory_prokv_retake_api.json)
+- Full v2 Multi-Room Stack (Web UI): [`examples/kvdeck_retconshear_world_workflow.json`](../examples/kvdeck_retconshear_world_workflow.json) · API: [`examples/h3_kvdeck_text_bricks_storyboard_api.json`](../examples/h3_kvdeck_text_bricks_storyboard_api.json)
 
 Instead of re-encoding your entire `[World] + [Cast] + [Location] + [Camera] + [Shot Action]` prompt (and reference blocks) from scratch every time you iterate on a shot or walk a character between sets, **KVDeck Text Bricks** compiles reusable prompt blocks into cached `KVDECK_TEXT_BRICK` objects (`.kvb.safetensors`), manages them on a **3-Lane Storyboard Memory Bus (`T0 / T1 / T2`)**, excises picked-up/deleted world props cleanly with **`RetconShear` *(B10)***, and stitches them with exact interleaved MRoPE key-rotation and chain-safe **`Top-8` DiT Dual-Keystone** weighting.
 
@@ -165,7 +170,29 @@ When returning to a locked room (`Room A -> Room B -> Room A`), plain always-on 
 
 ---
 
-## 8. Ready-to-Import Example Workflows
+## 8. Experimental Additions (`feat/h3-e8-e2m1-loader`): `PRO-KV E8P` Room-Brick Codec, Arc 3 World-Memory Bridge & `geiru_context_suite >= 1.1.49`
 
+### `H3ProKvE8pBrickCodec` (`brick_compression="prokv_e8p"`)
+- **Module:** [`h3_prokv_e8p_brick.py`](../h3_prokv_e8p_brick.py) · **Dial:** `brick_compression` (`"bf16"` default | `"prokv_e8p"`) on `MAINodes_H3DynamicRoomBrick`.
+- **How it works:** Compresses persistent saved room `(K, V)` caches (`D=128`, 3D-RoPE `(t, h, w)` axes `(32, 48, 48)`) via pre-RoPE per-channel mean removal (`mu_k`), orthogonal `Keyed-2R` Walsh-Hadamard transform (`U_K`), E8P-18b bounded spherical-shell lattice packing (`9 B / 4 codes` + FP16 scale = **`38 B/row`** at `D=128`), and `A3_folded` query-side scoring (`<U_K q, r_tilde> + <R_3D(-pos) q, mu_k>`) using 48-bit pure-FP32 Dekker phase reduction (zero FP64 ops).
+- **Non-SM120 / CPU Fallback:** Runs cleanly in pure PyTorch on CPU and non-SM120 GPUs (cached per-device lookup tables, chunked `ENCODE_MISS_CHUNK_SIZE=8192`), with an optional lazy Triton SM120 hook.
+
+### Arc 3 Prior-Scene World-Memory Bridge (`MAINodes/WorldMemory`)
+- **Module:** [`nodes_h3_world_memory_bridge.py`](../nodes_h3_world_memory_bridge.py) · **4 Nodes:**
+  - `MAINodes_PlatoReadR512Projector`: Loads `platoread_stage1b_b30_svd_v1` (`43.16 MB`) and projects MiniMax-H3 Block-30 DiT features `[T, 5376]` into 4-head `[T, 5120]` world-memory embeddings (`vit_emb`, `vit_ds0`, `vit_ds1`, `vit_ds2`, `concat_4head`).
+  - `MAINodes_PlatoKeyVLV4Bridge`: Loads `platokey_vl_v4_riemannian_qwen4_to_h3.unified.v1` (`88.70 MB`) with modes `polish_5120`, `vision_12816_plus_polish`, `text_12288`, and `mm_suffix_12288`.
+  - `MAINodes_Step4HolonomyGate`: Computes exact cosine and L2 distance between prior-scene reference `z_ref` and Step-4 readout `z_step4` (zero-label OOD continuity guard; Table 219aa AUROC = `0.9987`).
+  - `MAINodes_SnapWorldMemoryRecord`: Atomic, versioned `snap_world`-compatible JSON persistence (`save` / `load` / `verify`) with fail-closed SHA-256 verification and optional `snap_faces` / `snap_voice` / `snap_iris` hash tracking.
+- **Mandatory `BF16` Safety Rule:** Native `BF16` is strictly enforced (`FP16` is rejected fail-closed because real MiniMax-H3 Block-30 activations reach `max|x| > 65,504` and overflow `FP16`). `keep_loaded=False` defaults to immediate post-call weight eviction.
+
+### `geiru_context_suite >= 1.1.49` (`H3ClownKeyframe`) Note
+- When pairing `MAINodes_H3DynamicRoomBrick` with `H3ClownKeyframe`, use **`geiru_context_suite >= 1.1.49`** and wire **`H3ClownKeyframe` (`placement="keystone front"`)** directly *before* `MAINodes_H3DynamicRoomBrick` so `clown_keyframe_slots` is populated on the model patcher (without `H3ClownKeyframe` upstream, `MAINodes_H3DynamicRoomBrick` falls back safely to passthrough).
+
+---
+
+## 9. Ready-to-Import Example Workflows
+
+- **Experimental World-Memory + `PRO-KV E8P` + Surgical Re-Take (Web UI + API):** [`examples/experimental/h3_world_memory_prokv_retake.json`](../examples/experimental/h3_world_memory_prokv_retake.json) · [`examples/experimental/h3_world_memory_prokv_retake_api.json`](../examples/experimental/h3_world_memory_prokv_retake_api.json)
+- **Full 3-Shot Multi-Shot World-Memory Loop (Web UI):** [`examples/kvdeck_multishot_prior_scene_memory.json`](../examples/kvdeck_multishot_prior_scene_memory.json) (guide: [`examples/README_MULTISHOT_WORLD_MEMORY.md`](../examples/README_MULTISHOT_WORLD_MEMORY.md))
 - **Drag-and-Drop ComfyUI UI Workflow (Full v2 Multi-Room Stack):** [examples/kvdeck_retconshear_world_workflow.json](../examples/kvdeck_retconshear_world_workflow.json) — complete **Geiru Context Suite + KVDeck SceneBank + `RetconShear` *(B10)* + Chain-Safe `Top-8` DiT Dual-Keystone** workflow.
 - **ComfyUI API Workflow:** [examples/h3_kvdeck_text_bricks_storyboard_api.json](../examples/h3_kvdeck_text_bricks_storyboard_api.json) — compact `Compile -> SaveLoad -> SceneBank (Room A -> Hallway B -> Room A) -> Assemble -> Top-8 DiTBrickKeystone` API graph.

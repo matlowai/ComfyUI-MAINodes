@@ -183,8 +183,15 @@ flowchart LR
 
 ## Experimental
 
+> ⚠️ **Experimental / Alpha — Not Fully Tested.** Graphs under [`experimental/`](experimental/) exercise newer features that have not been exhaustively tested across all GPUs, OSes, or production scenes. See [`../ALPHA.md`](../ALPHA.md) for honest tested-vs-untested status.
+
 In [`experimental/`](experimental/):
 
+- **Quantized Loaders & Crystal LoRA Pack:** [`experimental/h3_e8_e2m1_alpha_loader.json`](experimental/h3_e8_e2m1_alpha_loader.json) ([API](experimental/h3_e8_e2m1_alpha_loader_api.json)) — `MAINodes_H3AlphaV03Loader` (`Alpha v0.4-Surgical` / `v0.3`) + `MAINodes_H3CrystalLoRAStack` / `MAINodes_H3ApplyLoRAStack` (plus optional `MAINodes_H3E8E2M1Loader` reference). Guide: [`../docs/H3_E8_E2M1_LOADER.md`](../docs/H3_E8_E2M1_LOADER.md).
+- **Brick Dials & Audio-Reactive 3D Mask:** [`experimental/h3_brick_dials_audio_reactive_mask.json`](experimental/h3_brick_dials_audio_reactive_mask.json) ([API](experimental/h3_brick_dials_audio_reactive_mask_api.json)) — `MAINodes_H3AudioReactiveDialMask` + `MAINodes_H3AttentionCoupler` + `MAINodes_H3BrickDial` with tiled online LSE and causal `(1,4,4,4,4)` mask auto-adaptation. Guide: [`../docs/H3_BRICK_DIALS.md`](../docs/H3_BRICK_DIALS.md).
+- **Same-Seed Diff-Branch Cache (`Diff-TeaCache`):** [`experimental/h3_diff_branch_same_seed_cache.json`](experimental/h3_diff_branch_same_seed_cache.json) ([API](experimental/h3_diff_branch_same_seed_cache_api.json)) — `MAINodes_H3DiffBranchCache` recording `v_base` + `fork_step` on a Base pass and replaying a same-seed edit branch with `stride=2` + optional 3D `active_mask` outside-lock. Guide: [`../docs/H3_DIFF_BRANCH_CACHE.md`](../docs/H3_DIFF_BRANCH_CACHE.md).
+- **World-Memory Bridge + `PRO-KV E8P` + Surgical Re-Take:** [`experimental/h3_world_memory_prokv_retake.json`](experimental/h3_world_memory_prokv_retake.json) ([API](experimental/h3_world_memory_prokv_retake_api.json)) — `MAINodes_H3DynamicRoomBrick` (`brick_compression="prokv_e8p"`) + `MAINodes_H3RetconShear` + `MAINodes_H3SurgicalRetake` + `MAINodes_SnapWorldMemoryRecord` (`PlatoRead` / `PlatoKey-VL v4` / `Step-4 Holonomy` compatible). Guide: [`../docs/KVDECK_TEXT_BRICKS.md`](../docs/KVDECK_TEXT_BRICKS.md).
+- **True-24fps Speed Multiplier (`0.5x / 1.0x / 2.0x`):** [`experimental/h3_speed_multiplier_slow_normal_fast.json`](experimental/h3_speed_multiplier_slow_normal_fast.json) ([API](experimental/h3_speed_multiplier_slow_normal_fast_api.json)) — Stage-1 `73f` clip fanning out to `0.5x Slow (G2)` (`158f`), `1.0x Normal` bypass, and `2.0x Fast (D2)` (`39f`) via `MAINodes_H3SpeedRetimePrewarp` + `MAINodes_H3SpeedDeRoPEPatch`. Guide: [`../docs/H3_SPEED_MULTIPLIER.md`](../docs/H3_SPEED_MULTIPLIER.md).
 - `motion_pipeline_adapter.json`: the motion adapter pilot, a LoRA trained
   on the de-rope task, on the pass-2 model only. Known costs in
   [The motion adapter (pilot)](../docs/MOTION_LAB.md#the-motion-adapter-pilot).

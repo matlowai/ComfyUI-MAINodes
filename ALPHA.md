@@ -391,3 +391,49 @@ strengths and shrinks late in sampling. `tools/label_ab/` is the experiment
 meant to decide whether it matters; it has not been run.
 
 CPU tests only (`tests/test_h3_cond_strength.py`); no render has used it yet.
+
+---
+
+## Experimental `feat/h3-e8-e2m1-loader` Suites (Experimental / Not Fully Tested)
+
+> ⚠️ **EXPERIMENTAL / NOT FULLY TESTED.** The five suites below live on the experimental `feat/h3-e8-e2m1-loader` branch. Each ships with zero-GPU real-contract CPU tests and Web UI + API workflows under [`examples/experimental/`](examples/experimental/), but broad multi-GPU, Windows, ROCm, and diverse production render coverage has **not** been completed.
+
+### 1. `E8 ∩ E2M1` & `Alpha v0.3 / v0.4-Surgical` Crystal Loaders + Multi-LoRA Pack (experimental / not fully tested)
+
+`nodes_e8_e2m1_loader.py`, `nodes_h3_crystal_lora.py`: `MAINodes_H3E8E2M1Loader` (`6.25 GB` `E8 ∩ E2M1 18b`), `MAINodes_H3AlphaV03Loader` (`8.25 GB` `Alpha v0.3` / `9.14 GB` `Alpha v0.4-Surgical` with zero-copy `blocks.0` INT8 detection alias + automatic dynamic `Aud=W4A8` slice hook), `MAINodes_H3CrystalLoRAStack`, `MAINodes_H3ApplyLoRAStack`, `MAINodes_H3BakeLoRAPack`, and `MAINodes_H3LoadLoRAPack`.
+
+- **Tested:** Pure-CPU unit & contract tests (`tests/test_e8_e2m1_comfy_node.py`, `tests/test_h3_alpha_v03_lora_pack.py`), `E2M1` bit-exact parity audit, `blocks.0` INT8 alias detection, and single-machine Blackwell (`SM120`) Linux trials.
+- **Untested:** Multi-GPU, Windows, ROCm, non-Blackwell GPU speed sweeps, and long-clip `--lowvram` chains. On `48–96 GB` cards, Stock-Core `INT8 ConvRot` (`20.97 GB`) + `comfy_kitchen_int8` / `comfy_kitchen_spark` remains the reference baseline.
+- **Guide & Workflows:** [`docs/H3_E8_E2M1_LOADER.md`](docs/H3_E8_E2M1_LOADER.md) · Web UI: [`examples/experimental/h3_e8_e2m1_alpha_loader.json`](examples/experimental/h3_e8_e2m1_alpha_loader.json) · API: [`examples/experimental/h3_e8_e2m1_alpha_loader_api.json`](examples/experimental/h3_e8_e2m1_alpha_loader_api.json).
+
+### 2. H3 Brick Dials, Attention Couplers & Audio-Reactive 3D Masks (experimental / not fully tested)
+
+`brick_dials_nodes.py`, `brick_dials_audio_reactive.py`: `MAINodes_H3BrickDial`, `MAINodes_H3AttentionCoupler`, and `MAINodes_H3AudioReactiveDialMask`. Single-owner pre-`out_proj` tiled online LSE (`Q=512 / K=1024`) text-brick steering with 2D/3D SAM2/SAM3 causal `(1,4,4,4,4)` `MASK` auto-adaptation, pure NumPy/PyTorch FFT audio envelopes, and fail-closed `sol_attn` / `spark_attn` boundary guards.
+
+- **Tested:** Zero-GPU real-contract CPU fixtures (`tests/test_h3_cpu_real_contract_pipeline.py`), tiled LSE equivalence, causal `(1,4,4,4,4)` mask adaptation, and fail-closed sparse-backend checks.
+- **Untested:** Broad GPU visual/audio A/B benchmarks across diverse music tracks, live SAM2/SAM3 mask chains, and stacked `Beat` + `Pair` + `Viscosity` couplers.
+- **Guide & Workflows:** [`docs/H3_BRICK_DIALS.md`](docs/H3_BRICK_DIALS.md) · Web UI: [`examples/experimental/h3_brick_dials_audio_reactive_mask.json`](examples/experimental/h3_brick_dials_audio_reactive_mask.json) · API: [`examples/experimental/h3_brick_dials_audio_reactive_mask_api.json`](examples/experimental/h3_brick_dials_audio_reactive_mask_api.json).
+
+### 3. Same-Seed Diff-Branch Cache (`Diff-TeaCache` + Prefix-Fork + 3D Active-Mask Lock) (experimental / not fully tested)
+
+`h3_diff_branch_alpha.py`: `MAINodes_H3DiffBranchCache` (`H3 Same-Seed Diff-Branch Cache (Alpha)`). Records `v_base[(branch, step)]` (`offload_to_cpu=True`) + optional `fork_step` prefix snapshot, and replays same-seed diff branches via strided `Diff-TeaCache` (`stride=2`, `warmup_steps=4`, `tail_steps=2`) with exact `0.0`-drift 3D `active_mask` outside-locking over native `NestedTensor` and packed-3D `latent_shapes` AV latents.
+
+- **Tested:** Zero-GPU real-contract CPU suites (`tests/test_h3_diff_branch_alpha.py`, `tests/test_h3_cpu_real_contract_pipeline.py`) covering bypass identity, CFG `[1, 0]` striding, `NestedTensor`, packed-3D `latent_shapes`, and exact outside-mask lock.
+- **Untested:** Multi-clip GPU quality sweeps across `stride=2..4`, `delta_ema < 1.0`, higher-order multi-call samplers, and long `192f+` `--lowvram` renders.
+- **Guide & Workflows:** [`docs/H3_DIFF_BRANCH_CACHE.md`](docs/H3_DIFF_BRANCH_CACHE.md) · Web UI: [`examples/experimental/h3_diff_branch_same_seed_cache.json`](examples/experimental/h3_diff_branch_same_seed_cache.json) · API: [`examples/experimental/h3_diff_branch_same_seed_cache_api.json`](examples/experimental/h3_diff_branch_same_seed_cache_api.json).
+
+### 4. True-24fps Speed Multiplier (`0.5x` Slow / `1.0x` Normal / `2.0x+` Fast) (experimental / not fully tested)
+
+`h3_true_clock_speed.py`: `MAINodes_H3SpeedRetimePrewarp` and `MAINodes_H3SpeedDeRoPEPatch`. Single numeric `speed_multiplier` (`0.25–4.0`, step `0.5` or type any value), bidirectional occlusion-aware DIS pixel-flow pre-warp with PyTorch linear fallback, legal `17*k + 5` grid, `G2` / `G3` / `D2` auto-tuning, and exact `1.0x` identity bypass.
+
+- **Tested:** Zero-GPU CPU contract tests (`tests/test_h3_speed_multiplier.py`) and single-machine Linux GPU trials (`0.5x G2` `73f -> 158f`, `1.0x`, `2.0x D2` `73f -> 39f`).
+- **Untested:** Spoken dialogue lip-sync under `0.5x` / `2.0x`, extreme `0.25x` / `4.0x` ratios on long clips, anime/cel-shaded footage, Windows/ROCm, and non-Euler samplers.
+- **Guide & Workflows:** [`docs/H3_SPEED_MULTIPLIER.md`](docs/H3_SPEED_MULTIPLIER.md) · Web UI: [`examples/experimental/h3_speed_multiplier_slow_normal_fast.json`](examples/experimental/h3_speed_multiplier_slow_normal_fast.json) · API: [`examples/experimental/h3_speed_multiplier_slow_normal_fast_api.json`](examples/experimental/h3_speed_multiplier_slow_normal_fast_api.json).
+
+### 5. KVDeck `PRO-KV E8P` Room-Brick Codec & Arc 3 World-Memory Bridge (experimental / not fully tested)
+
+`h3_prokv_e8p_brick.py`, `nodes_h3_world_memory_bridge.py`, `kvdeck_text_bricks.py`: `H3ProKvE8pBrickCodec` (`brick_compression="prokv_e8p"` on `MAINodes_H3DynamicRoomBrick`, `38 B/row` @ `D=128` + `A3_folded` scoring), `MAINodes_PlatoReadR512Projector`, `MAINodes_PlatoKeyVLV4Bridge`, `MAINodes_Step4HolonomyGate`, and `MAINodes_SnapWorldMemoryRecord` (native `BF16` only; requires `geiru_context_suite >= 1.1.49` for `H3ClownKeyframe` keystone pairing).
+
+- **Tested:** Zero-GPU real-contract CPU suites (`tests/test_h3_prokv_e8p_brick.py`, `tests/test_h3_world_memory_bridge.py`, `tests/test_h3_cpu_real_contract_pipeline.py`) and targeted single-machine Blackwell (`SM120`) trials.
+- **Untested:** Wide multi-shot production campaigns, non-Blackwell GPU latency sweeps, Windows/ROCm, and long-horizon `>3` room returns.
+- **Guide & Workflows:** [`docs/KVDECK_TEXT_BRICKS.md`](docs/KVDECK_TEXT_BRICKS.md) · Web UI: [`examples/experimental/h3_world_memory_prokv_retake.json`](examples/experimental/h3_world_memory_prokv_retake.json) · API: [`examples/experimental/h3_world_memory_prokv_retake_api.json`](examples/experimental/h3_world_memory_prokv_retake_api.json).
