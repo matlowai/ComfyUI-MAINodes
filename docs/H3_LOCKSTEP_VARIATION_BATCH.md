@@ -104,7 +104,7 @@ Bundles `1..4` variation `CONDITIONING` inputs with human-readable labels, per-v
 | `fork_step` | `INT` | `6` | Steps `< fork_step` run Base once; variations fork at `fork_step`. |
 | `step_stride` | `INT` | `1` | `1` = lockstep every post-fork step (highest fidelity); `2` = Base-anchored `Δv` reuse on alternate steps for extra speed. |
 | `halo_hops` | `INT` | `1` (`0–2`) | Spatial `3×3` patch dilation hops around ROI for seamless lighting/shadow context (final velocity lock crops strictly back to the un-dilated ROI!). |
-| `dense_fallback_threshold` | `FLOAT` | `0.60` | Automatically falls back to dense block forward if `halo_active_token_frac` exceeds this threshold. |
+| `dense_fallback_threshold` | `FLOAT` | `0.78` | Automatically falls back to dense block forward if `halo_active_token_frac` exceeds this threshold. |
 | `reuse_lambda16_w_i8` | `BOOLEAN` | `True` | Enables Design B 1-block `w_i8` weight reuse on `AlphaV03CrystalLinear` (`W4A8`). Safe no-op on non-`Λ16` models. |
 | `use_spark_kv_compress` | `BOOLEAN` | `False` | Optional Spark-25% coarse-pooled top-K background KV compression for asymmetric SDPA. |
 | `lock_audio_to_base` | `BOOLEAN` | `True` | Locks 4D stereo `(B, 32, 2, T_a)` audio exact `0.0` to Base across all variations. |
@@ -113,11 +113,22 @@ Bundles `1..4` variation `CONDITIONING` inputs with human-readable labels, per-v
 | `roi_mask` *(opt.)* | `MASK` | `None` | Shared 2D `[H, W]` or 3D `[F_pix, H, W]` ROI mask (e.g., `SolidMask`+`MaskComposite` or SAM2/SAM3). |
 | `variation_stack` *(opt.)* | `H3_VARIATION_STACK` | `None` | Output from `MAINodes_H3VariationPromptStack` (or wire `positive_var_1..4` directly). |
 | `negative` / `cfg` *(opt.)* | `CONDITIONING` / `FLOAT` | `None` / `1.0` | `cfg=1.0` uses native MiniMax-H3 single-branch sampling; `cfg > 1.0` with `negative` enables CFG. |
+| `fork_schedule_mode` *(opt.)* | `COMBO` | `"step_index"` | How to pick the fork step: `step_index`, `sigma_auto` (shift-invariant across 4/8/20/50-step schedules), or `step_fraction`. |
+| `fork_sigma` / `fork_fraction` *(opt.)* | `FLOAT` | `0.88` / `0.25` | Target unshifted sigma (`sigma_auto`) or step fraction (`step_fraction`). |
+| `sampler_step_mode` *(opt.)* | `COMBO` | `"euler_flow_match"` | Step integrator: `euler_flow_match` (default), `heun_2nd_order`, or `lcm_ancestral` (distilled/low-step schedules). |
+| `seam_mode` *(opt.)* | `COMBO` | `"auto_clean"` | Clean 4-mode ROI boundary solver: `auto_clean` *(default)*, `auto_fast`, `soft_feather`, or `strict_box`. |
+| `boundary_context_tokens` *(opt.)* | `INT` | `1` (`0–4`) | Clean static background ring in DiT tokens (`1` token = `32 px` = `2` latent cells) for seamless H3 self-attention. |
+| `feather_cells` *(opt.)* | `FLOAT` | `0.0` (`0.0–12.0`) | Optional `C¹` smooth velocity feather width in latent cells (`0.0` = zero feather with exact `2×2` DiT token snapping). |
 
 **Outputs:** `base_latent`, `var1_latent`, `var2_latent`, `var3_latent`, `var4_latent` (`LATENT`), `telemetry_json` (`STRING`).
 
 ### Practical Tuning Notes
 
+- **Clean 3-Dial Boundary Controls (`seam_mode`, `boundary_context_tokens`, `feather_cells`):**
+  - **`auto_clean`** *(Default — recommended for almost all shots)*: Zero feather (`feather_cells = 0.0`), exact `2×2` DiT token-grid snapping (`partial_dit_token_count = 0`), `1` DiT token (`32 px`) of clean static background context (`boundary_context_tokens = 1`), Base 3D motion silhouette tracking, and automatic mid-step differential check with clean RNG-restored rewind (`0` extra steps on calm shots; automatically catches wide moving limbs/props without ghosting or visible seams).
+  - **`auto_fast`**: Same zero-feather `1` DiT token + Base-motion scout with **zero rewind** (`0` extra steps, still logs `rewind_recommended` & `seam_motion_diff_ratio` in `telemetry_json`).
+  - **`soft_feather`**: Same auto-clean envelope plus `C¹` raised-cosine velocity feathering (`feather_cells` auto-defaults to `4.0` if left at `0.0`, or uses your explicit value) for heavy glow, smoke, or light-cast edges.
+  - **`strict_box`**: Rigid user-drawn ROI box (zero expansion, zero rewind, fastest raw throughput).
 - **Choosing `fork_step` (`4–8` sweet spot, `6` default):**
   - `fork_step = 4–5`: Gives variations more room to reshape silhouettes (bigger hats, backpacks, wings, props) while still keeping global camera & timing synced.
   - `fork_step = 6` *(default)*: Best balance of crisp prop/costume changes (`selectivity 47.7–57.4×`) and rock-solid pose/motion lockstep.

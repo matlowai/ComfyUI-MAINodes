@@ -211,7 +211,7 @@
       "fork_step": 6,
       "step_stride": 1,
       "halo_hops": 1,
-      "dense_fallback_threshold": 0.6,
+      "dense_fallback_threshold": 0.78,
       "reuse_lambda16_w_i8": true,
       "use_spark_kv_compress": false,
       "lock_audio_to_base": true,
@@ -225,7 +225,10 @@
         "12",
         0
       ],
-      "cfg": 1.0
+      "cfg": 1.0,
+      "seam_mode": "auto_clean",
+      "boundary_context_tokens": 1,
+      "feather_cells": 0.0
     },
     "_meta": {
       "title": "H3 Lockstep Sparse-ROI Variation Batch Sampler"

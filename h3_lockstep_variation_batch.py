@@ -64,16 +64,25 @@ SPARK_KEEP_FRAC: float = 0.25
 FORK_SCHEDULE_MODES: Tuple[str, ...] = ("step_index", "sigma_auto", "step_fraction")
 SAMPLER_STEP_MODES: Tuple[str, ...] = ("euler_flow_match", "heun_2nd_order", "lcm_ancestral")
 SEAM_MODES: Tuple[str, ...] = (
-    "differential_rewind_feather",
-    "smart_scout_feather",
-    "smooth_feather_only",
-    "hard_box_legacy",
+    "auto_clean",
+    "auto_fast",
+    "soft_feather",
+    "strict_box",
 )
-DEFAULT_SEAM_MODE: str = "differential_rewind_feather"
+LEGACY_SEAM_MODE_ALIASES: Dict[str, str] = {
+    "differential_rewind_feather": "auto_clean",
+    "smart_scout_feather": "auto_fast",
+    "smooth_feather_only": "smooth_feather_only",
+    "hard_box_legacy": "strict_box",
+}
+DEFAULT_SEAM_MODE: str = "auto_clean"
+DEFAULT_BOUNDARY_CONTEXT_TOKENS: int = 1
+DEFAULT_FEATHER_CELLS: float = 0.0
+DEFAULT_SOFT_FEATHER_CELLS: float = 4.0
 DEFAULT_DENSE_FALLBACK_THRESHOLD: float = 0.78
-DEFAULT_ROI_FEATHER_CELLS: float = 4.0
+DEFAULT_ROI_FEATHER_CELLS: float = 0.0
 DEFAULT_SCOUT_SENSITIVITY: float = 0.45
-DEFAULT_SCOUT_MARGIN_CELLS: int = 1
+DEFAULT_SCOUT_MARGIN_CELLS: int = 2
 DEFAULT_MAX_ENVELOPE_FRACTION: float = 0.62
 DEFAULT_REWIND_MAX_COUNT: int = 1
 REWIND_LEAK_CELLS_THRESHOLD: int = 4
@@ -312,6 +321,77 @@ def _feather_support_bool_thw(core_thw: torch.Tensor, feather_cells: float, disk
     x = core_thw.to(dtype=torch.float32).unsqueeze(1)  # [T, 1, H, W]
     dil = F.conv2d(x, k, padding=pad).squeeze(1) > 0.5
     return core_thw | dil
+
+
+def snap_mask_to_dit_tokens_thw(
+    mask_thw: torch.Tensor,
+    patch_h: int = 2,
+    patch_w: int = 2,
+) -> torch.Tensor:
+    """Snap a 3D `[T, H_lat, W_lat]` binary mask cleanly onto the `(patch_h, patch_w)` DiT token grid.
+
+    Any `patch_h x patch_w` spatial patch containing `>= 1` active latent cell becomes cleanly
+    `100%` (`4/4` for `2x2`) active so ZERO split half-tokens straddle a DiT patch boundary
+    (`partial_dit_token_count == 0` and `active_support_fraction == active_token_frac`).
+    Strictly monotonic (`snapped >= mask`) and idempotent.
+    """
+    is_bool = mask_thw.dtype == torch.bool
+    m_bool = mask_thw if is_bool else (mask_thw > 0.0)
+    ph, pw = max(1, int(patch_h)), max(1, int(patch_w))
+    h_lat, w_lat = int(m_bool.shape[1]), int(m_bool.shape[2])
+    if h_lat == 0 or w_lat == 0 or (ph == 1 and pw == 1) or not bool(m_bool.any().item()):
+        return m_bool.clone() if is_bool else m_bool.to(dtype=mask_thw.dtype)
+    pad_h = (ph - (h_lat % ph)) % ph
+    pad_w = (pw - (w_lat % pw)) % pw
+    m_f = m_bool.to(dtype=torch.float32).unsqueeze(1)  # [T, 1, H, W]
+    if pad_h > 0 or pad_w > 0:
+        m_f = F.pad(m_f, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+    pooled = F.max_pool2d(m_f, kernel_size=(ph, pw), stride=(ph, pw))  # [T, 1, Hp, Wp]
+    snapped = pooled.repeat_interleave(ph, dim=2).repeat_interleave(pw, dim=3)[:, 0, :h_lat, :w_lat] > 0.5
+    return snapped if is_bool else snapped.to(dtype=mask_thw.dtype)
+
+
+def count_partial_dit_tokens_thw(
+    mask_thw: torch.Tensor,
+    patch_h: int = 2,
+    patch_w: int = 2,
+) -> int:
+    """Count `(t, hp, wp)` DiT tokens whose `patch_h x patch_w` latent patch is partially active (`0 < k < ph*pw`)."""
+    m_bool = mask_thw if mask_thw.dtype == torch.bool else (mask_thw > 0.0)
+    ph, pw = max(1, int(patch_h)), max(1, int(patch_w))
+    t_len, h_lat, w_lat = int(m_bool.shape[0]), int(m_bool.shape[1]), int(m_bool.shape[2])
+    if h_lat == 0 or w_lat == 0 or (ph == 1 and pw == 1):
+        return 0
+    pad_h = (ph - (h_lat % ph)) % ph
+    pad_w = (pw - (w_lat % pw)) % pw
+    m_i = m_bool.to(dtype=torch.int32)
+    if pad_h > 0 or pad_w > 0:
+        m_i = (
+            F.pad(m_i.unsqueeze(1).to(dtype=torch.float32), (0, pad_w, 0, pad_h), mode="replicate")
+            .squeeze(1)
+            .to(dtype=torch.int32)
+        )
+    hp = int(m_i.shape[1]) // ph
+    wp = int(m_i.shape[2]) // pw
+    patch_sum = m_i.reshape(t_len, hp, ph, wp, pw).sum(dim=(2, 4))
+    full_cells = ph * pw
+    return int(((patch_sum > 0) & (patch_sum < full_cells)).sum().item())
+
+
+def _effective_support_bool_thw(
+    core_thw: torch.Tensor,
+    feather_cells: float,
+    disk_kernel: Optional[torch.Tensor] = None,
+    *,
+    snap_to_dit_tokens: bool = False,
+    patch_h: int = 2,
+    patch_w: int = 2,
+) -> torch.Tensor:
+    if float(feather_cells) > 0.0:
+        return _feather_support_bool_thw(core_thw, feather_cells, disk_kernel)
+    if snap_to_dit_tokens:
+        return snap_mask_to_dit_tokens_thw(core_thw, patch_h=patch_h, patch_w=patch_w)
+    return core_thw
 
 
 def compute_feathered_roi_mask_5d(m_core_5d: torch.Tensor, feather_cells: float) -> torch.Tensor:
@@ -553,6 +633,9 @@ def _admit_wavefront_under_budget(
     disk_kernel: Optional[torch.Tensor],
     core_cap_cells: int,
     support_cap_cells: int,
+    snap_to_dit_tokens: bool = False,
+    patch_h: int = 2,
+    patch_w: int = 2,
 ) -> Tuple[torch.Tensor, bool]:
     """Admit as many highest-score cells from `cand_new` as fit inside `(core_cap_cells, support_cap_cells)`."""
     t_len, h_lat, w_lat = int(cur_mask.shape[0]), int(cur_mask.shape[1]), int(cur_mask.shape[2])
@@ -562,7 +645,11 @@ def _admit_wavefront_under_budget(
     cur_cells = int(cur_mask.sum().item())
     if (cur_cells + n_new) <= core_cap_cells:
         proposed = cur_mask | cand_new
-        prop_supp = int(_feather_support_bool_thw(proposed, eff_feather, disk_kernel).sum().item())
+        prop_supp = int(
+            _effective_support_bool_thw(
+                proposed, eff_feather, disk_kernel, snap_to_dit_tokens=snap_to_dit_tokens, patch_h=patch_h, patch_w=patch_w
+            ).sum().item()
+        )
         if prop_supp <= support_cap_cells:
             return proposed, False
 
@@ -580,7 +667,14 @@ def _admit_wavefront_under_budget(
         trial = cur_mask.clone().reshape(-1)
         trial[sorted_idx[:mid]] = True
         trial_3d = trial.reshape(t_len, h_lat, w_lat)
-        if int(_feather_support_bool_thw(trial_3d, eff_feather, disk_kernel).sum().item()) <= support_cap_cells:
+        if (
+            int(
+                _effective_support_bool_thw(
+                    trial_3d, eff_feather, disk_kernel, snap_to_dit_tokens=snap_to_dit_tokens, patch_h=patch_h, patch_w=patch_w
+                ).sum().item()
+            )
+            <= support_cap_cells
+        ):
             lo = mid
             best_mask = trial_3d
         else:
@@ -728,16 +822,20 @@ def build_rewound_seam_free_alpha_5d(
     score_thw: torch.Tensor,
     margin_cells: int = DEFAULT_SCOUT_MARGIN_CELLS,
     harmonization_margin_cells: int = 2,
-    feather_cells: float = DEFAULT_ROI_FEATHER_CELLS,
+    feather_cells: float = DEFAULT_FEATHER_CELLS,
     max_envelope_fraction: float = DEFAULT_MAX_ENVELOPE_FRACTION,
+    snap_to_dit_tokens: Optional[bool] = None,
+    patch_size: Tuple[int, int] = (2, 2),
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
-    """Build the expanded union core + smooth `C¹` raised-cosine EDT alpha for a clean `x_fork` rewind.
+    """Build the expanded union core + optional `C¹` raised-cosine EDT alpha (or exact `2x2` DiT token-snapped
+    binary core when `feather_cells == 0.0`) for a clean `x_fork` rewind.
 
     Guarantees:
       - `M_core_new >= M_core_old` (strictly monotonic; never shrinks existing core).
       - Admits `leak_mask_thw` + temporal continuity + `(margin_cells + harmonization_margin_cells)`
         static harmonization margin strictly capped under `max_envelope_fraction`.
-      - Computes exact `C¹` raised-cosine EDT feather strictly OUTSIDE `M_core_new` (on static background!).
+      - When `feather_cells == 0.0` and `snap_to_dit_tokens` is enabled, snaps the sealed binary mask
+        cleanly onto the `2x2` DiT token grid (`partial_dit_token_count == 0`).
     """
     device = cur_core_5d.device
     cur_core_thw = (cur_core_5d[0, 0] > 0.0).to(device=device)
@@ -746,9 +844,11 @@ def build_rewound_seam_free_alpha_5d(
     eff_feather = max(0.0, float(feather_cells))
     eff_margin = max(0, int(margin_cells)) + max(0, int(harmonization_margin_cells))
     cap_frac = max(0.0, min(1.0, float(max_envelope_fraction)))
+    ph, pw = max(1, int(patch_size[0])), max(1, int(patch_size[1]))
+    do_snap = (eff_feather == 0.0) if snap_to_dit_tokens is None else (bool(snap_to_dit_tokens) and eff_feather == 0.0)
 
     disk_kernel = _make_euclidean_disk_kernel(eff_feather, device)
-    cur_supp = _feather_support_bool_thw(cur_core_thw, eff_feather, disk_kernel)
+    cur_supp = _effective_support_bool_thw(cur_core_thw, eff_feather, disk_kernel, snap_to_dit_tokens=do_snap, patch_h=ph, patch_w=pw)
     support_cap_cells = max(int(cur_supp.sum().item()), int(math.floor(cap_frac * float(total_cells))))
     core_cap_cells = max(int(cur_core_thw.sum().item()), int(math.floor(cap_frac * float(total_cells))))
 
@@ -781,6 +881,9 @@ def build_rewound_seam_free_alpha_5d(
                 disk_kernel=disk_kernel,
                 core_cap_cells=core_cap_cells,
                 support_cap_cells=support_cap_cells,
+                snap_to_dit_tokens=do_snap,
+                patch_h=ph,
+                patch_w=pw,
             )
             if hit:
                 cap_hit = True
@@ -811,11 +914,14 @@ def build_rewound_seam_free_alpha_5d(
                 disk_kernel=disk_kernel,
                 core_cap_cells=core_cap_cells,
                 support_cap_cells=support_cap_cells,
+                snap_to_dit_tokens=do_snap,
+                patch_h=ph,
+                patch_w=pw,
             )
             if hit:
                 cap_hit = True
 
-    # 3. Static harmonization margin (`scout_margin_cells + 2` hops around newly expanded leak zone)
+    # 3. Static harmonization margin (`margin_cells + harmonization_margin_cells` hops around newly expanded leak zone)
     if eff_margin > 0 and not cap_hit and bool((reached & (~cur_core_thw)).any().item()):
         frontier = reached & (~cur_core_thw)
         for _ in range(eff_margin):
@@ -828,7 +934,12 @@ def build_rewound_seam_free_alpha_5d(
             proposed = reached | m_add
             if (
                 int(proposed.sum().item()) <= core_cap_cells
-                and int(_feather_support_bool_thw(proposed, eff_feather, disk_kernel).sum().item()) <= support_cap_cells
+                and int(
+                    _effective_support_bool_thw(
+                        proposed, eff_feather, disk_kernel, snap_to_dit_tokens=do_snap, patch_h=ph, patch_w=pw
+                    ).sum().item()
+                )
+                <= support_cap_cells
             ):
                 reached = proposed
                 frontier = frontier | m_add
@@ -841,8 +952,14 @@ def build_rewound_seam_free_alpha_5d(
                     disk_kernel=disk_kernel,
                     core_cap_cells=core_cap_cells,
                     support_cap_cells=support_cap_cells,
+                    snap_to_dit_tokens=do_snap,
+                    patch_h=ph,
+                    patch_w=pw,
                 )
                 break
+
+    if do_snap:
+        reached = snap_mask_to_dit_tokens_thw(reached, patch_h=ph, patch_w=pw)
 
     core_new_5d = reached.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat).contiguous()
     alpha_new_5d = compute_feathered_roi_mask_5d(core_new_5d, eff_feather)
@@ -852,6 +969,7 @@ def build_rewound_seam_free_alpha_5d(
         "core_fraction": round(float((core_new_5d > 0.0).float().mean().item()), 6),
         "active_support_fraction": round(float((alpha_new_5d > 0.0).float().mean().item()), 6),
         "max_alpha_grad": compute_alpha_max_grad(alpha_new_5d),
+        "partial_dit_token_count": count_partial_dit_tokens_thw(alpha_new_5d[0, 0], patch_h=ph, patch_w=pw),
     }
 
 
@@ -864,8 +982,10 @@ def build_scouted_seam_free_alpha_5d(
     base_motion_mask_thw: Optional[torch.Tensor] = None,
     scout_sensitivity: float = DEFAULT_SCOUT_SENSITIVITY,
     margin_cells: int = DEFAULT_SCOUT_MARGIN_CELLS,
-    feather_cells: float = DEFAULT_ROI_FEATHER_CELLS,
+    feather_cells: float = DEFAULT_FEATHER_CELLS,
     max_envelope_fraction: float = DEFAULT_MAX_ENVELOPE_FRACTION,
+    snap_to_dit_tokens: Optional[bool] = None,
+    patch_size: Tuple[int, int] = (2, 2),
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
     """First-Principles Pre-Divergence Step-`fork_step` Velocity Scout + ROI-Connected 3D Geodesic Envelope.
 
@@ -881,8 +1001,9 @@ def build_scouted_seam_free_alpha_5d(
          far-field background hallucinations (sky/mountain shifts).
       4. Applies temporal continuity (1D temporal closing + ±1 frame union on active user frames)
          + spatial safety margin (`margin_cells`) strictly capped by `max_envelope_fraction`.
-      5. Computes a smooth `C¹` raised-cosine EDT alpha field `α(t, y, x) ∈ [0, 1]` over
-         `feather_cells` with exact `0.000000` outer background.
+      5. When `feather_cells == 0.0` (default `auto_clean` / `auto_fast`), snaps the sealed binary
+         core cleanly onto the `2x2` DiT token grid (`partial_dit_token_count == 0`); when
+         `feather_cells > 0.0`, computes a smooth `C¹` raised-cosine EDT alpha field `α(t, y, x) ∈ [0, 1]`.
 
     Returns `(sealed_core_5d, sealed_alpha_5d, scout_telemetry)`.
     """
@@ -894,6 +1015,8 @@ def build_scouted_seam_free_alpha_5d(
     eff_margin = max(0, int(margin_cells))
     cap_frac = max(0.0, min(1.0, float(max_envelope_fraction)))
     sens = max(0.0, min(1.0, float(scout_sensitivity)))
+    ph, pw = max(1, int(patch_size[0])), max(1, int(patch_size[1]))
+    do_snap = (eff_feather == 0.0) if snap_to_dit_tokens is None else (bool(snap_to_dit_tokens) and eff_feather == 0.0)
 
     if not bool(user_roi_thw.any().item()) or h_lat == 0 or w_lat == 0:
         core_empty = user_roi_5d.to(dtype=torch.float32).clone()
@@ -905,6 +1028,7 @@ def build_scouted_seam_free_alpha_5d(
             "feather_fraction": 0.0,
             "active_support_fraction": 0.0,
             "max_alpha_grad": 0.0,
+            "partial_dit_token_count": 0,
         }
 
     disk_kernel = _make_euclidean_disk_kernel(eff_feather, device)
@@ -975,45 +1099,26 @@ def build_scouted_seam_free_alpha_5d(
     rejected_disconnected_cells = int(scout_rejected_disconnected.sum().item())
 
     # 5. Geodesic growth within `max_envelope_fraction` support budget (never shrinks user_roi!)
-    user_support = _feather_support_bool_thw(user_roi_thw, eff_feather, disk_kernel)
+    user_support = _effective_support_bool_thw(
+        user_roi_thw, eff_feather, disk_kernel, snap_to_dit_tokens=do_snap, patch_h=ph, patch_w=pw
+    )
     user_support_cells = int(user_support.sum().item())
     support_cap_cells = max(user_support_cells, int(math.floor(cap_frac * float(total_cells))))
     core_cap_cells = max(int(user_roi_thw.sum().item()), int(math.floor(cap_frac * float(total_cells))))
 
     def _admit_candidates_under_budget(cur_mask: torch.Tensor, cand_new: torch.Tensor) -> Tuple[torch.Tensor, bool]:
-        """Admit as many highest-score cells from `cand_new` as fit inside `(core_cap_cells, support_cap_cells)`."""
-        n_new = int(cand_new.sum().item())
-        if n_new == 0:
-            return cur_mask, False
-        # Fast path: try admitting all candidates at once
-        cur_cells = int(cur_mask.sum().item())
-        if (cur_cells + n_new) <= core_cap_cells:
-            proposed = cur_mask | cand_new
-            prop_supp = int(_feather_support_bool_thw(proposed, eff_feather, disk_kernel).sum().item())
-            if prop_supp <= support_cap_cells:
-                return proposed, False
-
-        # Budget-constrained binary search over top-k highest-score cells in this wavefront
-        cand_idx = torch.nonzero(cand_new.reshape(-1), as_tuple=False).reshape(-1)
-        cand_scores = score_thw.reshape(-1).index_select(0, cand_idx)
-        order = torch.argsort(cand_scores, descending=True)
-        sorted_idx = cand_idx.index_select(0, order)
-        hi = min(n_new, max(0, core_cap_cells - cur_cells))
-        if hi <= 0:
-            return cur_mask, True
-        lo = 0
-        best_mask = cur_mask
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            trial = cur_mask.clone().reshape(-1)
-            trial[sorted_idx[:mid]] = True
-            trial_3d = trial.reshape(t_len, h_lat, w_lat)
-            if int(_feather_support_bool_thw(trial_3d, eff_feather, disk_kernel).sum().item()) <= support_cap_cells:
-                lo = mid
-                best_mask = trial_3d
-            else:
-                hi = mid - 1
-        return best_mask, True
+        return _admit_wavefront_under_budget(
+            cur_mask,
+            cand_new,
+            score_thw,
+            eff_feather=eff_feather,
+            disk_kernel=disk_kernel,
+            core_cap_cells=core_cap_cells,
+            support_cap_cells=support_cap_cells,
+            snap_to_dit_tokens=do_snap,
+            patch_h=ph,
+            patch_w=pw,
+        )
 
     reached = user_roi_thw.clone()
     cap_hit = False
@@ -1051,7 +1156,7 @@ def build_scouted_seam_free_alpha_5d(
             if hit:
                 cap_hit = True
 
-    # 7. Spatial safety margin (`margin_cells`) hop-by-hop under support budget
+    # 7. Spatial safety margin (`margin_cells` = `2 * boundary_context_tokens`) hop-by-hop under support budget
     if eff_margin > 0 and not cap_hit:
         for _ in range(eff_margin):
             r_2d = reached.to(dtype=torch.float32).unsqueeze(1)
@@ -1065,13 +1170,21 @@ def build_scouted_seam_free_alpha_5d(
             proposed = reached | m_add
             if (
                 int(proposed.sum().item()) <= core_cap_cells
-                and int(_feather_support_bool_thw(proposed, eff_feather, disk_kernel).sum().item()) <= support_cap_cells
+                and int(
+                    _effective_support_bool_thw(
+                        proposed, eff_feather, disk_kernel, snap_to_dit_tokens=do_snap, patch_h=ph, patch_w=pw
+                    ).sum().item()
+                )
+                <= support_cap_cells
             ):
                 reached = proposed
             else:
                 break
 
-    # 8. Seal core & compute continuous `C¹` raised-cosine EDT alpha field `α(t, y, x) ∈ [0, 1]`
+    # 8. Seal core (exact `2x2` DiT token-grid snap when zero-feather, else `C¹` raised-cosine EDT alpha)
+    if do_snap:
+        reached = snap_mask_to_dit_tokens_thw(reached, patch_h=ph, patch_w=pw)
+
     core_5d = reached.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat).contiguous()
     alpha_5d = compute_feathered_roi_mask_5d(core_5d, eff_feather)
 
@@ -1088,6 +1201,7 @@ def build_scouted_seam_free_alpha_5d(
         "feather_fraction": round(feather_frac, 6),
         "active_support_fraction": round(active_supp_frac, 6),
         "max_alpha_grad": compute_alpha_max_grad(alpha_5d),
+        "partial_dit_token_count": count_partial_dit_tokens_thw(alpha_5d[0, 0], patch_h=ph, patch_w=pw),
     }
 
 
@@ -1177,6 +1291,16 @@ def _generate_deterministic_noise(latent_samples: Any, seed: int) -> Any:
     return torch.randn(
         tuple(latent_samples.shape), generator=gen, dtype=torch.float32, device="cpu"
     ).to(dtype=latent_samples.dtype)
+
+
+def _lcm_ancestral_step_noise(latent_samples: Any, seed: int, step_idx: int, device: torch.device) -> Any:
+    """Strictly deterministic per-step `lcm_ancestral` noise keyed by `(seed, step_idx)` via a fresh Generator."""
+    step_seed = (int(seed) + 1000003 * (int(step_idx) + 1)) & 0xFFFFFFFFFFFFFFFF
+    return _latent_to_device_dtype(
+        _generate_deterministic_noise(latent_samples, seed=step_seed),
+        device,
+        torch.float32,
+    )
 
 
 def parse_auto_mask_box(box_spec: str, h_lat: int, w_lat: int) -> torch.Tensor:
@@ -1992,7 +2116,8 @@ def run_h3_lockstep_single_step(
     scale = float(payload_base.get("audio_scale", 1.0)) if has_audio else 1.0
     shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", getattr(dm, "sigma_shift_video", 12.0)))
     shift_a = float(transformer_options.get("minimax_h3_sigma_shift_audio", getattr(dm, "sigma_shift_audio", 3.0)))
-    sigma_v = torch.tensor(float(sigma_val), device=device, dtype=torch.float32).clamp(min=1e-6)
+    ts_v = torch.tensor(float(sigma_val) * 1000.0, device=device, dtype=torch.float32)
+    sigma_v = (ts_v / 1000.0).clamp(min=1e-6)
     sigma_a = _time_shift_sigma(sigma_v, shift_v, shift_a)
     carry = (sigma_a / sigma_v).to(dtype=aud_base_raw.dtype) if (has_audio and scale != 1.0) else None
 
@@ -2405,15 +2530,9 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 "fork_sigma": ("FLOAT", {"default": 0.88, "min": 0.05, "max": 0.999, "step": 0.01, "tooltip": "Target noise sigma for fork_schedule_mode='sigma_auto' (0.88 lands ~step 2 on 8-step Pika and ~step 5-6 on 20-step Base H3)."}),
                 "fork_fraction": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 0.85, "step": 0.05, "tooltip": "Fraction of total steps run as shared Base prefix for fork_schedule_mode='step_fraction'."}),
                 "sampler_step_mode": (["euler_flow_match", "heun_2nd_order", "lcm_ancestral"], {"default": "euler_flow_match", "tooltip": "Flow-matching / low-step ODE step integrator: euler_flow_match (default), heun_2nd_order (2nd-order predictor-corrector for low-step schedules), or lcm_ancestral (x0-re-noising for LCM/distilled schedules)."}),
-                "roi_feather_cells": ("FLOAT", {"default": DEFAULT_ROI_FEATHER_CELLS, "min": 0.0, "max": 16.0, "step": 0.5, "tooltip": "Continuous C1 raised-cosine Euclidean Distance Transform (EDT) feather width in latent cells (default 4.0 ≈ 64 px at 720p). Velocity-space blending v_blend = α*v_var + (1-α)*v_base eliminates hard VAE cut lines while keeping α==0 bit-exact 0.000000."}),
-                "elastic_auto_grow": ("BOOLEAN", {"default": False, "tooltip": "[Deprecated compatibility alias] Mid-trajectory reactive growth is removed; setting True cleanly routes to seam_mode='smart_scout_feather' (pre-divergence step-fork_step scout sealed before fork_step+1)."}),
-                "elastic_max_active_frac": ("FLOAT", {"default": 0.45, "min": 0.15, "max": 0.80, "step": 0.05, "tooltip": "[Deprecated compatibility alias] Legacy active-fraction cap honored when elastic_auto_grow=True; prefer max_envelope_fraction."}),
-                "elastic_edge_threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.90, "step": 0.05, "tooltip": "[Deprecated compatibility alias] Retained for saved-workflow widget order stability; prefer scout_sensitivity."}),
-                "seam_mode": (list(SEAM_MODES), {"default": DEFAULT_SEAM_MODE, "tooltip": "Seam-free lockstep solver: differential_rewind_feather (default: Tier-1 fork scout + base moving-foreground 3D silhouette + Tier-2 k_check crystallized differential rim audit & clean x_fork rewind + agreement-aware anti-ghosting C1 EDT velocity blend), smart_scout_feather (fast 1-step fork scout + C1 EDT velocity blend, no rewind), smooth_feather_only (user ROI + C1 EDT velocity blend), or hard_box_legacy (exact legacy binary ROI ablation)."}),
-                "scout_sensitivity": ("FLOAT", {"default": DEFAULT_SCOUT_SENSITIVITY, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Sensitivity of step-fork_step Δv scout & base-motion silhouette (higher captures subtler protruding limbs/hats/aura; disconnected far-field background shifts are always rejected by 3D ROI-connected geodesic filtering)."}),
-                "scout_margin_cells": ("INT", {"default": DEFAULT_SCOUT_MARGIN_CELLS, "min": 0, "max": 8, "tooltip": "Spatial safety margin (latent cells) added around the ROI-connected scouted core before applying the C1 raised-cosine EDT feather."}),
-                "max_envelope_fraction": ("FLOAT", {"default": DEFAULT_MAX_ENVELOPE_FRACTION, "min": 0.15, "max": 0.95, "step": 0.01, "tooltip": "Safety cap on total 3D active support fraction (core + feather) in differential_rewind_feather / smart_scout_feather so expansion never silently degrades into full-frame dense batching (default 0.62, staying well under dense_fallback_threshold=0.78)."}),
-                "rewind_max_count": ("INT", {"default": DEFAULT_REWIND_MAX_COUNT, "min": 0, "max": 2, "step": 1, "tooltip": "Maximum clean x_fork rewind replays in seam_mode='differential_rewind_feather' (default 1: audits crystallized base motion & variant differential at k_check with zero extra pass and rewinds cleanly to x_fork if a moving limb/appendage leaks into α < 0.95; 0 = measure-only fast mode with full telemetry & rewind_recommended flag)."}),
+                "seam_mode": (list(SEAM_MODES), {"default": DEFAULT_SEAM_MODE, "tooltip": "ROI boundary solver: auto_clean (DEFAULT: zero-feather 2x2 DiT token-snapped envelope + clean boundary context + Base 3D motion silhouette + automatic mid-step rewind if limbs move wide, 0 extra steps on calm shots), auto_fast (same scout & Base-motion envelope with zero rewind), soft_feather (same auto-clean envelope + C1 smooth velocity feather for heavy glow/light-cast edges), or strict_box (rigid user ROI box, zero expansion, fastest raw throughput)."}),
+                "boundary_context_tokens": ("INT", {"default": DEFAULT_BOUNDARY_CONTEXT_TOKENS, "min": 0, "max": 4, "step": 1, "tooltip": "Clean static background context ring around the subject in DiT tokens (1 DiT token = 32 px = 2 latent cells). Gives H3 self-attention clean background context without visible seams."}),
+                "feather_cells": ("FLOAT", {"default": DEFAULT_FEATHER_CELLS, "min": 0.0, "max": 12.0, "step": 0.5, "tooltip": "Optional C1 smooth velocity feather width in latent cells (default 0.0 = Zero Feather with exact 2x2 DiT token snapping; soft_feather mode auto-defaults 0.0 to 4.0 cells for heavy glow/light-cast edges)."}),
             },
         }
 
@@ -2451,15 +2570,18 @@ class MAINodes_H3LockstepVariationBatchSampler:
         fork_sigma: float = 0.88,
         fork_fraction: float = 0.25,
         sampler_step_mode: str = "euler_flow_match",
-        roi_feather_cells: float = DEFAULT_ROI_FEATHER_CELLS,
-        elastic_auto_grow: bool = False,
-        elastic_max_active_frac: float = 0.45,
-        elastic_edge_threshold: float = 0.30,
         seam_mode: str = DEFAULT_SEAM_MODE,
-        scout_sensitivity: float = DEFAULT_SCOUT_SENSITIVITY,
-        scout_margin_cells: int = DEFAULT_SCOUT_MARGIN_CELLS,
-        max_envelope_fraction: float = DEFAULT_MAX_ENVELOPE_FRACTION,
-        rewind_max_count: int = DEFAULT_REWIND_MAX_COUNT,
+        boundary_context_tokens: int = DEFAULT_BOUNDARY_CONTEXT_TOKENS,
+        feather_cells: float = DEFAULT_FEATHER_CELLS,
+        *,
+        roi_feather_cells: Optional[float] = None,
+        elastic_auto_grow: bool = False,
+        elastic_max_active_frac: Optional[float] = None,
+        elastic_edge_threshold: Optional[float] = None,
+        scout_sensitivity: Optional[float] = None,
+        scout_margin_cells: Optional[int] = None,
+        max_envelope_fraction: Optional[float] = None,
+        rewind_max_count: Optional[int] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], str]:
         t_start = time.perf_counter()
 
@@ -2525,20 +2647,47 @@ class MAINodes_H3LockstepVariationBatchSampler:
             raise ValueError(f"Unsupported sampler_step_mode {sampler_step_mode!r}; expected one of {SAMPLER_STEP_MODES}")
 
         req_seam_mode = str(seam_mode or DEFAULT_SEAM_MODE).strip().lower()
-        if req_seam_mode not in SEAM_MODES:
+        if req_seam_mode in SEAM_MODES:
+            mapped_seam_mode = req_seam_mode
+        elif req_seam_mode in LEGACY_SEAM_MODE_ALIASES:
+            mapped_seam_mode = LEGACY_SEAM_MODE_ALIASES[req_seam_mode]
+        else:
             raise ValueError(f"Unsupported seam_mode {seam_mode!r}; expected one of {SEAM_MODES}")
-        elastic_routed_to_scout = bool(elastic_auto_grow) and (req_seam_mode != "smart_scout_feather")
-        eff_seam_mode = "smart_scout_feather" if bool(elastic_auto_grow) else req_seam_mode
-        eff_max_env_frac = float(max_envelope_fraction)
+
+        _ = elastic_edge_threshold  # legacy programmatic kwarg accepted silently
+        elastic_routed_to_scout = bool(elastic_auto_grow) and (mapped_seam_mode != "auto_fast")
+        eff_seam_mode = "auto_fast" if bool(elastic_auto_grow) else mapped_seam_mode
+        eff_max_env_frac = float(DEFAULT_MAX_ENVELOPE_FRACTION if max_envelope_fraction is None else max_envelope_fraction)
         if bool(elastic_auto_grow):
-            eff_max_env_frac = min(eff_max_env_frac, float(elastic_max_active_frac))
+            eff_max_env_frac = min(eff_max_env_frac, float(0.45 if elastic_max_active_frac is None else elastic_max_active_frac))
         eff_max_env_frac = max(0.05, min(1.0, eff_max_env_frac))
-        eff_scout_sensitivity = max(0.0, min(1.0, float(scout_sensitivity)))
-        eff_scout_margin = max(0, int(scout_margin_cells))
-        eff_feather_cells = 0.0 if eff_seam_mode == "hard_box_legacy" else max(0.0, float(roi_feather_cells))
-        eff_rewind_max_count = max(0, min(2, int(rewind_max_count)))
-        is_diff_rewind_mode = (eff_seam_mode == "differential_rewind_feather")
-        is_scout_mode = eff_seam_mode in ("differential_rewind_feather", "smart_scout_feather")
+        eff_scout_sensitivity = max(0.0, min(1.0, float(DEFAULT_SCOUT_SENSITIVITY if scout_sensitivity is None else scout_sensitivity)))
+        eff_boundary_ctx_tokens = max(0, int(boundary_context_tokens))
+        eff_scout_margin = (
+            max(0, int(scout_margin_cells))
+            if scout_margin_cells is not None
+            else (0 if eff_seam_mode == "strict_box" else 2 * eff_boundary_ctx_tokens)
+        )
+
+        raw_feather = float(roi_feather_cells) if roi_feather_cells is not None else float(feather_cells)
+        if eff_seam_mode == "strict_box":
+            eff_feather_cells = 0.0
+        elif eff_seam_mode in ("soft_feather", "smooth_feather_only"):
+            eff_feather_cells = DEFAULT_SOFT_FEATHER_CELLS if raw_feather <= 0.0 else max(0.0, raw_feather)
+        elif req_seam_mode in ("differential_rewind_feather", "smart_scout_feather") and roi_feather_cells is None and float(feather_cells) == 0.0:
+            eff_feather_cells = DEFAULT_SOFT_FEATHER_CELLS
+        else:
+            eff_feather_cells = max(0.0, raw_feather)
+
+        is_scout_mode = eff_seam_mode in ("auto_clean", "auto_fast", "soft_feather")
+        is_audit_mode = eff_seam_mode in ("auto_clean", "auto_fast", "soft_feather")
+        is_base_motion_scout = eff_seam_mode in ("auto_clean", "auto_fast", "soft_feather")
+        if eff_seam_mode in ("auto_fast", "strict_box", "smooth_feather_only"):
+            eff_rewind_max_count = 0
+        else:
+            eff_rewind_max_count = max(0, min(2, int(DEFAULT_REWIND_MAX_COUNT if rewind_max_count is None else rewind_max_count)))
+        use_anti_ghost_feather = (eff_feather_cells > 0.0) and (eff_seam_mode in ("auto_clean", "auto_fast", "soft_feather"))
+        snap_to_dit_tokens = (eff_feather_cells == 0.0) and (eff_seam_mode != "strict_box")
 
         noise_cpu = _generate_deterministic_noise(raw_samples, seed=int(seed))
         sigmas_f32 = sigmas.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
@@ -2595,24 +2744,36 @@ class MAINodes_H3LockstepVariationBatchSampler:
         roi_fracs: List[float] = []
         halo_fracs: List[float] = []
 
-        # When C1 feathering is >= 2.0 latent cells (smart_scout_feather / smooth_feather_only),
+        # When C1 feathering is >= 2.0 latent cells (soft_feather / explicit feather_cells >= 2.0),
         # the feather band already acts as a smooth multi-token attention/FFN halo around the core,
         # so suppress outer halo dilation past the α > 0.0 feather rim (zero double-padding!).
-        effective_halo_hops = 0 if (eff_seam_mode != "hard_box_legacy" and eff_feather_cells >= 2.0) else int(halo_hops)
+        effective_halo_hops = 0 if (eff_seam_mode != "strict_box" and eff_feather_cells >= 2.0) else int(halo_hops)
+        dit_patch_hw = (int(patch_size[1]), int(patch_size[2]))
 
+        user_roi_masks_5d: List[torch.Tensor] = []
         for spec in var_specs:
             m_src = spec["roi_mask"] if spec["roi_mask"] is not None else default_mask
             # 1. Exact latent-resolution mask `[1, 1, orig_t, orig_h, orig_w]` for bit-exact velocity lock
             m_lat_flat = adapt_spatial_temporal_mask_to_video_tokens(
                 m_src, n_vid=orig_t * orig_h * orig_w, lt=orig_t, latent_h=orig_h, latent_w=orig_w
             ).to(device=load_device, dtype=torch.float32)
-            m_core_5d = m_lat_flat.reshape(1, 1, orig_t, orig_h, orig_w).contiguous()
+            m_user_5d = m_lat_flat.reshape(1, 1, orig_t, orig_h, orig_w).contiguous()
+            user_roi_masks_5d.append(m_user_5d)
+            if snap_to_dit_tokens:
+                m_core_5d = (
+                    snap_mask_to_dit_tokens_thw(m_user_5d[0, 0] > 0.0, patch_h=dit_patch_hw[0], patch_w=dit_patch_hw[1])
+                    .to(dtype=torch.float32)
+                    .view(1, 1, orig_t, orig_h, orig_w)
+                    .contiguous()
+                )
+            else:
+                m_core_5d = m_user_5d.clone()
             roi_core_masks_5d.append(m_core_5d)
             m_lat_5d = compute_feathered_roi_mask_5d(m_core_5d, eff_feather_cells)
             roi_masks_5d.append(m_lat_5d)
 
             # 2. Patch-grid mask + optional spatial halo hops for sparse attention/FFN
-            m_for_patch = m_lat_5d[0, 0] if eff_feather_cells > 0.0 else m_src
+            m_for_patch = m_lat_5d[0, 0] if (eff_feather_cells > 0.0 or snap_to_dit_tokens) else m_src
             roi_thw, halo_thw, roi_idx, halo_idx = compute_active_video_token_indices(
                 m_for_patch, orig_t, h_patch, w_patch, halo_hops=effective_halo_hops, threshold=0.0, device=load_device
             )
@@ -2622,10 +2783,9 @@ class MAINodes_H3LockstepVariationBatchSampler:
 
         mean_roi_frac = (sum(roi_fracs) / len(roi_fracs)) if roi_fracs else 0.0
         max_halo_frac = max(halo_fracs) if halo_fracs else 0.0
-        user_roi_masks_5d: List[torch.Tensor] = [m.clone() for m in roi_core_masks_5d]
         initial_core_frac = (
-            sum(float((m > 0.0).float().mean().item()) for m in roi_core_masks_5d) / len(roi_core_masks_5d)
-            if roi_core_masks_5d
+            sum(float((m > 0.0).float().mean().item()) for m in user_roi_masks_5d) / len(user_roi_masks_5d)
+            if user_roi_masks_5d
             else 0.0
         )
         scout_added_cells_total = 0
@@ -2645,7 +2805,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
         # Tier-2 Crystallized Differential Audit checkpoint `k_check`
         rewind_check_step: Optional[int] = None
         audit_step_idx: Optional[int] = None
-        if is_diff_rewind_mode and n_vars > 0 and (total_steps - eff_fork) >= 3:
+        if is_audit_mode and n_vars > 0 and (total_steps - eff_fork) >= 3:
             k_cand = min(total_steps - 2, eff_fork + 2)
             if k_cand <= (eff_fork + 1):
                 k_cand = min(total_steps - 1, eff_fork + 2)
@@ -2662,6 +2822,8 @@ class MAINodes_H3LockstepVariationBatchSampler:
         seam_motion_diff_ratio = 0.0
         audit_passes_run = 0
         x_fork_base: Optional[Any] = None
+        fork_cpu_rng_state: Optional[torch.Tensor] = None
+        fork_cuda_rng_state: Optional[torch.Tensor] = None
 
         # Extract & preprocess text embeddings ONCE for Base + K variations (+ optional negative)
         audio_t = int(aud0_cpu.shape[-1]) if has_audio else 0
@@ -2716,7 +2878,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 assert d_cached is not None
                 m_f = roi_masks_5d[vi].to(device=vb_vid.device, dtype=torch.float32)
                 d_f = d_cached.to(device=vb_vid.device, dtype=torch.float32)
-                m_eff = _compute_agreement_aware_alpha(m_f, d_f) if is_diff_rewind_mode else m_f
+                m_eff = _compute_agreement_aware_alpha(m_f, d_f) if use_anti_ghost_feather else m_f
                 blend = (vb_f + (float(var_specs[vi]["strength"]) * m_eff) * d_f).to(dtype=vb_vid.dtype)
                 v_eff_vid = torch.where(m_f == 0.0, vb_vid, blend)
                 if vb_aud is not None and _is_nested_container(v_b):
@@ -2754,11 +2916,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                     x_base = _heun_step_latent(x_base, v_base, v_base_2, dt)
                 elif step_mode == "lcm_ancestral":
                     eps_step = (
-                        _latent_to_device_dtype(
-                            _generate_deterministic_noise(raw_samples, seed=(int(seed) + 1000003 * (step + 1)) & 0xFFFFFFFFFFFFFFFF),
-                            load_device,
-                            torch.float32,
-                        )
+                        _lcm_ancestral_step_noise(raw_samples, int(seed), step, load_device)
                         if sigma_next_val > 0.0
                         else None
                     )
@@ -2770,13 +2928,16 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 continue
 
             if not x_vars:
-                # Fork all K variations cleanly from x_base at `eff_fork` (snapshot `x_fork_base` for clean rewind!)
-                if is_diff_rewind_mode and x_fork_base is None:
+                # Fork all K variations cleanly from x_base at `eff_fork` (snapshot `x_fork_base` + RNG state for bit-exact rewind!)
+                if is_audit_mode and eff_rewind_max_count > 0 and x_fork_base is None:
                     x_fork_base = _clone_latent_safe(x_base)
+                    fork_cpu_rng_state = torch.get_rng_state().clone()
+                    if load_device.type == "cuda" and torch.cuda.is_available():
+                        fork_cuda_rng_state = torch.cuda.get_rng_state(load_device).clone()
                 x_vars = [_clone_latent_safe(x_base) for _ in range(n_vars)]
 
             need_audit_this_step = (
-                is_diff_rewind_mode
+                is_audit_mode
                 and (audit_step_idx is not None)
                 and (step == audit_step_idx)
                 and (
@@ -2789,7 +2950,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 eff_stride <= 1
                 or step == eff_fork
                 or step == (total_steps - 1)
-                or need_audit_this_step
+                or (need_audit_this_step and eff_rewind_max_count > 0)
                 or (((step - eff_fork) % eff_stride) == 0)
                 or any(d is None for d in last_delta_vids)
             )
@@ -2831,7 +2992,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                         vv_vid_scout, _, _ = _split_av_parts(v_vars_raw[vi])
                         dv_fork_vi = vv_vid_scout.to(dtype=torch.float32) - vb_vid_scout.to(dtype=torch.float32)
                         bm_mask_vi: Optional[torch.Tensor] = None
-                        if is_diff_rewind_mode:
+                        if is_base_motion_scout:
                             bm_mask_vi = extract_base_motion_silhouette_thw(
                                 x0_base_scout_vid,
                                 user_roi_masks_5d[vi],
@@ -2839,7 +3000,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                             )
                             base_motion_cells_k_fork += int(bm_mask_vi.sum().item())
                         sealed_core, sealed_alpha, s_info = build_scouted_seam_free_alpha_5d(
-                            roi_core_masks_5d[vi],
+                            user_roi_masks_5d[vi],
                             dv_fork_vi,
                             v_base_5d=vb_vid_scout,
                             x0_hat_base_5d=x0_base_scout_vid,
@@ -2848,6 +3009,8 @@ class MAINodes_H3LockstepVariationBatchSampler:
                             margin_cells=eff_scout_margin,
                             feather_cells=eff_feather_cells,
                             max_envelope_fraction=eff_max_env_frac,
+                            snap_to_dit_tokens=snap_to_dit_tokens,
+                            patch_size=dit_patch_hw,
                         )
                         roi_core_masks_5d[vi] = sealed_core
                         roi_masks_5d[vi] = sealed_alpha
@@ -2926,6 +3089,8 @@ class MAINodes_H3LockstepVariationBatchSampler:
                                 harmonization_margin_cells=2,
                                 feather_cells=eff_feather_cells,
                                 max_envelope_fraction=eff_max_env_frac,
+                                snap_to_dit_tokens=snap_to_dit_tokens,
+                                patch_size=dit_patch_hw,
                             )
                             added_vi = int(r_info["rewind_added_cells"])
                             if added_vi > 0:
@@ -2952,9 +3117,13 @@ class MAINodes_H3LockstepVariationBatchSampler:
                             mean_roi_frac = (sum(roi_fracs) / len(roi_fracs)) if roi_fracs else 0.0
                             max_halo_frac = max(halo_fracs) if halo_fracs else 0.0
 
-                            # CLEAN REWIND TO `x_fork` (`k = eff_fork`) -> zero cold-cell smudges!
+                            # CLEAN REWIND TO `x_fork` (`k = eff_fork`) + EXACT RNG RESTORE -> bit-exact Base vs K=0!
                             x_base = _clone_latent_safe(x_fork_base)
                             x_vars = [_clone_latent_safe(x_fork_base) for _ in range(n_vars)]
+                            if fork_cpu_rng_state is not None:
+                                torch.set_rng_state(fork_cpu_rng_state.clone())
+                            if fork_cuda_rng_state is not None and load_device.type == "cuda" and torch.cuda.is_available():
+                                torch.cuda.set_rng_state(fork_cuda_rng_state.clone(), load_device)
                             last_delta_vids = [None] * n_vars
                             rewind_added_cells_total += int(step_added_cells)
                             rewind_replay_steps += int(step - eff_fork + 1)
@@ -2973,7 +3142,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                         roi_masks_5d[vi],
                         strength=float(var_specs[vi]["strength"]),
                         lock_audio_to_base=bool(lock_audio_to_base),
-                        anti_ghost_feather=is_diff_rewind_mode,
+                        anti_ghost_feather=use_anti_ghost_feather,
                     )
                     last_delta_vids[vi] = delta_vid.detach()
                     v_vars_eff.append(v_eff)
@@ -3021,7 +3190,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                             roi_masks_5d[vi],
                             strength=float(var_specs[vi]["strength"]),
                             lock_audio_to_base=bool(lock_audio_to_base),
-                            anti_ghost_feather=is_diff_rewind_mode,
+                            anti_ghost_feather=use_anti_ghost_feather,
                         )
                         v_vars_eff_2.append(v_eff_2)
                 else:
@@ -3036,11 +3205,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
             elif step_mode == "lcm_ancestral":
                 # Share one deterministic eps_step across Base and all K variations -> exact 0.0 outside-ROI & audio lock!
                 eps_step = (
-                    _latent_to_device_dtype(
-                        _generate_deterministic_noise(raw_samples, seed=(int(seed) + 1000003 * (step + 1)) & 0xFFFFFFFFFFFFFFFF),
-                        load_device,
-                        torch.float32,
-                    )
+                    _lcm_ancestral_step_noise(raw_samples, int(seed), step, load_device)
                     if sigma_next_val > 0.0
                     else None
                 )
@@ -3140,6 +3305,14 @@ class MAINodes_H3LockstepVariationBatchSampler:
             if roi_masks_5d
             else 0.0
         )
+        partial_dit_token_count = (
+            sum(
+                count_partial_dit_tokens_thw(a[0, 0], patch_h=dit_patch_hw[0], patch_w=dit_patch_hw[1])
+                for a in roi_masks_5d
+            )
+            if roi_masks_5d
+            else 0
+        )
 
         telemetry = {
             "schema": "mainodes.h3.lockstep_variation_batch/1",
@@ -3160,7 +3333,11 @@ class MAINodes_H3LockstepVariationBatchSampler:
             "schedule_sigmas_preview": fork_meta["schedule_sigmas_preview"],
             "seam_mode": eff_seam_mode,
             "seam_mode_requested": req_seam_mode,
+            "boundary_context_tokens": int(eff_boundary_ctx_tokens),
+            "feather_cells": eff_feather_cells,
             "roi_feather_cells": eff_feather_cells,
+            "dit_token_snapped": bool(snap_to_dit_tokens),
+            "partial_dit_token_count": int(partial_dit_token_count),
             "scout_sensitivity": eff_scout_sensitivity,
             "scout_margin_cells": eff_scout_margin,
             "max_envelope_fraction": eff_max_env_frac,
@@ -3248,15 +3425,19 @@ NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
 __all__ = [
     "CATEGORY_LOCKSTEP",
     "DEFAULT_AUTO_MASK_BOX",
+    "DEFAULT_BOUNDARY_CONTEXT_TOKENS",
     "DEFAULT_DENSE_FALLBACK_THRESHOLD",
+    "DEFAULT_FEATHER_CELLS",
     "DEFAULT_MAX_ENVELOPE_FRACTION",
     "DEFAULT_REWIND_MAX_COUNT",
     "DEFAULT_ROI_FEATHER_CELLS",
     "DEFAULT_SCOUT_MARGIN_CELLS",
     "DEFAULT_SCOUT_SENSITIVITY",
     "DEFAULT_SEAM_MODE",
+    "DEFAULT_SOFT_FEATHER_CELLS",
     "FORK_SCHEDULE_MODES",
     "H3LockstepBlockEngine",
+    "LEGACY_SEAM_MODE_ALIASES",
     "MAINodes_H3LockstepVariationBatchSampler",
     "MAINodes_H3VariationPromptStack",
     "MAX_VARIATIONS",
@@ -3272,9 +3453,11 @@ __all__ = [
     "build_scouted_seam_free_alpha_5d",
     "compute_alpha_max_grad",
     "compute_feathered_roi_mask_5d",
+    "count_partial_dit_tokens_thw",
     "elastic_auto_grow_step",
     "extract_base_motion_silhouette_thw",
     "parse_auto_mask_box",
     "resolve_lockstep_fork_step",
     "run_h3_lockstep_single_step",
+    "snap_mask_to_dit_tokens_thw",
 ]

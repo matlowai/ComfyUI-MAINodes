@@ -772,15 +772,9 @@
         0.88,
         0.25,
         "euler_flow_match",
-        4.0,
-        false,
-        0.45,
-        0.3,
-        "differential_rewind_feather",
-        0.45,
+        "auto_clean",
         1,
-        0.62,
-        1
+        0.0
       ]
     },
     {

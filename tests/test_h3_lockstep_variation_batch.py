@@ -298,20 +298,27 @@ class _ContractMiniMaxH3Model(nn.Module):
 
     def forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
         vid, aud = x[0], x[1]
+        payload = minimax_payload or {}
+        scale = float(payload.get("audio_scale", 1.0))
+        shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", self.sigma_shift_video))
+        shift_a = float(transformer_options.get("minimax_h3_sigma_shift_audio", self.sigma_shift_audio))
+        sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
+        sigma_a = lockstep._time_shift_sigma(sigma_v, shift_v, shift_a)
+        carry = (sigma_a / sigma_v).to(aud.dtype) if scale != 1.0 else None
+        aud_in = (aud * carry) if carry is not None else aud
+
         orig_t, orig_h, orig_w = vid.shape[2], vid.shape[3], vid.shape[4]
         vid_pad = lockstep._pad_to_patch_size(vid, self.patch_size)
         lt, lh, lw = vid_pad.shape[2], vid_pad.shape[3], vid_pad.shape[4]
-        at = aud.shape[-1]
-        payload = minimax_payload or {}
+        at = aud_in.shape[-1]
         layout = lockstep._build_layout_for_dm(self, context.shape[1], lt, lh, lw, at, payload)
-        sigma_v = (timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6)
         t_v = float(1.0 - sigma_v.item())
-        t_a = float(1.0 - lockstep._time_shift_sigma(sigma_v, self.sigma_shift_video, self.sigma_shift_audio).item())
+        t_a = float(1.0 - sigma_a.item())
         seg_t = {"text": t_v, "video": t_v, "audio": t_a}
         unique_t = sorted({t_v, t_a})
         t_row = {tv: i for i, tv in enumerate(unique_t)}
         mod_segs = lockstep._build_mod_segments(layout, t_row, seg_t, None)
-        h = self._embed_and_pack(vid_pad, aud, context, layout, payload, transformer_options)
+        h = self._embed_and_pack(vid_pad, aud_in, context, layout, payload, transformer_options)
         t_emb = self._time_embedding(unique_t, vid.device, context.dtype)
         rf = lockstep._rope_rotation_table(self.rope_freqs(layout.position_ids, vid.device), h.dtype)
         for blk in self.blocks:
@@ -319,9 +326,11 @@ class _ContractMiniMaxH3Model(nn.Module):
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")
         aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
         v_r, a_r = self.final_layer(h, t_emb, (va, vb, t_row[t_v]), (aa, ab, t_row[t_a]), sigma_v, None, None)
-        v_out = lockstep._unpatchify_video(v_r, lt, lh // 2, lw // 2, self.latents_dim, self.patch_size)[:, :, :orig_t, :orig_h, :orig_w]
-        a_out = lockstep._unpack_audio(a_r)
-        return [-v_out.to(vid.dtype), -a_out.to(aud.dtype)]
+        v_out = -lockstep._unpatchify_video(v_r, lt, lh // 2, lw // 2, self.latents_dim, self.patch_size)[:, :, :orig_t, :orig_h, :orig_w].to(vid.dtype)
+        a_out = -lockstep._unpack_audio(a_r).to(aud.dtype)
+        if scale != 1.0 and carry is not None:
+            a_out = (1.0 - scale) * (aud * carry) + (1.0 + (scale - 1.0) * sigma_a).to(a_out.dtype) * a_out
+        return [v_out, a_out]
 
 
 class _ContractModelPatcher:
@@ -850,32 +859,42 @@ def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> 
         assert eff_s == 0
         assert meta_s["fork_step_clamped"] is True
 
-    # Verify INPUT_TYPES tail-append contract (required unchanged, optional tail strictly appended after cfg)
+    # Verify INPUT_TYPES tail-append contract (required unchanged, optional tail has ONLY the 3 clean seam dials!)
     it = lockstep.MAINodes_H3LockstepVariationBatchSampler.INPUT_TYPES()
     opt_keys = list(it["optional"].keys())
-    assert opt_keys[-14:] == [
+    assert opt_keys == [
+        "roi_mask",
+        "variation_stack",
+        "positive_var_1",
+        "positive_var_2",
+        "positive_var_3",
+        "positive_var_4",
+        "negative",
         "cfg",
         "fork_schedule_mode",
         "fork_sigma",
         "fork_fraction",
         "sampler_step_mode",
+        "seam_mode",
+        "boundary_context_tokens",
+        "feather_cells",
+    ]
+    for removed in (
         "roi_feather_cells",
         "elastic_auto_grow",
         "elastic_max_active_frac",
         "elastic_edge_threshold",
-        "seam_mode",
         "scout_sensitivity",
         "scout_margin_cells",
         "max_envelope_fraction",
         "rewind_max_count",
-    ]
-    assert it["optional"]["seam_mode"][1]["default"] == "differential_rewind_feather"
-    assert it["optional"]["roi_feather_cells"][1]["default"] == 4.0
+    ):
+        assert removed not in opt_keys, f"Removed noisy knob {removed!r} must not appear in INPUT_TYPES!"
+    assert it["optional"]["seam_mode"][0] == ["auto_clean", "auto_fast", "soft_feather", "strict_box"]
+    assert it["optional"]["seam_mode"][1]["default"] == "auto_clean"
+    assert it["optional"]["boundary_context_tokens"][1]["default"] == 1
+    assert it["optional"]["feather_cells"][1]["default"] == 0.0
     assert it["required"]["dense_fallback_threshold"][1]["default"] == 0.78
-    assert it["optional"]["scout_sensitivity"][1]["default"] == 0.45
-    assert it["optional"]["scout_margin_cells"][1]["default"] == 1
-    assert it["optional"]["max_envelope_fraction"][1]["default"] == 0.62
-    assert it["optional"]["rewind_max_count"][1]["default"] == 1
 
 
 @pytest.mark.parametrize("n_steps", [4, 6])
@@ -1051,12 +1070,13 @@ def test_elastic_auto_grow_directional_protrusion_and_roi_feather_cells() -> Non
     )
     tel = json.loads(tel_s)
     assert tel["schedule_shift_detected"] == 12.0
-    assert tel["seam_mode"] == "smart_scout_feather"
+    assert tel["seam_mode"] == "auto_fast"
     assert tel["elastic_auto_grow"] is True
     assert tel["elastic_auto_grow_routed_to_scout"] is True
     assert tel["scout_step_ran"] is True
     assert tel["late_step_mask_mutations"] == 0
     assert tel["active_support_fraction"] <= 0.45 + 1e-6
+    assert tel["feather_cells"] == 1.5
     assert tel["roi_feather_cells"] == 1.5
     assert tel["outside_bg_max_abs_err"] == 0.0
     assert tel["audio_max_abs_err"] == 0.0
@@ -1281,7 +1301,7 @@ def test_seam_free_end_to_end_velocity_blend_zero_late_mutation_and_modes() -> N
     )
     tel_smart = json.loads(tel_smart_s)
 
-    assert tel_smart["seam_mode"] == "smart_scout_feather"
+    assert tel_smart["seam_mode"] == "auto_fast"
     assert tel_smart["scout_step_ran"] is True
     assert tel_smart["mask_sealed_at_step"] == 1
     assert tel_smart["late_step_mask_mutations"] == 0
@@ -1366,7 +1386,7 @@ def test_seam_free_end_to_end_velocity_blend_zero_late_mutation_and_modes() -> N
         seam_mode="hard_box_legacy",
     )
     tel_leg = json.loads(tel_leg_s)
-    assert tel_leg["seam_mode"] == "hard_box_legacy"
+    assert tel_leg["seam_mode"] == "strict_box"
     assert tel_leg["roi_feather_cells"] == 0.0
     assert tel_leg["feather_fraction"] == 0.0
     assert tel_leg["max_alpha_grad"] == 1.0
@@ -1429,11 +1449,9 @@ def test_feathered_seam_modes_no_halo_double_padding_and_78_dense_fallback() -> 
        `sparse_roi_calls > 0`)!"""
     inp = lockstep.MAINodes_H3LockstepVariationBatchSampler.INPUT_TYPES()
     assert inp["required"]["dense_fallback_threshold"][1]["default"] == pytest.approx(0.78)
-    assert inp["optional"]["roi_feather_cells"][1]["default"] == pytest.approx(4.0)
-    assert inp["optional"]["scout_sensitivity"][1]["default"] == pytest.approx(0.45)
-    assert inp["optional"]["scout_margin_cells"][1]["default"] == 1
-    assert inp["optional"]["max_envelope_fraction"][1]["default"] == pytest.approx(0.62)
-    assert inp["optional"]["rewind_max_count"][1]["default"] == 1
+    assert inp["optional"]["seam_mode"][1]["default"] == "auto_clean"
+    assert inp["optional"]["boundary_context_tokens"][1]["default"] == 1
+    assert inp["optional"]["feather_cells"][1]["default"] == pytest.approx(0.0)
 
     lt, lh, lw = 2, 24, 32  # Patch grid: 2 x 12 x 16 = 384 video tokens
     # Large ROI whose feathered support lands cleanly in 0.64..0.75 of patch tokens
@@ -1701,7 +1719,7 @@ def test_differential_rewind_catches_late_emerging_limb_clean_rewind_measure_onl
         rewind_max_count=1,
     )
     tel_rw = json.loads(tel_rw_s)
-    assert tel_rw["seam_mode"] == "differential_rewind_feather"
+    assert tel_rw["seam_mode"] == "auto_clean"
     assert tel_rw["rewind_check_step"] == 3
     assert tel_rw["rewind_recommended"] is True
     assert tel_rw["rewind_triggered"] is True
@@ -1978,3 +1996,279 @@ def test_agreement_aware_anti_ghosting_velocity_blend() -> None:
     # 4. Core α = 1.0 stays exact 1.0, outer background α = 0.0 stays bit-exact 0.000000!
     assert float((v_anti[:, :, :, 3:7, 3:7] - v_var[:, :, :, 3:7, 3:7]).abs().max().item()) == 0.0
     assert float((v_anti[:, :, :, 0, 0] - v_base[:, :, :, 0, 0]).abs().max().item()) == 0.0
+
+
+# =============================================================================
+# 6. Clean 3-Dial UX, 2x2 DiT Token Snapping, and Bit-Exact RNG-Restored Rewind
+# =============================================================================
+
+def test_auto_clean_2x2_dit_token_snap_zero_partial_tokens_and_all_four_clean_modes() -> None:
+    """Verify the simplified 3-dial UX (`seam_mode`, `boundary_context_tokens`, `feather_cells`):
+    1) `auto_clean` (DEFAULT) snaps cleanly onto the `2x2` DiT token grid (`partial_dit_token_count == 0`,
+       `active_support_fraction == active_token_frac` exact!) even on an odd-aligned ROI box AND after rewind;
+    2) `auto_fast` runs the same zero-feather `2x2` DiT-snapped + Base-motion scout with ZERO rewind
+       (`rewind_triggered == False`, `rewind_replay_steps == 0`), while still logging `rewind_recommended`
+       & `seam_motion_diff_ratio` and `partial_dit_token_count == 0`;
+    3) `soft_feather` auto-defaults `feather_cells == 0.0` -> `4.0` (or uses explicit `feather_cells`) with
+       smooth `C¹` EDT velocity blending and `effective_halo_hops == 0`;
+    4) `strict_box` keeps the rigid user ROI box with zero expansion, zero rewind, and exact 0.0 locks."""
+    lt, lh, lw = 3, 24, 32
+    # Intentionally odd-aligned ROI box (y=9..15, x=11..17) so un-snapped mask has partial 2x2 DiT tokens!
+    roi_mask = torch.zeros((lh, lw), dtype=torch.float32)
+    roi_mask[9:15, 11:17] = 1.0
+    assert lockstep.count_partial_dit_tokens_thw(roi_mask.unsqueeze(0).expand(lt, lh, lw)) > 0
+
+    late_limb_thw = torch.zeros((lt, lh, lw), dtype=torch.float32)
+    late_limb_thw[1:3, 10:14, 19:23] = 1.0  # Emerges at k=2 outside initial 1-token boundary context!
+
+    sigmas = torch.linspace(1.0, 0.0, steps=7, dtype=torch.float32)  # 6 steps -> fork=1, k_check=3
+    sigma_k1 = float(sigmas[1].item())
+    dm = _ControlledDifferentialH3Model(
+        roi_core_hw=roi_mask,
+        late_limb_thw=late_limb_thw,
+        base_flipper_thw=None,
+        reveal_below_sigma=sigma_k1 - 0.03,
+        var_ctx_len=7,
+        num_layers=2,
+        hidden_size=32,
+        heads=4,
+        head_dim=8,
+        ffn_hidden_size=64,
+        seed=977,
+    )
+    _attach_controlled_final_hook(dm)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=lt, lh=lh, lw=lw, aud_len=8, seed=977, prefer_comfy=False)
+    pos_base = _make_cond(5, 32, seed=10, scale=1.0)
+    pos_var = _make_cond(7, 32, seed=20, scale=1.0)
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+
+    # 1. `auto_clean` (DEFAULT): 2x2 DiT token-snapped, partial_dit_token_count == 0, exact support == token frac!
+    _, _, _, _, _, tel_ac_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        seam_mode="auto_clean",
+        boundary_context_tokens=1,
+        feather_cells=0.0,
+    )
+    tel_ac = json.loads(tel_ac_s)
+    assert tel_ac["seam_mode"] == "auto_clean"
+    assert tel_ac["boundary_context_tokens"] == 1
+    assert tel_ac["scout_margin_cells"] == 2
+    assert tel_ac["feather_cells"] == 0.0
+    assert tel_ac["dit_token_snapped"] is True
+    assert tel_ac["partial_dit_token_count"] == 0
+    assert tel_ac["active_support_fraction"] == pytest.approx(tel_ac["active_token_frac"], abs=1e-6)
+    assert tel_ac["rewind_recommended"] is True
+    assert tel_ac["rewind_triggered"] is True
+    assert tel_ac["rewind_count"] == 1
+    assert tel_ac["outside_bg_max_abs_err"] == 0.0
+    assert tel_ac["audio_max_abs_err"] == 0.0
+
+    # 2. `auto_fast`: zero-feather 2x2 DiT-snapped + Base-motion scout, ZERO rewind, still logs telemetry!
+    _, _, _, _, _, tel_af_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        seam_mode="auto_fast",
+        boundary_context_tokens=1,
+        feather_cells=0.0,
+    )
+    tel_af = json.loads(tel_af_s)
+    assert tel_af["seam_mode"] == "auto_fast"
+    assert tel_af["dit_token_snapped"] is True
+    assert tel_af["partial_dit_token_count"] == 0
+    assert tel_af["active_support_fraction"] == pytest.approx(tel_af["active_token_frac"], abs=1e-6)
+    assert tel_af["rewind_recommended"] is True
+    assert tel_af["seam_motion_diff_ratio"] > 0.0
+    assert tel_af["rewind_triggered"] is False
+    assert tel_af["rewind_replay_steps"] == 0
+    assert tel_af["lockstep_steps"] == 5
+    assert tel_af["outside_bg_max_abs_err"] == 0.0
+    assert tel_af["audio_max_abs_err"] == 0.0
+
+    # 3. `soft_feather`: auto-defaults feather_cells==0.0 to 4.0, OR respects explicit feather_cells=2.5
+    _, _, _, _, _, tel_sf_def_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        seam_mode="soft_feather",
+        boundary_context_tokens=1,
+        feather_cells=0.0,
+    )
+    tel_sf_def = json.loads(tel_sf_def_s)
+    assert tel_sf_def["seam_mode"] == "soft_feather"
+    assert tel_sf_def["feather_cells"] == pytest.approx(4.0)
+    assert tel_sf_def["feather_fraction"] > 0.0
+    assert tel_sf_def["effective_halo_hops"] == 0
+    assert tel_sf_def["outside_bg_max_abs_err"] == 0.0
+    assert tel_sf_def["audio_max_abs_err"] == 0.0
+
+    _, _, _, _, _, tel_sf_exp_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        seam_mode="soft_feather",
+        boundary_context_tokens=1,
+        feather_cells=2.5,
+    )
+    tel_sf_exp = json.loads(tel_sf_exp_s)
+    assert tel_sf_exp["feather_cells"] == pytest.approx(2.5)
+    assert tel_sf_exp["feather_fraction"] > 0.0
+    assert tel_sf_exp["outside_bg_max_abs_err"] == 0.0
+
+    # 4. `strict_box`: rigid user ROI box, zero expansion, zero rewind, fastest raw throughput!
+    _, _, _, _, _, tel_sb_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        seam_mode="strict_box",
+        boundary_context_tokens=2,  # Ignored in strict_box!
+        feather_cells=4.0,          # Ignored in strict_box!
+    )
+    tel_sb = json.loads(tel_sb_s)
+    assert tel_sb["seam_mode"] == "strict_box"
+    assert tel_sb["feather_cells"] == 0.0
+    assert tel_sb["feather_fraction"] == 0.0
+    assert tel_sb["scout_step_ran"] is False
+    assert tel_sb["scout_added_cells"] == 0
+    assert tel_sb["rewind_triggered"] is False
+    assert tel_sb["lockstep_steps"] == 5
+    assert tel_sb["effective_halo_hops"] == 1
+    assert tel_sb["outside_bg_max_abs_err"] == 0.0
+    assert tel_sb["audio_max_abs_err"] == 0.0
+
+
+def test_lcm_ancestral_rewound_base_bit_exact_vs_unrewound_k0_base_including_rng_restore() -> None:
+    """Under `lcm_ancestral`, a rewound `auto_clean` run (`rewind_triggered == True`) MUST produce
+    `base_out` BIT-EXACT (`max_abs_diff == 0.0`) vs an identical un-rewound `K=0` Base run —
+    even when a model forward hook consumes global CPU RNG (`torch.randn`) on every step!"""
+    lt, lh, lw = 3, 24, 32
+    roi_mask = torch.zeros((lh, lw), dtype=torch.float32)
+    roi_mask[9:15, 11:17] = 1.0
+
+    late_limb_thw = torch.zeros((lt, lh, lw), dtype=torch.float32)
+    late_limb_thw[1:3, 10:14, 19:23] = 1.0
+
+    sigmas = torch.linspace(1.0, 0.0, steps=7, dtype=torch.float32)  # 6 steps -> fork=1, k_check=3
+    sigma_k1 = float(sigmas[1].item())
+
+    dm = _ControlledDifferentialH3Model(
+        roi_core_hw=roi_mask,
+        late_limb_thw=late_limb_thw,
+        base_flipper_thw=None,
+        reveal_below_sigma=sigma_k1 - 0.03,
+        var_ctx_len=7,
+        num_layers=2,
+        hidden_size=32,
+        heads=4,
+        head_dim=8,
+        ffn_hidden_size=64,
+        seed=988,
+    )
+    _attach_controlled_final_hook(dm)
+
+    # Also attach a stochastic global-RNG consumer on Base's final_layer to prove fork RNG snapshot/restore!
+    orig_final_with_inj = dm.final_layer.forward
+
+    def _rng_sensitive_final(h, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids):
+        out = orig_final_with_inj(h, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids)
+        is_var = (int(video_seg[0]) >= dm._var_ctx_len + 16)
+        if not is_var:
+            # Consume global torch RNG on Base ONLY (identical between K=0 and K=1 Base pass!)
+            jitter = torch.randn((1,), dtype=out[0].dtype, device=out[0].device) * 0.02
+            out[0] = out[0] + jitter
+        return out
+
+    dm.final_layer.forward = _rng_sensitive_final  # type: ignore[method-assign]
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=lt, lh=lh, lw=lw, aud_len=8, seed=988, prefer_comfy=False)
+    pos_base = _make_cond(5, 32, seed=10, scale=1.0)
+    pos_var = _make_cond(7, 32, seed=20, scale=1.0)
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+
+    # 1. Un-rewound K=0 Base run under `lcm_ancestral`
+    torch.manual_seed(430003)
+    b_k0, _, _, _, _, tel_k0_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=430003,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        sampler_step_mode="lcm_ancestral",
+        seam_mode="auto_clean",
+        boundary_context_tokens=1,
+        feather_cells=0.0,
+    )
+    tel_k0 = json.loads(tel_k0_s)
+    assert tel_k0["num_variations"] == 0
+    assert tel_k0["rewind_triggered"] is False
+
+    # 2. Rewound K=1 `auto_clean` run under `lcm_ancestral` (same initial global RNG state!)
+    torch.manual_seed(430003)
+    b_rw, v_rw, _, _, _, tel_rw_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=430003,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        sampler_step_mode="lcm_ancestral",
+        seam_mode="auto_clean",
+        boundary_context_tokens=1,
+        feather_cells=0.0,
+    )
+    tel_rw = json.loads(tel_rw_s)
+    assert tel_rw["rewind_triggered"] is True
+    assert tel_rw["rewind_count"] == 1
+    assert tel_rw["partial_dit_token_count"] == 0
+    assert tel_rw["active_support_fraction"] == pytest.approx(tel_rw["active_token_frac"], abs=1e-6)
+    assert tel_rw["outside_bg_max_abs_err"] == 0.0
+    assert tel_rw["audio_max_abs_err"] == 0.0
+
+    # BIT-EXACT (max_abs_diff == 0.0) between rewound K=1 `base_out` and un-rewound K=0 `base_out`!
+    zb_k0_v, zb_k0_a = b_k0["samples"].unbind()
+    zb_rw_v, zb_rw_a = b_rw["samples"].unbind()
+    zv_rw_v, zv_rw_a = v_rw["samples"].unbind()
+    assert float((zb_rw_v - zb_k0_v).abs().max().item()) == 0.0, "Rewound Base video drifted vs un-rewound K=0 Base!"
+    assert float((zb_rw_a - zb_k0_a).abs().max().item()) == 0.0, "Rewound Base audio drifted vs un-rewound K=0 Base!"
+    assert float((zv_rw_a - zb_k0_a).abs().max().item()) == 0.0, "Rewound Var audio drifted vs un-rewound K=0 Base!"
+    assert float((zv_rw_v[:, :, :, 0:2, 0:2] - zb_k0_v[:, :, :, 0:2, 0:2]).abs().max().item()) == 0.0
+    assert float((zv_rw_v[:, :, :, -2:, -2:] - zb_k0_v[:, :, :, -2:, -2:]).abs().max().item()) == 0.0
