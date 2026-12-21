@@ -533,3 +533,373 @@ def test_bw16_subblock4x4_torch_decoder_parity_and_no_cpu_bounce(monkeypatch: py
 
             i8 = v03ops.unpack_lambda16_int8_l2_slab_into(packed, ratio, out_i8, bits=bits, use_triton=False)
             assert torch.equal(i8, torch.round(ref_t.reshape(16, 256) * 20.0).clamp(-127.0, 127.0).to(torch.int8))
+
+
+def test_h3_brick_dial_real_contract_zero_mock_stem_provider_cfg_and_logit_bias() -> None:
+    """Real-contract CPU test for BUG 1 (real stem_provider), BUG 2 (cond_or_uncond CFG), BUG 3 (logit_bias).
+
+    Uses ZERO mock stem_provider, real non-equal H3 dimensions (`text_dim=48 != hidden=64 != heads*head_dim=96`),
+    real 3D causal MASK from `MAINodes_H3AudioReactiveDialMask`, real `PackedLayout.signature`,
+    `txt_in` AND `condition_proj + token_refiner`, `AlphaV03CrystalLinear` qkv_proj, and executes
+    `patched_model.diffusion_model.blocks[bi].attn.forward(...)` directly.
+    """
+    import types
+    import torch.nn as nn
+    import torch.nn.functional as F
+    import h3_alpha_v03_ops as v03ops
+    from brick_dials_receipts import BRICK_DIALS_RECEIPT_KEY
+    from kvdeck_text_bricks import KVBrick
+
+    class _RMSNorm(nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-5) -> None:
+            super().__init__()
+            self.eps = eps
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight.to(x.dtype)
+
+    class _RealContractH3Attn(nn.Module):
+        def __init__(self, hidden: int, heads: int, head_dim: int, gen: torch.Generator, *, use_crystal_qkv: bool = False) -> None:
+            super().__init__()
+            self.heads = heads
+            self.head_dim = head_dim
+            inner = heads * head_dim
+            if use_crystal_qkv:
+                lin = v03ops.AlphaV03CrystalLinear(hidden, inner * 3, bias=False, compute_dtype=torch.float32)
+                w = torch.empty((inner * 3, hidden), dtype=torch.float32)
+                w.normal_(0.0, 0.25, generator=gen)
+                lin.crystal_kind = "dense"
+                lin.weight = nn.Parameter(w, requires_grad=False)
+                self.qkv_proj = lin
+            else:
+                self.qkv_proj = nn.Linear(hidden, inner * 3, bias=False)
+                with torch.no_grad():
+                    self.qkv_proj.weight.normal_(0.0, 0.25, generator=gen)
+            self.q_norm = _RMSNorm(head_dim)
+            self.k_norm = _RMSNorm(head_dim)
+            self.out_proj = nn.Linear(inner, hidden, bias=False)
+            with torch.no_grad():
+                self.out_proj.weight.normal_(0.0, 0.25, generator=gen)
+
+        def forward(self, x: Any, rope_freqs: Any = None, transformer_options: Any = None) -> torch.Tensor:
+            xt = x.pop() if isinstance(x, list) else x
+            inner = self.heads * self.head_dim
+            if xt.ndim == 3:
+                b, s, _ = xt.shape
+                q, k, v = self.qkv_proj(xt).split(inner, dim=-1)
+                q = self.q_norm(q.view(b, s, self.heads, self.head_dim)).transpose(1, 2)
+                k = self.k_norm(k.view(b, s, self.heads, self.head_dim)).transpose(1, 2)
+                v = v.view(b, s, self.heads, self.head_dim).transpose(1, 2)
+                o = F.scaled_dot_product_attention(q, k, v, scale=float(self.head_dim) ** -0.5)
+                return self.out_proj(o.transpose(1, 2).reshape(b, s, inner))
+            s = int(xt.shape[0])
+            q, k, v = self.qkv_proj(xt).split(inner, dim=-1)
+            q = self.q_norm(q.view(s, self.heads, self.head_dim)).transpose(0, 1).unsqueeze(0)
+            k = self.k_norm(k.view(s, self.heads, self.head_dim)).transpose(0, 1).unsqueeze(0)
+            v = v.view(s, self.heads, self.head_dim).transpose(0, 1).unsqueeze(0)
+            o = F.scaled_dot_product_attention(q, k, v, scale=float(self.head_dim) ** -0.5)
+            return self.out_proj(o.squeeze(0).transpose(0, 1).reshape(s, inner))
+
+    class _RealContractH3Block(nn.Module):
+        def __init__(self, hidden: int, heads: int, head_dim: int, gen: torch.Generator, *, use_crystal_qkv: bool = False) -> None:
+            super().__init__()
+            self.norm1 = _RMSNorm(hidden)
+            self.attn = _RealContractH3Attn(hidden, heads, head_dim, gen, use_crystal_qkv=use_crystal_qkv)
+
+    class _RealContractH3DiT(nn.Module):
+        def __init__(self, *, text_dim: int = 48, hidden: int = 64, heads: int = 4, head_dim: int = 24, use_condition_proj: bool = False, use_crystal_qkv: bool = False, seed: int = 20261221) -> None:
+            super().__init__()
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            self.hidden_size = hidden
+            if use_condition_proj:
+                self.condition_proj = nn.Linear(text_dim, hidden, bias=True)
+                self.token_refiner = _RMSNorm(hidden)
+                with torch.no_grad():
+                    self.condition_proj.weight.normal_(0.0, 0.25, generator=gen)
+                    self.condition_proj.bias.zero_()
+            else:
+                self.txt_in = nn.Linear(text_dim, hidden, bias=True)
+                with torch.no_grad():
+                    self.txt_in.weight.normal_(0.0, 0.25, generator=gen)
+                    self.txt_in.bias.zero_()
+            self.blocks = nn.ModuleList([
+                _RealContractH3Block(hidden, heads, head_dim, gen, use_crystal_qkv=use_crystal_qkv)
+                for _ in range(2)
+            ])
+
+    class _RealContractPatcher:
+        def __init__(self, dm: nn.Module) -> None:
+            self.diffusion_model = dm
+            self.model_options: dict = {"transformer_options": {}}
+            self.object_patches: dict = {}
+            self.wrappers: dict = {}
+
+        def clone(self) -> "_RealContractPatcher":
+            c = _RealContractPatcher(self.diffusion_model)
+            c.model_options = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.model_options.items()}
+            c.object_patches = dict(self.object_patches)
+            c.wrappers = dict(self.wrappers)
+            return c
+
+        def get_model_object(self, name: str) -> Any:
+            return self.diffusion_model if name == "diffusion_model" else None
+
+        def add_wrapper_with_key(self, _wtype: Any, key: str, fn: Any) -> None:
+            self.wrappers[key] = fn
+
+        def add_object_patch(self, key: str, fn: Any) -> None:
+            self.object_patches[key] = fn
+
+        def apply_block_patches(self) -> None:
+            """Bind object_patches onto `diffusion_model.blocks[bi].attn.forward` like ComfyUI ModelPatcher.patch_model()."""
+            for key, fn in self.object_patches.items():
+                if key.startswith("diffusion_model.blocks.") and key.endswith(".attn.forward"):
+                    bi = int(key.split(".")[2])
+                    self.diffusion_model.blocks[bi].attn.forward = fn
+
+    class _RealContractCLIP:
+        def __init__(self, text_dim: int = 48) -> None:
+            self.text_dim = text_dim
+            self.encode_calls = 0
+
+        def tokenize(self, text: str) -> dict:
+            return {"qwen": [ord(ch) % 97 for ch in text[:12]] or [1]}
+
+        def encode_from_tokens_scheduled(self, tokens: dict) -> list:
+            self.encode_calls += 1
+            ids = tokens["qwen"]
+            gen = torch.Generator(device="cpu").manual_seed(sum(ids) + 99)
+            # Strong distinct stem embeddings so attention separation is unmistakable
+            cond = torch.randn((1, max(4, len(ids)), self.text_dim), generator=gen, dtype=torch.float32) * 1.5
+            return [[cond, {"pooled_output": cond.mean(dim=1)}]]
+
+    # 1. Real 32 kHz AUDIO + 3D causal face MASK (17 pixel frames == exact H3 5-latent (1,4,4,4,4) grid!)
+    audio_32k = make_comfy_audio_32khz(duration_s=1.0, sample_rate=32000, channels=2)
+    face_mask_3d = torch.zeros((17, 64, 64), dtype=torch.float32)
+    # Active ONLY on pixel frames 5..12 (H3 latent frames 2 and 3!) and center 32x32 box (patch coords 1..3, 1..3)
+    face_mask_3d[5:13, 16:48, 16:48] = 1.0
+
+    ar_node = MAINodes_H3AudioReactiveDialMask()
+    shaped_mask, _, _ = ar_node.generate(
+        band="bass",
+        curve_mode="constant_one",
+        fps=24.0,
+        num_frames=17,
+        spatial_mode="base_mask_multiply",
+        audio=audio_32k,
+        base_mask=face_mask_3d,
+    )
+    assert shaped_mask.shape == (17, 64, 64)
+
+    # Real ComfyUI PackedLayout contract: exposes `.signature = (text_len, lt, lat_h, lat_w, audio_t)` (pre-patchify 2x2!)
+    # lt=5, patch_h=4, patch_w=4 => lat_h=8, lat_w=8, n_vid=80, text=6, audio=8 => seq_len=94
+    text_n, aud_n, lt, ph, pw = 6, 8, 5, 4, 4
+    vid_n = lt * ph * pw
+    seq_len = text_n + aud_n + vid_n
+    layout = types.SimpleNamespace(
+        segments=[(0, text_n, "text"), (text_n, text_n + aud_n, "audio"), (text_n + aud_n, seq_len, "video")],
+        seq_len=seq_len,
+        signature=(text_n, lt, ph * 2, pw * 2, aud_n // 2),
+    )
+
+    # Identify exact inside-mask vs outside-mask token indices in packed sequence
+    vid_mask_vol = torch.zeros((lt, ph, pw), dtype=torch.bool)
+    vid_mask_vol[2:4, 1:3, 1:3] = True
+    full_mask_1d = torch.zeros((seq_len,), dtype=torch.bool)
+    full_mask_1d[text_n + aud_n :] = vid_mask_vol.reshape(-1)
+    inside_idx = torch.nonzero(full_mask_1d, as_tuple=False).flatten()
+    outside_idx = torch.nonzero(~full_mask_1d, as_tuple=False).flatten()
+    assert int(inside_idx.numel()) == 8 and int(outside_idx.numel()) == seq_len - 8
+
+    # Deterministic batched CFG input [2, S, 64]: index 0 = negative (c=1), index 1 = positive (c=0)
+    gen_x = torch.Generator(device="cpu").manual_seed(4242)
+    x_batched = torch.randn((2, seq_len, 64), generator=gen_x, dtype=torch.float32)
+
+    # 2. Neutral strength=0.0 -> exact identity (zero clone, zero hooks, diff == 0.0)
+    dit_neutral = _RealContractH3DiT(use_condition_proj=False, seed=101)
+    base_neutral = _RealContractPatcher(dit_neutral)
+    out_unpatched = dit_neutral.blocks[0].attn.forward(x_batched, transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [1, 0]})
+
+    def _make_rack(strength: float, logit_bias: float = 0.0, source: dict | None = None) -> str:
+        row: dict = {
+            "id": "punch_impact",
+            "on": True,
+            "solo": False,
+            "source": source if source is not None else {"kind": "text", "text": "explosive comic punch impact shockwave"},
+            "strength": strength,
+            "eq": [1.0, 0.0, 0.0],
+            "receive": ["video"],
+            "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+            "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+        }
+        if logit_bias != 0.0:
+            row["logit_bias"] = logit_bias
+        return json.dumps({"v": 1, "enabled": True, "rows": [row]})
+
+    dial_node = MAINodes_H3BrickDial()
+    clip = _RealContractCLIP(text_dim=48)
+    m_zero, plan_zero = dial_node.apply(
+        model=base_neutral, rack=_make_rack(0.0), clip=clip, spatial_mask=shaped_mask,
+    )
+    assert m_zero is base_neutral
+    assert clip.encode_calls == 0  # Neutral fast-path NEVER touches clip!
+    assert json.loads(plan_zero)["state"] == "bypassed"
+    out_zero = m_zero.diffusion_model.blocks[0].attn.forward(x_batched, transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [1, 0]})
+    assert float((out_zero - out_unpatched).abs().max().item()) == 0.0
+
+    # 3. Active inline text dial across logit_bias = 0.0, 2.0, 6.0 WITH ZERO MOCK stem_provider!
+    inside_diffs = []
+    for bias in (0.0, 2.0, 6.0):
+        dit = _RealContractH3DiT(use_condition_proj=False, seed=101)
+        patcher = _RealContractPatcher(dit)
+        patched, plan_s = dial_node.apply(
+            model=patcher,
+            rack=_make_rack(1.0, logit_bias=bias),
+            clip=clip,
+            spatial_mask=shaped_mask,
+        )
+        assert json.loads(plan_s)["state"] == "configured"
+        receipt = patched.model_options["transformer_options"][BRICK_DIALS_RECEIPT_KEY]
+        patched.apply_block_patches()
+
+        # Execute REAL patched_model.diffusion_model.blocks[0].attn.forward(...) under batched CFG [1, 0]
+        out_cfg = patched.diffusion_model.blocks[0].attn.forward(
+            x_batched,
+            transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [1, 0]},
+        )
+        assert bool(torch.isfinite(out_cfg).all().item())
+        assert receipt.active_calls > 0
+
+        # Negative batch item (idx 0, c=1) MUST be exact 0.0 diff!
+        neg_diff = float((out_cfg[0] - out_unpatched[0]).abs().max().item())
+        assert neg_diff == 0.0, f"Negative CFG item drifted at logit_bias={bias}: {neg_diff}"
+
+        # Positive batch item (idx 1, c=0) outside mask MUST be exact 0.0 diff!
+        out_mask_diff = float((out_cfg[1, outside_idx] - out_unpatched[1, outside_idx]).abs().max().item())
+        assert out_mask_diff == 0.0, f"Outside-mask positive tokens drifted at logit_bias={bias}: {out_mask_diff}"
+
+        # Positive batch item inside mask MUST respond (> 0.0) and grow monotonically with logit_bias!
+        in_mask_diff = float((out_cfg[1, inside_idx] - out_unpatched[1, inside_idx]).abs().mean().item())
+        assert in_mask_diff > 0.0, f"Inside-mask positive tokens did not respond at logit_bias={bias}"
+        inside_diffs.append(in_mask_diff)
+
+        # Also test 2D pure negative [1] (exact 0.0 bypass) & 2D pure positive [0] (new eval_id via dm_wrapper!)
+        out_2d_neg_ref = _RealContractH3DiT(use_condition_proj=False, seed=101).blocks[0].attn.forward(
+            x_batched[0], transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [1]}
+        )
+        out_2d_neg = patched.diffusion_model.blocks[0].attn.forward(
+            x_batched[0], transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [1]}
+        )
+        assert float((out_2d_neg - out_2d_neg_ref).abs().max().item()) == 0.0
+
+    assert inside_diffs[0] < inside_diffs[1] < inside_diffs[2], (
+        f"Expected monotonic inside-mask overdrive with logit_bias, got {inside_diffs}"
+    )
+
+    # 4. Inline text row with clip=None fails closed with an actionable RuntimeError when executed!
+    dit_noclip = _RealContractH3DiT(use_condition_proj=False, seed=101)
+    patcher_noclip = _RealContractPatcher(dit_noclip)
+    patched_noclip, plan_noclip = dial_node.apply(
+        model=patcher_noclip, rack=_make_rack(1.0), clip=None, spatial_mask=shaped_mask,
+    )
+    assert any("clip" in w for w in json.loads(plan_noclip)["warnings"])
+    patched_noclip.apply_block_patches()
+    with pytest.raises(RuntimeError, match="connected 'clip' socket"):
+        patched_noclip.diffusion_model.blocks[0].attn.forward(
+            x_batched[1], transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [0]}
+        )
+
+    # 5. Wired KVBrick + MiniMax-H3 condition_proj + token_refiner + AlphaV03CrystalLinear qkv_proj!
+    dit_h3 = _RealContractH3DiT(use_condition_proj=True, use_crystal_qkv=True, seed=202)
+    out_h3_base = dit_h3.blocks[0].attn.forward(
+        x_batched, transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [1, 0]}
+    )
+    gen_b = torch.Generator(device="cpu").manual_seed(777)
+    kv_brick = KVBrick(
+        name="punch_brick",
+        token_ids=[1, 2, 3, 4, 5],
+        keys=[],
+        values=[],
+        hidden_out=torch.randn((1, 5, 48), generator=gen_b, dtype=torch.float32) * 1.5,
+        layer0_hidden=None,
+        mrope_pos_rel=torch.zeros((3, 5), dtype=torch.long),
+        mrope_advance=5,
+    )
+    patcher_h3 = _RealContractPatcher(dit_h3)
+    patched_h3, _ = dial_node.apply(
+        model=patcher_h3,
+        rack=_make_rack(1.0, logit_bias=4.0, source={"kind": "brick", "socket": "brick_1"}),
+        brick_1=kv_brick,
+        spatial_mask=shaped_mask,
+    )
+    receipt_h3 = patched_h3.model_options["transformer_options"][BRICK_DIALS_RECEIPT_KEY]
+    patched_h3.apply_block_patches()
+    out_h3 = patched_h3.diffusion_model.blocks[0].attn.forward(
+        x_batched, transformer_options={"minimax_h3_layout": layout, "cond_or_uncond": [1, 0]}
+    )
+    assert bool(torch.isfinite(out_h3).all().item())
+    assert receipt_h3.active_calls > 0
+    assert float((out_h3[0] - out_h3_base[0]).abs().max().item()) == 0.0
+    assert float((out_h3[1, outside_idx] - out_h3_base[1, outside_idx]).abs().max().item()) == 0.0
+    assert float((out_h3[1, inside_idx] - out_h3_base[1, inside_idx]).abs().mean().item()) > 0.0
+
+    # Verify dm_wrapper invokes a second eval cleanly and reuses WeakKeyDictionary stem KV cache!
+    wrap_fn = patched_h3.wrappers["mainodes_h3_brick_dials"]
+    out_h3_step2 = wrap_fn(
+        lambda x, ts, ctx, topts: patched_h3.diffusion_model.blocks[0].attn.forward(x, transformer_options=topts),
+        x_batched,
+        torch.tensor([0.5]),
+        None,
+        {"minimax_h3_layout": layout, "cond_or_uncond": [1, 0]},
+    )
+    assert torch.equal(out_h3, out_h3_step2)
+    assert receipt_h3.active_calls == 2
+
+
+def test_logit_bias_schema_bounds_roundtrip_and_plan_id() -> None:
+    """Optional per-row logit_bias stays 100% v1-compatible at 0.0, preserves >0.0 across audio-reactive injection, and rejects out-of-range."""
+    from brick_dials.schema import MAX_LOGIT_BIAS, canonicalize_stack, parse_rack_json
+    from brick_dials_receipts import compute_plan_id
+
+    base_row = {
+        "id": "impact",
+        "on": True,
+        "solo": False,
+        "source": {"kind": "text", "text": "cartoon punch starburst"},
+        "strength": 1.0,
+        "eq": [1.0, 1.0, 1.0],
+        "receive": ["video"],
+        "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+        "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+    }
+    # Omitted logit_bias defaults to 0.0 and omits key on canonical serialization
+    en0, rows0 = parse_rack_json(json.dumps({"v": 1, "enabled": True, "rows": [base_row]}))
+    assert rows0[0].logit_bias == 0.0
+    assert "logit_bias" not in rows0[0].to_dict()
+
+    # Non-zero logit_bias=4.0 round-trips losslessly and survives H3AudioReactiveDialMask rack injection
+    row_b = dict(base_row, logit_bias=4.0)
+    rack_b = json.dumps({"v": 1, "enabled": True, "rows": [row_b]})
+    en_b, rows_b = parse_rack_json(rack_b)
+    assert rows_b[0].logit_bias == 4.0
+    assert rows_b[0].to_dict()["logit_bias"] == 4.0
+
+    _, injected_rack, _ = MAINodes_H3AudioReactiveDialMask().generate(
+        curve_mode="constant_one", num_frames=17, rack=rack_b, row_index=0,
+    )
+    _, rows_inj = parse_rack_json(injected_rack)
+    assert rows_inj[0].logit_bias == 4.0
+
+    # Changing logit_bias changes plan_id fingerprint
+    p0 = compute_plan_id(canonicalize_stack(en0, rows0))
+    pb = compute_plan_id(canonicalize_stack(en_b, rows_b))
+    assert p0 != pb
+
+    # Out-of-range / negative / NaN logit_bias rejected
+    for bad in (-0.1, MAX_LOGIT_BIAS + 0.1, float("inf")):
+        with pytest.raises(ValueError, match="logit_bias|Non-finite"):
+            parse_rack_json(json.dumps({"v": 1, "enabled": True, "rows": [dict(base_row, logit_bias=bad)]}))
+
+

@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence, Tuple
 
 SCHEMA_VERSION: int = 1
 MAX_ACTIVE_ROWS_V1: int = 5
+MAX_LOGIT_BIAS: float = 12.0
 H3_NUM_BLOCKS: int = 50
 H3_BLOCK_MIN: int = 0
 H3_BLOCK_MAX: int = 49
@@ -26,6 +27,7 @@ VALID_PAIR_DIRECTIONS: Tuple[str, ...] = ("a_reads_b", "b_reads_a", "both")
 
 _RACK_KEYS = frozenset({"v", "enabled", "rows"})
 _ROW_KEYS = frozenset({"id", "on", "solo", "source", "strength", "eq", "receive", "mask", "curve"})
+_ROW_OPT_KEYS = frozenset({"logit_bias"})
 _COUPLER_DOC_KEYS = frozenset({"v", "enabled", "rules"})
 _COUPLER_COMMON_KEYS = frozenset({"id", "on", "kind", "gain", "blocks", "curve"})
 _COUPLER_EXTRA_KEYS = {
@@ -38,37 +40,27 @@ _COUPLER_EXTRA_KEYS = {
 def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
-        if k in out:
-            raise ValueError(f"Duplicate JSON key: {k!r}")
+        if k in out: raise ValueError(f"Duplicate JSON key: {k!r}")
         out[k] = v
     return out
-
 
 def _reject_nonfinite(token: str) -> Any:
     raise ValueError(f"Non-finite JSON numeric constant is forbidden: {token!r}")
 
-
 def _loads_strict_json(raw: str, *, field_name: str) -> dict[str, Any]:
-    if not isinstance(raw, str):
-        raise ValueError(f"{field_name}: expected JSON string, got {type(raw).__name__}")
-    try:
-        parsed = json.loads(raw, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_nonfinite)
-    except ValueError as exc:
-        raise ValueError(f"{field_name}: invalid JSON ({exc})") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError(f"{field_name}: top-level JSON must be an object")
+    if not isinstance(raw, str): raise ValueError(f"{field_name}: expected JSON string, got {type(raw).__name__}")
+    try: parsed = json.loads(raw, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_nonfinite)
+    except ValueError as exc: raise ValueError(f"{field_name}: invalid JSON ({exc})") from exc
+    if not isinstance(parsed, dict): raise ValueError(f"{field_name}: top-level JSON must be an object")
     return parsed
-
 
 def _check_id(val: Any, path: str) -> str:
     if not isinstance(val, str) or not ID_PATTERN.match(val):
         raise ValueError(f"{path}: invalid ID {val!r} (must match {ID_PATTERN.pattern})")
     return val
 
-
 def _check_bool(val: Any, path: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{path}: expected boolean, got {type(val).__name__}")
+    if not isinstance(val, bool): raise ValueError(f"{path}: expected boolean, got {type(val).__name__}")
     return val
 
 
@@ -82,9 +74,11 @@ def _check_float(val: Any, path: str, *, upper: float | None = 1.0) -> float:
     return f
 
 
-def _check_exact_keys(obj: Mapping[str, Any], allowed: frozenset[str], path: str) -> None:
+def _check_exact_keys(
+    obj: Mapping[str, Any], allowed: frozenset[str], path: str, optional: frozenset[str] = frozenset()
+) -> None:
     keys = frozenset(obj.keys())
-    unknown, missing = sorted(keys - allowed), sorted(allowed - keys)
+    unknown, missing = sorted(keys - (allowed | optional)), sorted(allowed - keys)
     if unknown:
         raise ValueError(f"{path}: unknown key(s): {unknown}")
     if missing:
@@ -305,7 +299,7 @@ class SourceSpec:
 
 @dataclass(frozen=True)
 class DialSpec:
-    """Single immutable concept-dial row (strict v1 Share contract: strength in [0, 1])."""
+    """Single immutable concept-dial row (strict v1 Share contract: strength in [0, 1], optional logit_bias)."""
     id: str
     on: bool = True
     solo: bool = False
@@ -315,30 +309,34 @@ class DialSpec:
     receive: ModalityMask = ModalityMask()
     mask: PhraseMaskSpec = PhraseMaskSpec()
     curve: TemporalCurve = TemporalCurve()
+    logit_bias: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", _check_id(self.id, "row.id"))
         object.__setattr__(self, "on", _check_bool(self.on, f"row[{self.id}].on"))
         object.__setattr__(self, "solo", _check_bool(self.solo, f"row[{self.id}].solo"))
         object.__setattr__(self, "strength", _check_float(self.strength, f"row[{self.id}].strength"))
+        object.__setattr__(self, "logit_bias", _check_float(self.logit_bias, f"row[{self.id}].logit_bias", upper=MAX_LOGIT_BIAS))
         if self.mask.kind == "phrase" and not self.receive.is_video_only:
             raise ValueError(f"row[{self.id}]: spatial phrase mask requires receive == ['video'] only")
 
     def is_effective(self) -> bool: return self.on and self.strength > 0.0 and not self.eq.is_zero() and not self.curve.is_globally_zero()
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "on": self.on, "solo": self.solo, "source": self.source.to_dict(), "strength": self.strength, "eq": list(self.eq.as_tuple()), "receive": list(self.receive.to_receive_list()), "mask": self.mask.to_dict(), "curve": self.curve.to_dict()}
+        d: dict[str, Any] = {"id": self.id, "on": self.on, "solo": self.solo, "source": self.source.to_dict(), "strength": self.strength, "eq": list(self.eq.as_tuple()), "receive": list(self.receive.to_receive_list()), "mask": self.mask.to_dict(), "curve": self.curve.to_dict()}
+        if self.logit_bias != 0.0: d["logit_bias"] = self.logit_bias
+        return d
 
     @classmethod
     def from_raw(cls, raw: Any, idx: int) -> "DialSpec":
         path = f"rows[{idx}]"
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"{path}: expected object")
-        _check_exact_keys(raw, _ROW_KEYS, path)
+        if not isinstance(raw, Mapping): raise ValueError(f"{path}: expected object")
+        _check_exact_keys(raw, _ROW_KEYS, path, _ROW_OPT_KEYS)
         return cls(
             raw["id"], raw["on"], raw["solo"], SourceSpec.from_raw(raw["source"], f"{path}.source"),
             raw["strength"], BandEQ.from_raw(raw["eq"], f"{path}.eq"), ModalityMask.from_raw(raw["receive"], f"{path}.receive"),
             PhraseMaskSpec.from_raw(raw["mask"], f"{path}.mask"), TemporalCurve.from_raw(raw["curve"], f"{path}.curve"),
+            raw.get("logit_bias", 0.0),
         )
 
 

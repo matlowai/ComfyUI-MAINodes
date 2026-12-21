@@ -139,6 +139,7 @@ def compute_plan_id(stack: BrickDialStack, *, node_id: Optional[str] = None) -> 
                 f"{r.source.kind}:{r.source.text if r.source.kind == 'text' else r.source.socket}".encode("utf-8")
             ).hexdigest()[:12],
             "strength": r.strength, "eq": list(r.eq.as_tuple()),
+            **({"logit_bias": r.logit_bias} if getattr(r, "logit_bias", 0.0) != 0.0 else {}),
             "receive": list(r.receive.to_receive_list()), "mask_kind": r.mask.kind,
             "mask_invert": r.mask.invert, "curve": r.curve.to_dict(),
         }
@@ -210,6 +211,7 @@ class BrickDialReceipt:
         self.support_kind: Optional[str] = None
 
         self.bypass_steps: int = 0
+        self.active_calls: int = 0
         self.active_blocks: set[int] = set()
         self.main_evals: int = 0
         self.shadow_updates: int = 0
@@ -262,6 +264,7 @@ class BrickDialReceipt:
         self, *, block_idx: int, applied_rule_ids: Sequence[str] = (), group_calls_inc: int = 1, guarded_inc: int = 0
     ) -> None:
         with self._lock:
+            self.active_calls += 1
             self.active_blocks.add(int(block_idx))
             self.group_calls += int(group_calls_inc)
             self.guarded_calls += int(guarded_inc)
@@ -371,7 +374,7 @@ class BrickDialReceipt:
                 "sink_blocks": list(self.sink_blocks) if self.sink_blocks is not None else None,
                 "sink_q": list(self.sink_q) if self.sink_q is not None else None,
                 "support_kind": self.support_kind, "fallback_reason": self.fallback_reason,
-                "bypass_steps": self.bypass_steps, "active_blocks": sorted(self.active_blocks),
+                "bypass_steps": self.bypass_steps, "active_calls": self.active_calls, "active_blocks": sorted(self.active_blocks),
                 "main_evals": self.main_evals, "shadow_updates": self.shadow_updates,
                 "group_calls": self.group_calls, "indicator_calls": self.indicator_calls,
                 "guarded_calls": self.guarded_calls, "fallback_calls": self.fallback_calls,

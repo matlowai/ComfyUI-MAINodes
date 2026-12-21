@@ -56,6 +56,7 @@ from brick_dials_runtime import (
     attach_brick_dials_runtime,
     extract_retake_receiver_gate,
 )
+from brick_dials_stems import build_h3_stem_provider
 
 CATEGORY_BRICK_DIALS: str = "MAINodes/KVDeck Text Bricks"
 COUPLERS_SOCKET_TYPE: str = "H3_ATTENTION_COUPLERS"
@@ -309,11 +310,18 @@ class MAINodes_H3BrickDial:
                 warnings.append(f"row[{row.id}]: phrase mask configured without base_prompt/base_conditioning")
 
         retake_info = extract_retake_receiver_gate(retake_latent) if retake_latent is not None else None
+        stem_provider = build_h3_stem_provider(
+            model,
+            stack,
+            clip=clip,
+            bricks_by_socket=bricks_by_socket,
+        )
         patched_model, _receipt, ownership = attach_brick_dials_runtime(
             model,
             stack,
             retake_latent=retake_latent,
             spatial_mask=spatial_mask,
+            stem_provider=stem_provider,
             node_id=unique_id,
             plan_id=plan_id,
         )

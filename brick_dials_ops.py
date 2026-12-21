@@ -226,16 +226,15 @@ def torch_mix_lse_stems(
     base_out: torch.Tensor, base_lse: torch.Tensor,
     stem_outs: Sequence[torch.Tensor], stem_lses: Sequence[torch.Tensor],
     stem_gates: Sequence[torch.Tensor | float], *, active_stem_mask: Optional[Sequence[bool]] = None,
+    logit_biases: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
-    """Exact §3.3 RAMP LSE mass-conserving simultaneous stem mixer in PyTorch."""
+    """Exact §3.3 RAMP LSE mass-conserving simultaneous stem mixer in PyTorch (with optional logit_biases)."""
     if not (len(stem_outs) == len(stem_lses) == len(stem_gates)):
         raise ValueError("stem_outs, stem_lses, and stem_gates must have equal length")
+    if logit_biases is not None and len(logit_biases) != len(stem_lses):
+        raise ValueError("logit_biases must have equal length to stem_lses")
 
-    keep_idx = (
-        list(range(len(stem_outs)))
-        if active_stem_mask is None
-        else [i for i, fl in enumerate(active_stem_mask) if bool(fl)]
-    )
+    keep_idx = list(range(len(stem_outs))) if active_stem_mask is None else [i for i, fl in enumerate(active_stem_mask) if bool(fl)]
     acc_dt = base_lse.dtype
     if not keep_idx:
         ones = torch.ones_like(base_lse, dtype=acc_dt)
@@ -253,11 +252,18 @@ def torch_mix_lse_stems(
         g_b = torch.broadcast_to(g_t, base_lse.shape)
         if not bool(torch.isfinite(g_b).all().item()) or bool((g_b < 0.0).any().item()) or bool((g_b > 1.0).any().item()):
             raise ValueError(f"Stem {idx}: gate s_i must be finite in [0.0, 1.0]")
-        if bool((g_b > 0.0).any().item()):
-            all_zero = False
+        if bool((g_b > 0.0).any().item()): all_zero = False
         gates_t.append(g_b)
 
-    lse_stack = torch.stack([base_lse] + [stem_lses[i].to(device=base_lse.device, dtype=acc_dt) for i in keep_idx], dim=0)
+    biased_lses: List[torch.Tensor] = [base_lse]
+    for i in keep_idx:
+        li = stem_lses[i].to(device=base_lse.device, dtype=acc_dt)
+        if logit_biases is not None:
+            bi = float(logit_biases[i])
+            if not math.isfinite(bi) or bi < 0.0: raise ValueError(f"Stem {i}: logit_bias must be finite and >= 0.0, got {bi!r}")
+            if bi != 0.0: li = li + bi
+        biased_lses.append(li)
+    lse_stack = torch.stack(biased_lses, dim=0)
     if bool(torch.isnan(lse_stack).any().item()) or bool(torch.isposinf(lse_stack).any().item()):
         raise ValueError("Non-finite (+inf or NaN) LSE encountered")
     if bool(torch.isneginf(lse_stack[0]).any().item()):
@@ -348,15 +354,22 @@ def extract_layout_spans(layout: Any, seq_len: int, *, block_size: Optional[int]
             aud_l_span = (aud_span[0] + rel_l[0], aud_span[0] + rel_l[1])
             aud_r_span = (aud_span[0] + rel_r[0], aud_span[0] + rel_r[1])
 
+    lat_t, lat_h, lat_w = getattr(layout, "latent_t", None), getattr(layout, "latent_h", None), getattr(layout, "latent_w", None)
+    sig = getattr(layout, "signature", None)
+    if lat_t is None and isinstance(sig, (tuple, list)) and len(sig) >= 4:
+        st, sh, sw = int(sig[1]), int(sig[2]), int(sig[3])
+        lat_t = st
+        if vid_span is not None and lat_h is None and lat_w is None:
+            nv = vid_span[1] - vid_span[0]
+            if st * (sh // 2) * (sw // 2) == nv: lat_h, lat_w = sh // 2, sw // 2
+            elif st * sh * sw == nv: lat_h, lat_w = sh, sw
     return {
         "seq_len": layout_s, "segments": norm_segs, "guard_end": guard_end,
         "block_size": int(eff_bs) if eff_bs is not None else None,
         "n_sink": n_sink, "sink_blocks": sink_blocks, "sink_q": sink_q,
         "video_span": vid_span, "audio_span": aud_span, "audio_l_span": aud_l_span,
         "audio_r_span": aud_r_span, "audio_t": aud_t, "text_span": txt_span,
-        "latent_t": getattr(layout, "latent_t", None),
-        "latent_h": getattr(layout, "latent_h", None),
-        "latent_w": getattr(layout, "latent_w", None),
+        "latent_t": lat_t, "latent_h": lat_h, "latent_w": lat_w,
     }
 
 
@@ -370,24 +383,19 @@ def _infer_latent_hw(
         return lh, lw
     if latent_h is not None:
         lh = int(latent_h)
-        if lh <= 0 or per_frame % lh != 0:
-            raise ValueError(f"Explicit latent_h={lh} does not divide per-frame tokens {per_frame}")
+        if lh <= 0 or per_frame % lh != 0: raise ValueError(f"Explicit latent_h={lh} does not divide per-frame tokens {per_frame}")
         return lh, per_frame // lh
     if latent_w is not None:
         lw = int(latent_w)
-        if lw <= 0 or per_frame % lw != 0:
-            raise ValueError(f"Explicit latent_w={lw} does not divide per-frame tokens {per_frame}")
+        if lw <= 0 or per_frame % lw != 0: raise ValueError(f"Explicit latent_w={lw} does not divide per-frame tokens {per_frame}")
         return per_frame // lw, lw
-    target_ar = float(src_h) / float(src_w)
-    best_pair, best_err = (1, per_frame), float("inf")
+    target_ar, best_pair, best_err = float(src_h) / float(src_w), (1, per_frame), float("inf")
     for d in range(1, math.isqrt(per_frame) + 1):
-        if per_frame % d != 0:
-            continue
+        if per_frame % d != 0: continue
         q = per_frame // d
         for hc, wc in ((d, q), (q, d)):
             err = abs(math.log((float(hc) / float(wc)) / target_ar))
-            if err < best_err:
-                best_err, best_pair = err, (hc, wc)
+            if err < best_err: best_err, best_pair = err, (hc, wc)
     return best_pair
 
 
@@ -411,36 +419,22 @@ def adapt_spatial_temporal_mask_to_video_tokens(
     if n_vid_i % lt_i != 0:
         raise ValueError(f"spatial_mask size {sm.numel()} does not match video tokens {n_vid_i} (lt={lt_i})")
 
-    if sm.ndim == 2:
-        frames = sm.unsqueeze(0)
-    elif sm.ndim == 3:
-        frames = sm
-    elif sm.ndim == 4 and int(sm.shape[1]) == 1:
-        frames = sm.squeeze(1)
-    else:
-        raise ValueError(
-            f"spatial_mask size {sm.numel()} (unsupported shape {tuple(sm.shape)}) does not match video tokens {n_vid_i} (lt={lt_i})"
-        )
-
+    if sm.ndim == 2: frames = sm.unsqueeze(0)
+    elif sm.ndim == 3: frames = sm
+    elif sm.ndim == 4 and int(sm.shape[1]) == 1: frames = sm.squeeze(1)
+    else: raise ValueError(f"spatial_mask size {sm.numel()} (unsupported shape {tuple(sm.shape)}) does not match video tokens {n_vid_i} (lt={lt_i})")
     f_pix, src_h, src_w = int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2])
-    if f_pix <= 0 or src_h <= 0 or src_w <= 0:
-        raise ValueError(f"spatial_mask has empty dimension: {tuple(frames.shape)}")
-
+    if f_pix <= 0 or src_h <= 0 or src_w <= 0: raise ValueError(f"spatial_mask has empty dimension: {tuple(frames.shape)}")
     per_frame = n_vid_i // lt_i
     h_lat, w_lat = _infer_latent_hw(per_frame, src_h, src_w, latent_h=latent_h, latent_w=latent_w)
     x = frames.to(dtype=torch.float32).unsqueeze(1)
-    if (src_h, src_w) != (h_lat, w_lat):
-        x = F.interpolate(x, size=(h_lat, w_lat), mode="area")
+    if (src_h, src_w) != (h_lat, w_lat): x = F.interpolate(x, size=(h_lat, w_lat), mode="area")
     x = x.squeeze(1)
-
-    if f_pix == 1:
-        x_t = x.repeat(lt_i, 1, 1)
-    elif f_pix == lt_i:
-        x_t = x
+    if f_pix == 1: x_t = x.repeat(lt_i, 1, 1)
+    elif f_pix == lt_i: x_t = x
     elif f_pix > lt_i:
         h3_spans = video_latent_frame_spans(lt_i)
-        if f_pix == h3_spans[-1][1]:
-            x_t = torch.stack([x[s:e].mean(dim=0) for s, e in h3_spans], dim=0)
+        if f_pix == h3_spans[-1][1]: x_t = torch.stack([x[s:e].mean(dim=0) for s, e in h3_spans], dim=0)
         elif lt_i >= 2 and f_pix == 1 + 4 * (lt_i - 1):
             x_t = torch.stack([x[0]] + [x[1 + 4 * (k - 1) : 1 + 4 * k].mean(dim=0) for k in range(1, lt_i)], dim=0)
         else:
