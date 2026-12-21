@@ -34,7 +34,7 @@
 <body>
 <h1>ComfyUI-MAINodes: Lockstep Sparse-ROI Multi-Variation Batch</h1>
 <p class="sub">Generate <b>1 Base + 3 pixel-locked MiniMax-H3 video+audio variations simultaneously in ONE pass</b>:
-<b>54.08 s</b> (<b>2.49&times; faster</b> than 4 serial renders) in <b>11.85 GiB peak VRAM</b>
+<b>54.14 s</b> (<b>2.20&times; faster</b> than 4 warm serial renders, <code>1.59&times;</code> on 2 clips) in <b>11.84 GiB peak VRAM</b>
 with exact <code>0.0</code> outside-ROI latent drift and exact <code>0.0</code> 32 kHz stereo audio lock.</p>
 
 <div class="nav">
@@ -49,8 +49,8 @@ with exact <code>0.0</code> outside-ROI latent drift and exact <code>0.0</code> 
 <h2 id="showcase">2&times;2 Lockstep Penguin Story Showcase (4 Simultaneous 864&times;480 &times; 73f AV Clips)</h2>
 <video controls loop playsinline preload="metadata"
   src="https://github.com/matlowai/ComfyUI-MAINodes/raw/main/assets/penguin_lockstep_batch4_2x2.mp4"></video>
-<p class="cap">All four 73-frame (24 fps, 3.04 s + 32 kHz stereo audio) clips generated in a single 54.08 s lockstep pass
-from one seed (<code>242731</code>, 20 steps, <code>fork_step=6</code>, 20.0% centered ROI):
+<p class="cap">All four 73-frame (24 fps, 3.04 s + 32 kHz stereo audio) clips generated in a single 54.14 s warm lockstep pass
+from one seed (<code>330003</code>, 20 steps, <code>fork_step=6</code>, 20.0% centered ROI):
 Base Penguin (top-left), Var 1 Royal Crown &amp; Crimson Scarf (top-right), Var 2 Frost-Crystal Bioluminescent Feathers (bottom-left),
 and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antarctic glacier background and shared 32 kHz soundtrack.</p>
 
@@ -58,60 +58,61 @@ and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antar
 <img class="sheet" alt="4x4 contact sheet comparing Base, Royal Crown, Frost Crystal, and Explorer Pack at frames 0, 24, 48, and 72"
   src="https://github.com/matlowai/ComfyUI-MAINodes/raw/main/assets/penguin_lockstep_batch4_contact_sheet.png">
 <p class="cap">Every variation tracks the exact head tilt, wing flap, and waddle cadence of Base across all 73 frames
-(<code>0</code> frozen frames, <code>4f_staircase = 1.0114&times;&ndash;1.0161&times;</code>,
-<code>outside_roi_ssim = 0.99938&ndash;0.99951</code>, inside/outside ROI selectivity <code>37.6&times;&ndash;52.4&times;</code>).</p>
+(<code>0</code> frozen frames, <code>4f_staircase = 1.0012&times;&ndash;1.0143&times;</code>,
+<code>outside_roi_ssim = 0.9991&ndash;0.9993</code>, inside/outside ROI selectivity <code>47.7&times;&ndash;57.4&times;</code>).</p>
 
-<h2 id="benchmarks">Live Measured Benchmarks (Batch-1 vs Batch-2 vs Batch-4)</h2>
+<h2 id="benchmarks">Live Warm-vs-Warm Benchmarks (Batch-1 vs Batch-2 vs Batch-4)</h2>
 <div class="table-wrap">
 <table>
   <tr>
     <th>Mode</th>
     <th class="num">Clips</th>
     <th class="num">Wall Time</th>
-    <th class="num">vs Serial</th>
+    <th class="num">vs Warm Serial</th>
     <th class="num">Peak VRAM</th>
     <th class="num">VRAM Delta</th>
     <th>Outside-ROI Drift</th>
   </tr>
   <tr>
-    <td>Standalone 1-Clip (<code>Base</code>)</td>
+    <td>Standalone 1-Clip (<code>Base</code>, warm)</td>
     <td class="num">1</td>
-    <td class="num"><b>33.66 s</b></td>
+    <td class="num"><b>29.81 s</b></td>
     <td class="num">1.00&times;</td>
-    <td class="num"><b>9.95 GiB</b></td>
+    <td class="num"><b>9.94 GiB</b></td>
     <td class="num">+0.00 GiB</td>
-    <td>Reference</td>
+    <td>Reference (after 32.95 s warmup)</td>
   </tr>
   <tr>
     <td>Lockstep Batch-2 (<code>Base + Var 1</code>)</td>
     <td class="num">2</td>
-    <td class="num"><b>37.39 s</b></td>
-    <td class="num"><b>1.80&times;</b> (vs 67.31 s)</td>
+    <td class="num"><b>37.59 s</b></td>
+    <td class="num"><b>1.59&times;</b> (vs 59.61 s)</td>
     <td class="num"><b>10.84 GiB</b></td>
     <td class="num">+0.90 GiB</td>
-    <td><code>0.000000</code> latent (<code>SSIM 0.99952</code>)</td>
+    <td><code>0.000000</code> latent (<code>SSIM 0.9997</code>)</td>
   </tr>
   <tr>
-    <td>Naive 4&times; Serial (<code>4 &times; Base</code>)</td>
+    <td>Naive 4&times; Serial (<code>4 &times; Base</code>, warm)</td>
     <td class="num">4</td>
-    <td class="num">134.62 s</td>
+    <td class="num">119.22 s</td>
     <td class="num">1.00&times;</td>
-    <td class="num">9.95 GiB</td>
+    <td class="num">9.94 GiB</td>
     <td class="num">+0.00 GiB</td>
     <td>N/A</td>
   </tr>
   <tr class="hl">
     <td><b>Lockstep Batch-4 (<code>Base + 3 Vars</code>)</b></td>
     <td class="num"><b>4</b></td>
-    <td class="num"><b>54.08 s</b></td>
-    <td class="num"><b>2.49&times; faster</b></td>
-    <td class="num"><b>11.85 GiB</b></td>
+    <td class="num"><b>54.14 s</b></td>
+    <td class="num"><b>2.20&times; faster</b></td>
+    <td class="num"><b>11.84 GiB</b></td>
     <td class="num"><b>+1.90 GiB</b></td>
-    <td><b><code>0.000000</code> latent (<code>SSIM 0.99947</code> mean)</b></td>
+    <td><b><code>0.000000</code> latent (<code>SSIM 0.9991&ndash;0.9993</code>)</b></td>
   </tr>
 </table>
 </div>
-<p class="cap">Measured on RTX PRO 6000 Blackwell (450 W) using the shipped ComfyUI nodes:
+<p class="cap">Measured warm-vs-warm on RTX PRO 6000 Blackwell (450 W) with disjoint seeds after discarding a throwaway 32.95 s Run 0 warmup
+(<code>+7.79 s</code> for Var 1, <code>+8.27 s/var</code> marginal slope, <code>R-BENCH-001 ratio = 0.942 &ge; 0.70 PASS</code>) using the shipped ComfyUI nodes:
 <code>MAINodes_H3AlphaV03Loader</code> (<code>minimax_h3_alpha_v05b_clean_audio.safetensors</code>, <code>balanced_w4a8_early_sigma</code>),
 <code>MAINodes_H3VariationPromptStack</code>, <code>MAINodes_H3LockstepVariationBatchSampler</code>,
 stock <code>comfy_kitchen</code> <code>INT8 ConvRot</code> Video VAE, and <code>FP32</code> 32 kHz Audio VAE.</p>

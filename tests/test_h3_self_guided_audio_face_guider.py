@@ -620,3 +620,101 @@ def test_workflows_schema_parity_and_pretty_zero_overlap_layout() -> None:
             for gx, gy, gw, gh in (g["bounding"] for g in groups)
         )
         assert contained, f"Node {n['id']} ({n['title']}) is not cleanly contained inside any group box"
+
+
+# =============================================================================
+# Aura Bloom Spatial Halo & Detached-Ghost Pruner Tests
+# =============================================================================
+
+def test_aura_bloom_noop_audio_reactive_static_and_ghost_pruner() -> None:
+    # 3 frames, 16x20 patch grid: center face core [6:10, 8:12] + small detached ghost at [1:2, 1:2]
+    m = torch.zeros((3, 16, 20), dtype=torch.float32)
+    m[:, 6:10, 8:12] = 1.0  # area = 16
+    m[:, 1:2, 1:2] = 0.85   # detached ghost, area = 1 (< 20% of 16)
+    env = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
+
+    # 1. Strict bit-exact no-op when radius=0.0 and prune_detached_ghosts=False
+    out_noop, meta_noop = sg.apply_aura_bloom_to_mask_3d(
+        m, env, radius=0.0, audio_reactive=True, feather=1.5, strength=0.75, prune_detached_ghosts=False
+    )
+    assert torch.equal(out_noop, m)
+    assert meta_noop["aura_bloom_ghost_cells_pruned"] == 0
+    assert meta_noop["aura_bloom_core_active_frac"] == meta_noop["aura_bloom_halo_active_frac"]
+
+    # 2. Ghost pruner removes detached corner blob while preserving center face
+    out_pruned, meta_pruned = sg.apply_aura_bloom_to_mask_3d(
+        m, env, radius=0.0, audio_reactive=True, feather=1.5, strength=0.75, prune_detached_ghosts=True
+    )
+    assert meta_pruned["aura_bloom_ghost_cells_pruned"] == 3  # 1 cell x 3 frames
+    assert float(out_pruned[:, 1, 1].max().item()) == 0.0
+    assert torch.equal(out_pruned[:, 6:10, 8:12], m[:, 6:10, 8:12])
+
+    # 3. Audio-reactive bloom (radius=2.5, feather=1.0, strength=0.75) on clean center face
+    m_clean = torch.zeros((3, 16, 20), dtype=torch.float32)
+    m_clean[:, 6:10, 8:12] = 1.0
+    out_ar, meta_ar = sg.apply_aura_bloom_to_mask_3d(
+        m_clean, env, radius=2.5, audio_reactive=True, feather=1.0, strength=0.75, prune_detached_ghosts=False
+    )
+    assert bool((out_ar >= m_clean).all().item())
+    # Frame 0 (e=0.0): exact zero bloom!
+    assert torch.equal(out_ar[0], m_clean[0])
+    # Frame 2 (e=1.0): expanded smooth halo around center, exact 0.0 at far outer corners (dist > r + 2*feather = 4.5)
+    assert float(out_ar[2, 5, 10].item()) == pytest.approx(0.75, abs=1e-5)  # 1 cell outside core (<= r=2.5)
+    assert 0.0 < float(out_ar[2, 2, 10].item()) < 0.75  # in feather band (dist=4.0 <= 4.5)
+    assert float(out_ar[2, 0, 0].item()) == 0.0  # far outer corner strictly 0.0!
+    assert float(out_ar[2, -1, -1].item()) == 0.0
+    assert meta_ar["aura_bloom_halo_active_frac"] > meta_ar["aura_bloom_core_active_frac"]
+
+    # 4. Static aura bloom (audio_reactive=False): expands even on frame 0 where e=0.0!
+    out_static, _ = sg.apply_aura_bloom_to_mask_3d(
+        m_clean, env, radius=2.0, audio_reactive=False, feather=1.0, strength=0.75, prune_detached_ghosts=False
+    )
+    assert float(out_static[0, 5, 10].item()) == pytest.approx(0.75, abs=1e-5)
+    assert float(out_static[0, 0, 0].item()) == 0.0
+
+
+def test_guider_node_with_aura_bloom_dials_and_optional_tail_order() -> None:
+    it = sg.MAINodes_H3SelfGuidedAudioMaskedVelocityGuider.INPUT_TYPES()
+    assert list(it["optional"].keys()) == [
+        "audio_vae",
+        "clip",
+        "aura_bloom_radius",
+        "aura_bloom_audio_reactive",
+        "aura_bloom_feather",
+        "aura_bloom_strength",
+        "prune_detached_ghosts",
+    ]
+
+    nt_latent = make_nested_av_latent(lt=7, lh=8, lw=12, aud_len=93, seed=31, prefer_comfy=False)
+    nt_noise = make_nested_av_latent(lt=7, lh=8, lw=12, aud_len=93, seed=32, prefer_comfy=False)
+    pos_base, pos_stem = _make_base_and_stem_conds()
+    sigmas = torch.linspace(1.0, 0.0, steps=12, dtype=torch.float32)
+
+    m_base = _TinyModelPatcher(_TinyH3Model(num_blocks=2, grid_thw=(7, 4, 6)))
+    m_bloom = _TinyModelPatcher(_TinyH3Model(num_blocks=2, grid_thw=(7, 4, 6)))
+    node = sg.MAINodes_H3SelfGuidedAudioMaskedVelocityGuider()
+
+    (g_base,) = node.build_guider(
+        model=m_base, positive_base=pos_base, positive_stem=pos_stem,
+        mask_blocks="0,1", mask_start_step=2, mask_end_step=4, fork_step=5, audio_probe_steps="4",
+        enabled=False,
+    )
+    (g_bloom,) = node.build_guider(
+        model=m_bloom, positive_base=pos_base, positive_stem=pos_stem,
+        mask_blocks="0,1", mask_start_step=2, mask_end_step=4, fork_step=5, audio_probe_steps="4",
+        audio_vae=_TinyAudioVAE(), clip=_TinyClip(), enabled=True,
+        aura_bloom_radius=1.0, aura_bloom_audio_reactive=True, aura_bloom_feather=0.5,
+        aura_bloom_strength=0.75, prune_detached_ghosts=True,
+    )
+    out_b = g_base.sample(nt_noise, nt_latent, sampler=None, sigmas=sigmas, seed=5)
+    out_a = g_bloom.sample(nt_noise, nt_latent, sampler=None, sigmas=sigmas, seed=5)
+
+    zv_b, za_b = out_b.unbind()
+    zv_a, za_a = out_a.unbind()
+    assert float((za_a - za_b).abs().max().item()) == 0.0
+    assert float((zv_a[:, :, 0] - zv_b[:, :, 0]).abs().max().item()) == 0.0  # quiet opening frame locked 0.0!
+    tel = g_bloom.last_telemetry
+    assert tel["aura_bloom_radius"] == 1.0
+    assert tel["aura_bloom_audio_reactive"] is True
+    assert tel["aura_bloom_halo_active_frac"] >= tel["aura_bloom_core_active_frac"]
+    assert "aura_bloom_ghost_cells_pruned" in tel

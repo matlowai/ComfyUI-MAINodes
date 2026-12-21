@@ -15,18 +15,18 @@
 
 Generate **`1 Base + K` (`1..4`) pixel-locked MiniMax-H3 video+audio variations simultaneously in ONE pass**:
 
-- **`2.49×` faster than 4 serial renders:** **`54.08 s`** for **4 simultaneous `864×480 × 73f` (`24 fps`, `3.04 s` + `32 kHz` stereo audio) AV clips** vs `134.62 s` for 4 independent runs.
-- **`11.85 GiB` peak VRAM (`+1.90 GiB` over a single clip):** Fits comfortably on **12–16 GB consumer GPUs** when paired with `Alpha v0.5b` (`minimax_h3_alpha_v05b_clean_audio.safetensors`) and the stock `INT8 ConvRot` Video VAE.
-- **Exact `0.0` background & stereo audio lock:** Outside the ROI mask, latent drift is `0.0` (`outside_roi_ssim = 0.99938–0.99951`, `37.6×–52.4×` inside/outside ROI selectivity after VAE decode) and `32 kHz` stereo audio stays bit-exact `0.0` locked to Base (`audio_max_abs_err = 0.0`).
+- **`2.20×` faster than 4 warm serial renders (`1.59×` on 2 clips):** **`54.14 s`** for **4 simultaneous `864×480 × 73f` (`24 fps`, `3.04 s` + `32 kHz` stereo audio) AV clips** vs `119.22 s` for 4 warm independent runs (`29.81 s` each after a discarded `32.95 s` warmup; `+7.79 s` for Var 1, `+8.27 s/var` marginal slope, `R-BENCH-001 ratio = 0.942 >= 0.70 PASS`).
+- **`11.84 GiB` peak VRAM (`+1.90 GiB` over a single clip):** Fits comfortably on **12–16 GB consumer GPUs** when paired with `Alpha v0.5b` (`minimax_h3_alpha_v05b_clean_audio.safetensors`) and the stock `INT8 ConvRot` Video VAE.
+- **Exact `0.0` background & stereo audio lock:** Outside the ROI mask, latent drift is `0.0` (`outside_roi_ssim = 0.9991–0.9993` on Batch-4, `0.9997` on Batch-2; `47.7×–57.4×` inside/outside ROI selectivity after VAE decode) and `32 kHz` stereo audio stays bit-exact `0.0` locked to Base (`audio_max_abs_err = 0.0`).
 - **Zero cross-variation bleed:** Every variation runs its own isolated asymmetric Sparse-Query SDPA against the shared Base background `(K_bg, V_bg)` plus its own active ROI+text tokens.
 
 ---
 
 ## 2. Engineering Evolution (How We Got Here)
 
-Running `4` independent MiniMax-H3 clips naively either OOMs a consumer card (batching `B=4` full sequences across 50 DiT blocks) or pays `4×` serial wall-clock (`134.62 s`). Rather than approximating away the background or burning VRAM on a 50-block KV cache, we stacked five orthogonal mechanisms directly onto MiniMax-H3's real `diffusion_model.blocks[i]` (`attn` + `mlp`) runtime:
+Running `4` independent MiniMax-H3 clips naively either OOMs a consumer card (batching `B=4` full sequences across 50 DiT blocks) or pays `4×` warm serial wall-clock (`119.22 s`). Rather than approximating away the background or burning VRAM on a 50-block KV cache, we stacked five orthogonal mechanisms directly onto MiniMax-H3's real `diffusion_model.blocks[i]` (`attn` + `mlp`) runtime:
 
-1. **Baseline (`4×` Serial / Naive `B=4` OOM):** `1` standalone `864×480 × 73f` clip takes `33.66 s` (`9.95 GiB` peak VRAM); running `4` serial clips costs `134.62 s`.
+1. **Baseline (`4×` Warm Serial / Naive `B=4` OOM):** `1` standalone warm `864×480 × 73f` clip takes `29.81 s` (`9.94 GiB` peak VRAM, after discarding a `32.95 s` warmup); running `4` warm serial clips costs `119.22 s`.
 2. **Phase 1 — `H3DiffBranchCache` Prefix-Fork & Outside-Mask Lock (`h3_diff_branch_alpha.py`):** Steps `0 .. fork_step - 1` (`fork_step=6` default) run Base **once** to establish shared layout, camera, and motion choreography, then fork all `K` variations from `x_base`. Outside `roi_mask`, velocities are locked exact `0.0` to Base (`torch.where(m == 0.0, v_base, ...)`), with optional `step_stride > 1` `Diff-TeaCache` reuse.
 3. **Phase 2 — Active-Token FFN Packing (`T246`):** Instead of pushing frozen background & audio tokens through `blocks[i].mlp` (`fc1`/`fc2`), the engine packs **only** active ROI (+halo) video tokens and variation text tokens across all `K` variations into one dense GEMM. In our live Batch-4 run (`20.0%` ROI / `29.88%` halo-dilated), this saved **`13,633,200` FFN tokens** across `2,100` packed calls (`~5.10×` FFN reduction on the active fraction).
 4. **Phase 3 — 1-Block Lockstep `(K_bg, V_bg)` Sparse-ROI Streaming (`T322` / `T327`):** For each block `i`, Base (`k=0`) runs full attention and caches **only block `i`'s** `(K_base, V_base)`. All `K` variations immediately run lockstep on block `i` with fused active-token `qkv_proj` / `out_proj` and strictly isolated per-variation asymmetric SDPA (`Q_act_v -> [K_bg, K_act_v]`). Block `i`'s `(K_base, V_base)` is freed in `finally:` **before** moving to block `i+1` (`max_live_kv_blocks = 1`, `live_kv_blocks_after = 0`, `700` blocks freed — `50×` smaller than persistent 50-block caching).
@@ -40,16 +40,18 @@ Running `4` independent MiniMax-H3 clips naively either OOMs a consumer card (ba
 Measured on `NVIDIA RTX PRO 6000 Blackwell` (`450 W`, shipped ComfyUI code path, zero mocks):
 - **Checkpoint:** `MAINodes_H3AlphaV03Loader` (`minimax_h3/minimax_h3_alpha_v05b_clean_audio.safetensors`, `balanced_w4a8_early_sigma`, `bf16`, `use_triton_if_available=True`)
 - **VAEs:** Stock `comfy_kitchen` Video VAE (`minimax_h3_video_vae_int8_convrot.safetensors`, `ck_int8_attention=True`) + `32 kHz` Audio VAE (`minimax_h3_audio_vae_fp32.safetensors`)
-- **Canvas & Schedule:** `864×480 × 73f` (`24 fps`, `3.04 s` + `32 kHz` stereo audio), `20` steps (`BasicScheduler`, `simple`), `seed=242731`, `fork_step=6`, `step_stride=1`, `halo_hops=1`, `reuse_lambda16_w_i8=True`, `lock_audio_to_base=True`, centered ROI `[288:576, 128:416]` (`20.0%` active pixels, `29.88%` halo-dilated tokens).
+- **Canvas & Schedule:** `864×480 × 73f` (`24 fps`, `3.04 s` + `32 kHz` stereo audio), `20` steps (`BasicScheduler`, `simple`), disjoint warm seeds (`Run 0` throwaway warmup `32.95 s`; `Run 1` Base `310001`; `Run 2` `Base+1` `320002`; `Run 3` `Base+3` `330003`), `fork_step=6`, `step_stride=1`, `halo_hops=1`, `reuse_lambda16_w_i8=True`, `lock_audio_to_base=True`, centered ROI `[288:576, 128:416]` (`20.0%` active pixels, `29.88%` halo-dilated tokens).
 
-### Wall-Clock & Peak VRAM (`Batch-1` vs `Batch-2` vs `Batch-4`)
+### Wall-Clock & Peak VRAM (`Batch-1` vs `Batch-2` vs `Batch-4`, Warm-vs-Warm)
 
-| Mode | Clips | Wall Time | Speedup vs Serial | Peak VRAM | VRAM Delta vs 1-Clip | Outside-ROI Latent Drift |
+| Mode | Clips | Wall Time | Speedup vs Warm Serial | Peak VRAM | VRAM Delta vs 1-Clip | Outside-ROI Latent Drift |
 |---|---:|---:|---:|---:|---:|---|
-| **Standalone 1-Clip (`Base`)** | 1 | **`33.66 s`** | `1.00×` | **`9.95 GiB`** | `+0.00 GiB` | Reference |
-| **Lockstep Batch-2 (`Base + Var 1`)** | 2 | **`37.39 s`** | **`1.80×`** (vs `67.31 s`) | **`10.84 GiB`** | `+0.90 GiB` | `0.000000` (`SSIM 0.99952`) |
-| **Naive 4× Serial (`4 × Base`)** | 4 | `134.62 s` | `1.00×` (4× est.) | `9.95 GiB` | `+0.00 GiB` | N/A |
-| **Lockstep Batch-4 (`Base + 3 Vars`)** | **4** | **`54.08 s`** | **`2.49× faster`** | **`11.85 GiB`** | **`+1.90 GiB`** | **`0.000000` (`SSIM 0.99947` mean)** |
+| **Standalone 1-Clip (`Base`, warm)** | 1 | **`29.81 s`** | `1.00×` | **`9.94 GiB`** | `+0.00 GiB` | Reference (after `32.95 s` warmup) |
+| **Lockstep Batch-2 (`Base + Var 1`)** | 2 | **`37.59 s`** | **`1.59×`** (vs `59.61 s`) | **`10.84 GiB`** | `+0.90 GiB` | `0.000000` (`SSIM 0.9997`) |
+| **Naive 4× Serial (`4 × Base`, warm)** | 4 | `119.22 s` | `1.00×` (4× warm) | `9.94 GiB` | `+0.00 GiB` | N/A |
+| **Lockstep Batch-4 (`Base + 3 Vars`)** | **4** | **`54.14 s`** | **`2.20× faster`** | **`11.84 GiB`** | **`+1.90 GiB`** | **`0.000000` (`SSIM 0.9991–0.9993`)** |
+
+- **Marginal-Slope Audit (`R-BENCH-001`):** `Δ(K=1) = +7.79 s`, marginal slope `K=1 -> K=3 = +8.27 s/var`, `ratio = 0.942 >= 0.70 PASS`.
 
 ### Kernel Telemetry (`Batch-4`, ONE Lockstep Pass)
 
@@ -62,16 +64,16 @@ Measured on `NVIDIA RTX PRO 6000 Blackwell` (`450 W`, shipped ComfyUI code path,
 | `outside_bg_max_abs_err` / `audio_max_abs_err` | `0.0` / `0.0` | Bit-exact latent background & `32 kHz` stereo audio lock |
 | `blocks_restored` | `True` | All 50 DiT blocks cleanly restored on exit |
 
-### Decoded Video & `32 kHz` Stereo Audio Quality (`Batch-4`)
+### Decoded Video & `32 kHz` Stereo Audio Quality (`Batch-4`, Warm `seed=330003`)
 
-| Clip | Video VAE Decode | Frozen Frames | `4f_staircase` | `17f_seam` | `outside_roi_ssim` | `inside_roi_l1` | `outside_roi_l1` | Selectivity (`in/out`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Base Penguin** | `1.80 s` | `0` | `1.0142×` | `1.2563×` | Reference | — | — | — |
-| **Var 1: Royal Crown** | `1.72 s` | `0` | `1.0135×` | `1.2381×` | **`0.99951`** | `0.02830` | `0.00057` | **`49.58×`** |
-| **Var 2: Frost Crystal** | `1.72 s` | `0` | `1.0161×` | `1.2535×` | **`0.99951`** | `0.02251` | `0.00060` | **`37.64×`** |
-| **Var 3: Explorer Pack** | `1.73 s` | `0` | `1.0114×` | `1.2201×` | **`0.99938`** | `0.03159` | `0.00060` | **`52.38×`** |
+| Clip | Frozen Frames | `4f_staircase` | `17f_seam` | `outside_roi_ssim` | `inside_roi_l1` | `outside_roi_l1` | Selectivity (`in/out`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Base Penguin** | `0` | `1.0012×` | `1.2175×` | Reference | — | — | — |
+| **Var 1: Royal Crown** | `0` | `1.0101×` | `1.2245×` | **`0.99934`** | `0.04295` | `0.00075` | **`57.35×`** |
+| **Var 2: Frost Crystal** | `0` | `1.0143×` | `1.2376×` | **`0.99914`** | `0.04807` | `0.00101` | **`47.66×`** |
+| **Var 3: Explorer Pack** | `0` | `1.0077×` | `1.2216×` | **`0.99922`** | `0.04965` | `0.00089` | **`56.07×`** |
 
-- **Shared `32 kHz` Stereo Audio:** `2 ch`, `97,600` samples (`3.05 s`), `rms = -48.31 dBFS`, `peak = -28.36 dBFS`, `clip_count = 0`, `is_finite = True`, `is_non_silent = True` — clean Antarctic wind, snow footsteps, and penguin chirp with zero clicks or distortion.
+- **Shared `32 kHz` Stereo Audio:** `2 ch`, `97,600` samples (`3.05 s`), `clip_count = 0`, `is_finite = True`, exact `0.0` latent drift (`audio_max_abs_err = 0.0`) across all 4 clips.
 
 ---
 
@@ -118,7 +120,7 @@ Bundles `1..4` variation `CONDITIONING` inputs with human-readable labels, per-v
 
 - **Choosing `fork_step` (`4–8` sweet spot, `6` default):**
   - `fork_step = 4–5`: Gives variations more room to reshape silhouettes (bigger hats, backpacks, wings, props) while still keeping global camera & timing synced.
-  - `fork_step = 6` *(default)*: Best balance of crisp prop/costume changes (`selectivity 37.6–52.4×`) and rock-solid pose/motion lockstep.
+  - `fork_step = 6` *(default)*: Best balance of crisp prop/costume changes (`selectivity 47.7–57.4×`) and rock-solid pose/motion lockstep.
   - `fork_step = 7–8`: Tighter pose lock for material/texture/color swaps (e.g., frost-crystal plumage, metallic armor, fabric recolors).
 - **Sizing the ROI Mask (`15%–30%` active area is the sweet spot):**
   - Quick static box: Use `SolidMask (0.0)` + `SolidMask (1.0)` + `MaskComposite (add)` (as in the Penguin Story workflow).
@@ -126,7 +128,7 @@ Bundles `1..4` variation `CONDITIONING` inputs with human-readable labels, per-v
   - Keep `halo_hops = 1` so lighting and shadows blend naturally across the mask border; the final velocity lock still guarantees `0.0` drift outside the un-dilated ROI.
   - If your ROI covers `> 60%` of the frame (`halo_active_token_frac > dense_fallback_threshold`), the sampler automatically falls back to dense block execution so sparse packing overhead never hurts you.
 - **Resolution & VRAM Tiers (`864×480` vs `1344×768`):**
-  - **`864×480 × 73f`, `20` steps (Shipped Workflow Default):** **`54.08 s`**, **`11.85 GiB` peak VRAM** for all 4 clips — runs out of the box on **12–16 GB GPUs** (`ROI = 288×288` at `x=288, y=128`, `20.0%` active).
+  - **`864×480 × 73f`, `20` steps (Shipped Workflow Default):** **`54.14 s`**, **`11.84 GiB` peak VRAM** for all 4 clips — runs out of the box on **12–16 GB GPUs** (`ROI = 288×288` at `x=288, y=128`, `20.0%` active).
   - **`1344×768 × 73f` (`720p`), `25` steps (`24–96 GB` GPUs):** Change Node #5 (`MiniMaxH3ImageToVideo`) to `1344 × 768`, Node #9 (`ROI Canvas`) to `1344 × 768`, Node #10 (`Subject Patch`) to `480 × 448`, Node #11 (`MaskComposite`) to `x=432, y=224` (`~20.8%` active), and Node #13 (`BasicScheduler`) to `25` steps.
 - **Model Pairing (`Alpha v0.5b / v0.6b` vs Stock `INT8 ConvRot` vs `BF16`):**
   - **Recommended (12–16 GB & fastest batching):** `MAINodes_H3AlphaV03Loader` with `minimax_h3/minimax_h3_alpha_v05b_clean_audio.safetensors` (`Alpha v0.5b` or `v0.6b`), `runtime_mode="balanced_w4a8_early_sigma"`, `reuse_lambda16_w_i8=True` (unlocks Design B 1-block `w_i8` reuse).

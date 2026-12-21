@@ -185,7 +185,7 @@
         "text": ""
       },
       "widgets_values": [
-        "MODEL LOADER OPTIONS (ZERO CODE CHANGE!)\n- Shipped Default: Node #1 uses MAINodes_H3AlphaV03Loader\n  with minimax_h3_alpha_v05b_clean_audio.safetensors (Alpha v0.5b\n  or v0.6b, Pure W4A8 balanced_w4a8_early_sigma). Design B decodes\n  1-block w_i8 ONCE on Base and reuses it across all 3 variations\n  (4,900 reuses, 11.85 GiB peak VRAM for 4 simultaneous AV clips!).\n- Stock INT8 ConvRot / BF16: Swap Node #1 with UNETLoader ->\n  minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors.\n- Video VAE (Node #3): INT8 ConvRot or FP16 both work identically."
+        "MODEL LOADER OPTIONS (ZERO CODE CHANGE!)\n- Shipped Default: Node #1 uses MAINodes_H3AlphaV03Loader\n  with minimax_h3_alpha_v05b_clean_audio.safetensors (Alpha v0.5b\n  or v0.6b, Pure W4A8 balanced_w4a8_early_sigma). Design B decodes\n  1-block w_i8 ONCE on Base and reuses it across all 3 variations\n  (4,900 reuses, 11.84 GiB peak VRAM for 4 simultaneous AV clips!).\n- Stock INT8 ConvRot / BF16: Swap Node #1 with UNETLoader ->\n  minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors.\n- Video VAE (Node #3): INT8 ConvRot or FP16 both work identically."
       ]
     },
     {
@@ -767,7 +767,11 @@
         true,
         1.0,
         "0.20,0.20,0.80,0.85",
-        1.0
+        1.0,
+        "step_index",
+        0.88,
+        0.25,
+        "euler_flow_match"
       ]
     },
     {
@@ -793,7 +797,7 @@
         "text": ""
       },
       "widgets_values": [
-        "LIVE MEASURED (864x480 x 73f, 20 steps, fork_step=6, 20.0% ROI)\n- Batch-1 (Base alone): 33.66 s | 9.95 GiB peak VRAM\n- Batch-2 (Base + 1 Var): 37.39 s (1.80x) | 10.84 GiB peak VRAM\n- Batch-4 (Base + 3 Vars): 54.08 s vs 134.62 s (2.49x faster!) |\n  11.85 GiB peak VRAM (fits 12-16 GB GPUs out of the box!)\n- Exact 0.0 Lock: outside_roi_ssim 0.9994-0.9995, selectivity\n  37.6-52.4x, outside_bg_max_abs_err=0.0, audio_max_abs_err=0.0.\n- Customize: Edit prompts in Nodes #5-#8, or replace Node #11 with\n  a tracked 3D SAM2/SAM3 MASK for moving subjects.\n- Bump to 720p (24-96 GB GPUs): Set Node #5 & #9 to 1344x768,\n  Node #10 to 480x448, Node #11 to x=432 y=224, Node #13 to 25 steps."
+        "LIVE WARM-VS-WARM (864x480 x 73f, 20 steps, fork_step=6, 20.0% ROI)\n- Batch-1 (Base alone, warm): 29.81 s | 9.94 GiB peak VRAM\n- Batch-2 (Base + 1 Var): 37.59 s (1.59x) | 10.84 GiB peak VRAM\n- Batch-4 (Base + 3 Vars): 54.14 s vs 119.22 s (2.20x faster!) |\n  11.84 GiB peak VRAM (fits 12-16 GB GPUs out of the box!)\n- Exact 0.0 Lock: outside_roi_ssim 0.9991-0.9993, selectivity\n  47.7-57.4x, outside_bg_max_abs_err=0.0, audio_max_abs_err=0.0.\n- Customize: Edit prompts in Nodes #5-#8, or replace Node #11 with\n  a tracked 3D SAM2/SAM3 MASK for moving subjects.\n- Bump to 720p (24-96 GB GPUs): Set Node #5 & #9 to 1344x768,\n  Node #10 to 480x448, Node #11 to x=432 y=224, Node #13 to 25 steps."
       ]
     },
     {

@@ -307,6 +307,135 @@ def upsample_m3d_to_video_latent(
     return up.clamp_(0.0, 1.0).permute(1, 0, 2, 3).unsqueeze(0).contiguous()
 
 
+def apply_aura_bloom_to_mask_3d(
+    m_concept_thw: Any,
+    audio_env_t: Optional[Any] = None,
+    *,
+    radius: float = 0.0,
+    audio_reactive: bool = True,
+    feather: float = 1.5,
+    strength: float = 0.75,
+    prune_detached_ghosts: bool = False,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Pure-PyTorch 3D spatial Aura Bloom halo + optional 2D connected-component ghost pruner.
+
+    Guarantees:
+      - Strict bit-exact no-op when `radius <= 0.0` and `not prune_detached_ghosts`.
+      - `m_out >= m_core` everywhere after optional ghost pruning (core concept stays 100% intact).
+      - When `audio_reactive=True` and `e_t == 0.0`, `m_out[t] == m_core[t]` (zero bloom on quiet frames).
+      - Far outer background tokens (`dist > r_t + 2 * feather`) snap strictly to `0.0`.
+    """
+    m_in = (
+        m_concept_thw.detach().to(dtype=torch.float32)
+        if torch.is_tensor(m_concept_thw)
+        else torch.as_tensor(np.asarray(m_concept_thw, dtype=np.float32), dtype=torch.float32)
+    )
+    if m_in.ndim != 3:
+        raise ValueError(f"m_concept_thw must be 3D [T, H, W], got shape {tuple(m_in.shape)}")
+
+    t_len, h_p, w_p = int(m_in.shape[0]), int(m_in.shape[1]), int(m_in.shape[2])
+    eff_radius = max(0.0, float(radius))
+    eff_feather = max(0.5, float(feather))
+    eff_strength = max(0.0, min(1.0, float(strength)))
+    do_prune = bool(prune_detached_ghosts)
+
+    if eff_radius <= 0.0 and not do_prune:
+        core_frac = round(float((m_in > 0.05).float().mean().item()), 6) if m_in.numel() > 0 else 0.0
+        return m_in.clone(), {
+            "aura_bloom_radius": eff_radius,
+            "aura_bloom_audio_reactive": bool(audio_reactive),
+            "aura_bloom_core_active_frac": core_frac,
+            "aura_bloom_halo_active_frac": core_frac,
+            "aura_bloom_ghost_cells_pruned": 0,
+        }
+
+    m_core = m_in.clone()
+    ghost_cells_pruned = 0
+    if do_prune and h_p > 0 and w_p > 0:
+        for ti in range(t_len):
+            frame_np = m_core[ti].detach().cpu().numpy()
+            active_np = frame_np > 0.0
+            if bool(active_np.any()):
+                kept_bool, _ = prune_connected_components_2d(active_np, min_component_ratio=0.20)
+                removed = active_np & (~kept_bool)
+                ghost_cells_pruned += int(removed.sum())
+                if bool(removed.any()):
+                    kept_t = torch.from_numpy(kept_bool.astype(np.float32)).to(device=m_core.device, dtype=m_core.dtype)
+                    m_core[ti] = m_core[ti] * kept_t
+
+    core_frac = round(float((m_core > 0.05).float().mean().item()), 6) if m_core.numel() > 0 else 0.0
+
+    if eff_radius <= 0.0 or eff_strength <= 0.0 or h_p == 0 or w_p == 0:
+        return m_core, {
+            "aura_bloom_radius": eff_radius,
+            "aura_bloom_audio_reactive": bool(audio_reactive),
+            "aura_bloom_core_active_frac": core_frac,
+            "aura_bloom_halo_active_frac": core_frac,
+            "aura_bloom_ghost_cells_pruned": int(ghost_cells_pruned),
+        }
+
+    env_t: Optional[torch.Tensor] = None
+    if audio_reactive and audio_env_t is not None:
+        env_t = (
+            audio_env_t.detach().to(device=m_core.device, dtype=torch.float32).reshape(-1)
+            if torch.is_tensor(audio_env_t)
+            else torch.as_tensor(np.asarray(audio_env_t, dtype=np.float32), device=m_core.device, dtype=torch.float32).reshape(-1)
+        )
+
+    yy = torch.arange(h_p, device=m_core.device, dtype=torch.float32)
+    xx = torch.arange(w_p, device=m_core.device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+    grid_xy = torch.stack([gy.reshape(-1), gx.reshape(-1)], dim=-1)  # [H*W, 2]
+
+    m_out = m_core.clone()
+    for ti in range(t_len):
+        if audio_reactive and env_t is not None and int(env_t.numel()) > 0:
+            e_val = max(0.0, min(1.0, float(env_t[min(ti, int(env_t.numel()) - 1)].item())))
+            r_t = eff_radius * e_val
+        else:
+            r_t = eff_radius
+
+        if r_t <= 1e-6:
+            continue
+
+        frame = m_core[ti]
+        peak_val = float(frame.max().item())
+        if peak_val <= 0.0:
+            continue
+
+        core_mask = frame > 0.05
+        if not bool(core_mask.any().item()):
+            core_mask = frame > 0.0
+        core_xy = torch.nonzero(core_mask, as_tuple=False).to(dtype=torch.float32)  # [N_core, 2]
+        if int(core_xy.shape[0]) == 0:
+            continue
+
+        # Chunked exact Euclidean distance transform in patch-cell units (zero OOM on large grids)
+        n_grid = int(grid_xy.shape[0])
+        min_dist = torch.empty((n_grid,), device=m_core.device, dtype=torch.float32)
+        chunk = 2048
+        for g0 in range(0, n_grid, chunk):
+            g1 = min(n_grid, g0 + chunk)
+            dists = torch.cdist(grid_xy[g0:g1], core_xy, p=2.0)
+            min_dist[g0:g1] = dists.min(dim=1).values
+        dist_hw = min_dist.reshape(h_p, w_p)
+
+        cutoff = r_t + 2.0 * eff_feather
+        excess = (dist_hw - r_t).clamp(min=0.0)
+        halo_t = torch.exp(-0.5 * (excess / eff_feather) ** 2) * peak_val
+        halo_t = torch.where(dist_hw > cutoff, torch.zeros_like(halo_t), halo_t)
+        m_out[ti] = torch.maximum(frame, torch.clamp(halo_t * eff_strength, 0.0, 1.0))
+
+    halo_frac = round(float((m_out > 0.05).float().mean().item()), 6) if m_out.numel() > 0 else 0.0
+    return m_out, {
+        "aura_bloom_radius": eff_radius,
+        "aura_bloom_audio_reactive": bool(audio_reactive),
+        "aura_bloom_core_active_frac": core_frac,
+        "aura_bloom_halo_active_frac": halo_frac,
+        "aura_bloom_ghost_cells_pruned": int(ghost_cells_pruned),
+    }
+
+
 @torch.no_grad()
 def decode_audio_latent_reflect(
     z_a: torch.Tensor,
@@ -622,6 +751,11 @@ class _H3SelfGuidedGuiderMixin:
         feather_floor: float = 0.08,
         enabled: bool = True,
         delta_clamp: float = DEFAULT_DELTA_CLAMP,
+        aura_bloom_radius: float = 0.0,
+        aura_bloom_audio_reactive: bool = True,
+        aura_bloom_feather: float = 1.5,
+        aura_bloom_strength: float = 0.75,
+        prune_detached_ghosts: bool = False,
     ) -> None:
         self.enabled: bool = bool(enabled)
         self.audio_vae: Any = audio_vae
@@ -643,6 +777,11 @@ class _H3SelfGuidedGuiderMixin:
         self.strength_end: float = float(strength_end)
         self.feather_floor: float = max(0.0, float(feather_floor))
         self.delta_clamp: float = max(1e-3, float(delta_clamp))
+        self.aura_bloom_radius: float = max(0.0, float(aura_bloom_radius))
+        self.aura_bloom_audio_reactive: bool = bool(aura_bloom_audio_reactive)
+        self.aura_bloom_feather: float = max(0.5, float(aura_bloom_feather))
+        self.aura_bloom_strength: float = max(0.0, min(1.0, float(aura_bloom_strength)))
+        self.prune_detached_ghosts: bool = bool(prune_detached_ghosts)
 
         self.x_base: Any = None
         self._runtime_state: Optional[Dict[str, Any]] = None
@@ -913,7 +1052,17 @@ class _H3SelfGuidedGuiderMixin:
         else:
             env_k_lat = np.ones(t_lat, dtype=np.float32)
 
-        m_3d_k = (state["m_concept_lat"] * env_k_lat[:, None, None]).astype(np.float32)
+        m_concept_eff_t, bloom_meta = apply_aura_bloom_to_mask_3d(
+            state["m_concept_lat"],
+            env_k_lat,
+            radius=self.aura_bloom_radius,
+            audio_reactive=self.aura_bloom_audio_reactive,
+            feather=self.aura_bloom_feather,
+            strength=self.aura_bloom_strength,
+            prune_detached_ghosts=self.prune_detached_ghosts,
+        )
+        state["aura_bloom_meta"] = bloom_meta
+        m_3d_k = (m_concept_eff_t.detach().cpu().numpy() * env_k_lat[:, None, None]).astype(np.float32)
         state["m_3d_patch"] = m_3d_k
         state["m_3d_video_latent"] = upsample_m3d_to_video_latent(m_3d_k, env_k_lat, h_lat, w_lat)
 
@@ -1060,6 +1209,7 @@ class _H3SelfGuidedGuiderMixin:
             "m_3d_patch": None,
             "m_3d_video_latent": None,
             "fusion_weights": {},
+            "aura_bloom_meta": {},
             "audio_decodes": [],
             "velocity_lock_steps": 0,
             "velocity_lock_max_dv_delta": 0.0,
@@ -1112,6 +1262,7 @@ class _H3SelfGuidedGuiderMixin:
                     pass
             self._active_hooks.clear()
             self._k_concept_by_block.clear()
+            bloom_meta = dict(state.get("aura_bloom_meta") or {})
             self.last_telemetry = {
                 "concept_word": self.concept_word,
                 "grid_thw": list(grid_thw),
@@ -1121,6 +1272,11 @@ class _H3SelfGuidedGuiderMixin:
                 "audio_decodes": list(state["audio_decodes"]),
                 "velocity_lock_steps": int(state["velocity_lock_steps"]),
                 "velocity_lock_max_dv_delta": round(float(state["velocity_lock_max_dv_delta"]), 5),
+                "aura_bloom_radius": float(self.aura_bloom_radius),
+                "aura_bloom_audio_reactive": bool(self.aura_bloom_audio_reactive),
+                "aura_bloom_core_active_frac": float(bloom_meta.get("aura_bloom_core_active_frac", 0.0)),
+                "aura_bloom_halo_active_frac": float(bloom_meta.get("aura_bloom_halo_active_frac", 0.0)),
+                "aura_bloom_ghost_cells_pruned": int(bloom_meta.get("aura_bloom_ghost_cells_pruned", 0)),
                 "hooks_active_after_cleanup": len(self._active_hooks),
                 "concept_cache_len_after_cleanup": len(self._k_concept_by_block),
             }
@@ -1206,6 +1362,11 @@ class MAINodes_H3SelfGuidedAudioMaskedVelocityGuider:
             "optional": {
                 "audio_vae": ("VAE", {"tooltip": "MiniMax-H3 FP32 Audio VAE for ~37 ms mid-trajectory x0_hat_audio probes. If omitted, uses constant 1.0 temporal envelope."}),
                 "clip": ("CLIP", {"tooltip": "Optional CLIP encoder for standalone Q_video x K_text(concept_word) projection. If omitted, falls back to base-vs-stem token divergence."}),
+                "aura_bloom_radius": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 6.0, "step": 0.25, "tooltip": "Spatial aura/halo padding in latent patch cells around the detected concept mask (0.0 = tight face; 2.0-4.0 = ~64-128 px soft impact/aura halo at 720p while keeping outer room bit-locked 0.0)."}),
+                "aura_bloom_audio_reactive": ("BOOLEAN", {"default": True, "tooltip": "When True (Audio-Breathing Aura), dynamically scales halo radius by audio envelope r(t) = aura_bloom_radius * e(t); when False, applies constant feathered aura padding across all frames."}),
+                "aura_bloom_feather": ("FLOAT", {"default": 1.5, "min": 0.5, "max": 4.0, "step": 0.25, "tooltip": "Gaussian radial softness for the aura bloom ring (higher = smoother outer falloff)."}),
+                "aura_bloom_strength": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Relative intensity of the bloomed aura halo ring compared to the 1.0 core concept mask."}),
+                "prune_detached_ghosts": ("BOOLEAN", {"default": False, "tooltip": "Optional 2D connected-component pruner removing small detached background ghost blobs (e.g. distant punching bags) while keeping the primary subject component."}),
             },
         }
 
@@ -1237,6 +1398,11 @@ class MAINodes_H3SelfGuidedAudioMaskedVelocityGuider:
         enabled: bool = True,
         audio_vae: Any = None,
         clip: Any = None,
+        aura_bloom_radius: float = 0.0,
+        aura_bloom_audio_reactive: bool = True,
+        aura_bloom_feather: float = 1.5,
+        aura_bloom_strength: float = 0.75,
+        prune_detached_ghosts: bool = False,
     ) -> Tuple[Any]:
         if audio_band not in AUDIO_BANDS:
             raise ValueError(f"Unsupported audio_band={audio_band!r}; expected one of {AUDIO_BANDS}")
@@ -1270,6 +1436,11 @@ class MAINodes_H3SelfGuidedAudioMaskedVelocityGuider:
             strength_end=float(strength_end),
             feather_floor=float(feather_floor),
             enabled=bool(enabled),
+            aura_bloom_radius=float(aura_bloom_radius),
+            aura_bloom_audio_reactive=bool(aura_bloom_audio_reactive),
+            aura_bloom_feather=float(aura_bloom_feather),
+            aura_bloom_strength=float(aura_bloom_strength),
+            prune_detached_ghosts=bool(prune_detached_ghosts),
         )
         return (guider,)
 
@@ -1291,6 +1462,7 @@ __all__ = [
     "MAINodes_H3SelfGuidedAudioMaskedVelocityGuider",
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",
+    "apply_aura_bloom_to_mask_3d",
     "compute_soft_knee_audio_envelope",
     "compute_standalone_concept_salience_from_qk",
     "decode_audio_latent_reflect",

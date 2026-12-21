@@ -795,3 +795,155 @@ def test_penguin_story_workflows_pretty_layout_registration_and_hygiene() -> Non
             gx <= nx1 and gy + 45 <= ny1 and nx2 <= gx + gw and ny2 <= gy + gh
             for gx, gy, gw, gh in (g["bounding"] for g in groups)
         ), f"Node {n['id']} ({n['title']}) is not cleanly contained inside any group box"
+
+
+# =============================================================================
+# 3. Schedule-Invariant Fork Resolution & Multi-Integrator (`heun_2nd_order` / `lcm_ancestral`)
+# =============================================================================
+
+def _shifted_sigmas(n_steps: int, shift: float) -> torch.Tensor:
+    t = torch.linspace(1.0, 0.0, steps=n_steps + 1, dtype=torch.float32)
+    if shift == 1.0:
+        return t
+    out = (shift * t) / (1.0 + (shift - 1.0) * t)
+    out[-1] = 0.0
+    return out
+
+
+def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> None:
+    """`sigma_auto` must select valid `[1, N-2]` fork steps across 4-step AnyFlow, 8-step Pika
+    (`shift=3.0`/`12.0`), 20-step Base H3, and 50-step cinema schedules, with safe `N <= 1` handling."""
+    schedules = [
+        ("anyflow_4", torch.tensor([1.0, 0.75, 0.50, 0.25, 0.0], dtype=torch.float32)),
+        ("pika_8_shift3", _shifted_sigmas(8, shift=3.0)),
+        ("pika_8_shift12", _shifted_sigmas(8, shift=12.0)),
+        ("base_h3_20_linear", _shifted_sigmas(20, shift=1.0)),
+        ("base_h3_20_shift12", _shifted_sigmas(20, shift=12.0)),
+        ("cinema_50_shift12", _shifted_sigmas(50, shift=12.0)),
+    ]
+    for name, sigs in schedules:
+        n_steps = int(sigs.shape[0]) - 1
+        eff, meta = lockstep.resolve_lockstep_fork_step(
+            sigs, fork_step=6, fork_schedule_mode="sigma_auto", fork_sigma=0.88, fork_fraction=0.25
+        )
+        assert 1 <= eff <= max(1, n_steps - 2), f"{name}: eff={eff} out of [1, {n_steps - 2}]"
+        assert meta["fork_schedule_mode"] == "sigma_auto"
+        assert meta["fork_step_effective"] == eff
+        assert meta["fork_step_requested"] == 6
+        assert meta["fork_sigma_effective"] <= 0.88 + 1e-6 or meta["fork_step_clamped"] is True
+        assert len(meta["schedule_sigmas_preview"]) >= 4
+        assert meta["schedule_sigmas_preview"][-1] == 0.0
+
+        # step_fraction also stays cleanly inside [1, N-2]
+        eff_frac, meta_frac = lockstep.resolve_lockstep_fork_step(
+            sigs, fork_step=6, fork_schedule_mode="step_fraction", fork_sigma=0.88, fork_fraction=0.25
+        )
+        assert 1 <= eff_frac <= max(1, n_steps - 2), f"{name}: frac eff={eff_frac}"
+        assert meta_frac["fork_schedule_mode"] == "step_fraction"
+
+    # 1-step and 0-step schedules must never divide-by-zero and must return 0 with clamped=True
+    for short_sigs in (torch.tensor([1.0, 0.0]), torch.tensor([0.0])):
+        eff_s, meta_s = lockstep.resolve_lockstep_fork_step(
+            short_sigs, fork_step=6, fork_schedule_mode="sigma_auto", fork_sigma=0.88, fork_fraction=0.25
+        )
+        assert eff_s == 0
+        assert meta_s["fork_step_clamped"] is True
+
+    # Verify INPUT_TYPES tail-append contract (required unchanged, 4 new optional keys strictly at end after cfg)
+    it = lockstep.MAINodes_H3LockstepVariationBatchSampler.INPUT_TYPES()
+    opt_keys = list(it["optional"].keys())
+    assert opt_keys[-5:] == [
+        "cfg",
+        "fork_schedule_mode",
+        "fork_sigma",
+        "fork_fraction",
+        "sampler_step_mode",
+    ]
+
+
+@pytest.mark.parametrize("n_steps", [4, 6])
+def test_step_index_auto_clamp_on_short_schedules_prevents_identical_copies(n_steps: int) -> None:
+    """Leaving `fork_step=6` on a 4-step or 6-step Turbo/Pika schedule MUST auto-clamp safely
+    (`fork_step_clamped=True`, `lockstep_steps >= 2`, `var0_diff > 0`) instead of returning 4 copies!"""
+    dm = _ContractMiniMaxH3Model(num_layers=2, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=404)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=2, lh=8, lw=12, aud_len=8, seed=404, prefer_comfy=False)
+    sigmas = _shifted_sigmas(n_steps, shift=3.0)
+    roi_mask = torch.zeros((8, 12), dtype=torch.float32)
+    roi_mask[2:6, 4:8] = 1.0
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    b_out, v1, _v2, _v3, _v4, tel_s = sampler.sample_batch(
+        model=mp,
+        positive_base=_make_cond(5, 32, seed=1),
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=77,
+        fork_step=6,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=_make_cond(6, 32, seed=2, scale=2.5),
+        fork_schedule_mode="step_index",
+    )
+    tel = json.loads(tel_s)
+    assert tel["fork_schedule_mode"] == "step_index"
+    assert tel["fork_step_requested"] == 6
+    assert tel["fork_step_effective"] == max(1, n_steps - 2)
+    assert tel["fork_step_clamped"] is True
+    assert tel["lockstep_steps"] >= 2
+    assert tel["variation_roi_mean_abs_diff"][0] > 1e-4
+    assert tel["outside_bg_max_abs_err"] == 0.0
+    assert tel["audio_max_abs_err"] == 0.0
+    assert tel["max_live_kv_blocks"] == 1
+    assert tel["blocks_restored"] is True
+    assert v1 is not b_out
+
+
+@pytest.mark.parametrize("sampler_step_mode", ["heun_2nd_order", "lcm_ancestral"])
+def test_heun_and_lcm_ancestral_end_to_end_nested_av_exact_locks(sampler_step_mode: str) -> None:
+    """Both `heun_2nd_order` and `lcm_ancestral` must run end-to-end on real `NestedTensor` AV latents
+    with `outside_bg_max_abs_err == 0.0`, `audio_max_abs_err == 0.0`, `max_live_kv_blocks == 1`,
+    and `blocks_restored == True`."""
+    dm = _ContractMiniMaxH3Model(num_layers=2, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=606)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=2, lh=8, lw=12, aud_len=8, seed=606, prefer_comfy=False)
+    sigmas = torch.tensor([1.0, 0.75, 0.50, 0.25, 0.0], dtype=torch.float32)  # 4-step AnyFlow schedule
+    roi_mask = torch.zeros((8, 12), dtype=torch.float32)
+    roi_mask[2:6, 4:8] = 1.0
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    b_out, v1, v2, _v3, _v4, tel_s = sampler.sample_batch(
+        model=mp,
+        positive_base=_make_cond(5, 32, seed=10),
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=909,
+        fork_step=6,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=_make_cond(6, 32, seed=20, scale=2.5),
+        positive_var_2=_make_cond(7, 32, seed=30, scale=2.5),
+        fork_schedule_mode="sigma_auto",
+        fork_sigma=0.88,
+        sampler_step_mode=sampler_step_mode,
+    )
+    tel = json.loads(tel_s)
+
+    assert tel["sampler_step_mode"] == sampler_step_mode
+    assert tel["fork_schedule_mode"] == "sigma_auto"
+    assert tel["fork_step_effective"] == 1
+    assert tel["fork_sigma_effective"] == pytest.approx(0.75, abs=1e-5)
+    assert tel["lockstep_steps"] == 3
+    assert tel["outside_bg_max_abs_err"] == 0.0
+    assert tel["audio_max_abs_err"] == 0.0
+    assert tel["max_live_kv_blocks"] == 1
+    assert tel["live_kv_blocks_after"] == 0
+    assert tel["blocks_restored"] is True
+    assert tel["variation_roi_mean_abs_diff"][0] > 1e-4
+    assert tel["variation_roi_mean_abs_diff"][1] > 1e-4
+    assert tel["schedule_sigmas_preview"] == [1.0, 0.75, 0.5, 0.25, 0.0]
+
+    for out in (b_out, v1, v2):
+        vid, aud = out["samples"].unbind()
+        assert torch.isfinite(vid).all()
+        assert torch.isfinite(aud).all()

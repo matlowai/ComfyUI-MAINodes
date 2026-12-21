@@ -61,6 +61,8 @@ DEFAULT_AUTO_MASK_BOX: str = "0.20,0.20,0.80,0.85"
 MLP_CHUNK_TOKENS: int = 8192
 SPARK_BLOCK_SIZE: int = 128
 SPARK_KEEP_FRAC: float = 0.25
+FORK_SCHEDULE_MODES: Tuple[str, ...] = ("step_index", "sigma_auto", "step_fraction")
+SAMPLER_STEP_MODES: Tuple[str, ...] = ("euler_flow_match", "heun_2nd_order", "lcm_ancestral")
 
 
 # =============================================================================
@@ -127,6 +129,124 @@ def _euler_step_latent(x: Any, denoised: Any, sigma_hat: torch.Tensor, dt: torch
     dt_d = dt.to(device=xf.device, dtype=torch.float32)
     vel = (xf - df) / sh.clamp(min=1e-8)
     return (xf + vel * dt_d).to(dtype=x.dtype)
+
+
+def _heun_step_latent(x: Any, v1: Any, v2: Any, dt: torch.Tensor) -> Any:
+    """Exact float32 2nd-order Heun corrector step: `x_next = x + 0.5 * (v1 + v2) * dt`."""
+    if _is_nested_container(x):
+        out_parts: List[torch.Tensor] = []
+        for xp, v1p, v2p in zip(x.unbind(), v1.unbind(), v2.unbind()):
+            xf = xp.to(dtype=torch.float32)
+            v_avg = 0.5 * (v1p.to(dtype=torch.float32) + v2p.to(dtype=torch.float32))
+            dt_d = dt.to(device=xf.device, dtype=torch.float32)
+            out_parts.append((xf + v_avg * dt_d).to(dtype=xp.dtype))
+        return _rebuild_nested(x, out_parts)
+    xf = x.to(dtype=torch.float32)
+    v_avg = 0.5 * (v1.to(dtype=torch.float32) + v2.to(dtype=torch.float32))
+    dt_d = dt.to(device=xf.device, dtype=torch.float32)
+    return (xf + v_avg * dt_d).to(dtype=x.dtype)
+
+
+def _lcm_ancestral_step_latent(x0_hat: Any, sigma_next_val: float, eps_step: Optional[Any]) -> Any:
+    """Flow-matching LCM/distilled ancestral step: `(1 - sigma_next) * x0_hat + sigma_next * eps_step`."""
+    s_next = float(sigma_next_val)
+    if s_next <= 0.0 or eps_step is None:
+        return x0_hat
+    one_minus_s = 1.0 - s_next
+    if _is_nested_container(x0_hat):
+        out_parts: List[torch.Tensor] = []
+        for x0p, ep in zip(x0_hat.unbind(), eps_step.unbind()):
+            x0f = x0p.to(dtype=torch.float32)
+            ef = ep.to(device=x0f.device, dtype=torch.float32)
+            out_parts.append((one_minus_s * x0f + s_next * ef).to(dtype=x0p.dtype))
+        return _rebuild_nested(x0_hat, out_parts)
+    x0f = x0_hat.to(dtype=torch.float32)
+    ef = eps_step.to(device=x0f.device, dtype=torch.float32)
+    return (one_minus_s * x0f + s_next * ef).to(dtype=x0_hat.dtype)
+
+
+def resolve_lockstep_fork_step(
+    sigmas: Any,
+    fork_step: int = 6,
+    fork_schedule_mode: str = "step_index",
+    fork_sigma: float = 0.88,
+    fork_fraction: float = 0.25,
+    *,
+    has_variations: bool = True,
+) -> Tuple[int, Dict[str, Any]]:
+    """Resolve effective prefix-fork step across low-step (4-8), high-step (20-50), and shifted sigma schedules.
+
+    Returns `(fork_step_effective, meta)` where `meta` contains telemetry fields:
+    `fork_schedule_mode`, `fork_step_requested`, `fork_step_effective`, `fork_sigma_effective`,
+    `fork_step_clamped`, and `schedule_sigmas_preview`.
+    """
+    mode = str(fork_schedule_mode or "step_index").strip().lower()
+    if mode not in FORK_SCHEDULE_MODES:
+        raise ValueError(f"Unsupported fork_schedule_mode {fork_schedule_mode!r}; expected one of {FORK_SCHEDULE_MODES}")
+
+    sigmas_f32 = (
+        sigmas.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+        if torch.is_tensor(sigmas)
+        else torch.as_tensor(sigmas, dtype=torch.float32).reshape(-1)
+    )
+    n_sig = int(sigmas_f32.shape[0])
+    total_steps = max(0, n_sig - 1)
+    req_fork = int(fork_step)
+
+    if n_sig <= 10:
+        sigmas_preview = [round(float(s), 4) for s in sigmas_f32.tolist()]
+    else:
+        sigmas_preview = [round(float(s), 4) for s in sigmas_f32[:5].tolist()] + [
+            round(float(s), 4) for s in sigmas_f32[-3:].tolist()
+        ]
+
+    if total_steps <= 1:
+        eff_fork = 0
+        clamped = True
+    else:
+        lo = 1
+        hi = max(1, total_steps - 2)
+        if mode == "sigma_auto":
+            target_sigma = float(fork_sigma)
+            found: Optional[int] = None
+            for i in range(lo, hi + 1):
+                if float(sigmas_f32[i].item()) <= target_sigma:
+                    found = i
+                    break
+            if found is not None:
+                eff_fork = found
+                clamped = float(sigmas_f32[0].item()) <= target_sigma
+            else:
+                eff_fork = hi
+                clamped = True
+        elif mode == "step_fraction":
+            raw_idx = int(round(float(total_steps) * float(fork_fraction)))
+            eff_fork = max(lo, min(hi, raw_idx))
+            clamped = eff_fork != raw_idx
+        else:  # "step_index"
+            if req_fork < 0:
+                eff_fork = 0
+                clamped = True
+            elif has_variations and req_fork >= (total_steps - 1):
+                eff_fork = hi
+                clamped = True
+            elif req_fork > total_steps:
+                eff_fork = total_steps
+                clamped = True
+            else:
+                eff_fork = req_fork
+                clamped = False
+
+    eff_sigma = float(sigmas_f32[eff_fork].item()) if (0 <= eff_fork < n_sig) else 0.0
+    meta: Dict[str, Any] = {
+        "fork_schedule_mode": mode,
+        "fork_step_requested": req_fork,
+        "fork_step_effective": int(eff_fork),
+        "fork_sigma_effective": round(eff_sigma, 6),
+        "fork_step_clamped": bool(clamped),
+        "schedule_sigmas_preview": sigmas_preview,
+    }
+    return int(eff_fork), meta
 
 
 def _generate_deterministic_noise(latent_samples: Any, seed: int) -> Any:
@@ -1300,6 +1420,10 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 "positive_var_4": ("CONDITIONING", {"tooltip": "Optional direct Variation 4 prompt."}),
                 "negative": ("CONDITIONING", {"tooltip": "Optional negative conditioning (used when cfg > 1.0)."}),
                 "cfg": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 20.0, "step": 0.5, "tooltip": "CFG scale (1.0 = native MiniMax-H3 single-branch; >1.0 with negative enables CFG)."}),
+                "fork_schedule_mode": (["step_index", "sigma_auto", "step_fraction"], {"default": "step_index", "tooltip": "How to pick the prefix-fork step: step_index (explicit fork_step, auto-clamped safely on short schedules), sigma_auto (pick first step crossing fork_sigma — schedule-invariant across 4-step AnyFlow, 8-step Pika, 20-step Base H3, shifted sigmas), or step_fraction."}),
+                "fork_sigma": ("FLOAT", {"default": 0.88, "min": 0.05, "max": 0.999, "step": 0.01, "tooltip": "Target noise sigma for fork_schedule_mode='sigma_auto' (0.88 lands ~step 2 on 8-step Pika and ~step 5-6 on 20-step Base H3)."}),
+                "fork_fraction": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 0.85, "step": 0.05, "tooltip": "Fraction of total steps run as shared Base prefix for fork_schedule_mode='step_fraction'."}),
+                "sampler_step_mode": (["euler_flow_match", "heun_2nd_order", "lcm_ancestral"], {"default": "euler_flow_match", "tooltip": "Flow-matching / low-step ODE step integrator: euler_flow_match (default), heun_2nd_order (2nd-order predictor-corrector for low-step schedules), or lcm_ancestral (x0-re-noising for LCM/distilled schedules)."}),
             },
         }
 
@@ -1333,6 +1457,10 @@ class MAINodes_H3LockstepVariationBatchSampler:
         positive_var_4: Any = None,
         negative: Any = None,
         cfg: float = 1.0,
+        fork_schedule_mode: str = "step_index",
+        fork_sigma: float = 0.88,
+        fork_fraction: float = 0.25,
+        sampler_step_mode: str = "euler_flow_match",
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], str]:
         t_start = time.perf_counter()
 
@@ -1393,10 +1521,21 @@ class MAINodes_H3LockstepVariationBatchSampler:
         if hasattr(inner_model, "latent_shapes"):
             inner_model.latent_shapes = latent_shapes
 
+        step_mode = str(sampler_step_mode or "euler_flow_match").strip().lower()
+        if step_mode not in SAMPLER_STEP_MODES:
+            raise ValueError(f"Unsupported sampler_step_mode {sampler_step_mode!r}; expected one of {SAMPLER_STEP_MODES}")
+
         noise_cpu = _generate_deterministic_noise(raw_samples, seed=int(seed))
         sigmas_f32 = sigmas.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
         total_steps = max(0, int(sigmas_f32.shape[0]) - 1)
-        eff_fork = max(0, min(int(fork_step), total_steps))
+        eff_fork, fork_meta = resolve_lockstep_fork_step(
+            sigmas_f32,
+            fork_step=int(fork_step),
+            fork_schedule_mode=str(fork_schedule_mode),
+            fork_sigma=float(fork_sigma),
+            fork_fraction=float(fork_fraction),
+            has_variations=(n_vars > 0),
+        )
         eff_stride = max(1, int(step_stride))
 
         x_init_lat = _latent_to_device_dtype(raw_samples, load_device, torch.float32)
@@ -1501,11 +1640,32 @@ class MAINodes_H3LockstepVariationBatchSampler:
         strided_skip_steps = 0
         prefork_steps = 0
 
+        def _reconstruct_strided_vars(v_b: Any) -> List[Any]:
+            vb_vid, vb_aud, _ = _split_av_parts(v_b)
+            out_v: List[Any] = []
+            for vi in range(n_vars):
+                d_cached = last_delta_vids[vi]
+                assert d_cached is not None
+                m = roi_masks_5d[vi].to(device=vb_vid.device, dtype=vb_vid.dtype)
+                v_eff_vid = torch.where(
+                    m == 0.0,
+                    vb_vid,
+                    vb_vid + (float(var_specs[vi]["strength"]) * m) * d_cached.to(device=vb_vid.device, dtype=vb_vid.dtype),
+                )
+                if vb_aud is not None and _is_nested_container(v_b):
+                    out_v.append(_rebuild_nested(v_b, [v_eff_vid, vb_aud.clone()]))
+                elif vb_aud is not None:
+                    out_v.append([v_eff_vid, vb_aud.clone()])
+                else:
+                    out_v.append(v_eff_vid)
+            return out_v
+
         for step in range(total_steps):
             sigma_hat = sigmas_f32[step]
             sigma_next = sigmas_f32[step + 1]
             dt = sigma_next - sigma_hat
             sigma_val = float(sigma_hat.item())
+            sigma_next_val = float(sigma_next.item())
             if sigma_val <= 0.0:
                 continue
 
@@ -1516,7 +1676,26 @@ class MAINodes_H3LockstepVariationBatchSampler:
                     v_neg = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_neg, payload_neg, base_topts)
                     v_base = _cfg_combine_latent(v_neg, v_base, float(cfg))
                 x0_base = _velocity_to_denoised(x_base, v_base, sigma_val)
-                x_base = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
+                if step_mode == "heun_2nd_order" and sigma_next_val > 0.0:
+                    x_base_pred = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
+                    v_base_2 = _eval_base_single_step(model, dm, x_base_pred, sigma_next_val, ctx_base, payload_base, base_topts)
+                    if use_cfg and ctx_neg is not None and payload_neg is not None:
+                        v_neg_2 = _eval_base_single_step(model, dm, x_base_pred, sigma_next_val, ctx_neg, payload_neg, base_topts)
+                        v_base_2 = _cfg_combine_latent(v_neg_2, v_base_2, float(cfg))
+                    x_base = _heun_step_latent(x_base, v_base, v_base_2, dt)
+                elif step_mode == "lcm_ancestral":
+                    eps_step = (
+                        _latent_to_device_dtype(
+                            _generate_deterministic_noise(raw_samples, seed=(int(seed) + 1000003 * (step + 1)) & 0xFFFFFFFFFFFFFFFF),
+                            load_device,
+                            torch.float32,
+                        )
+                        if sigma_next_val > 0.0
+                        else None
+                    )
+                    x_base = _lcm_ancestral_step_latent(x0_base, sigma_next_val, eps_step)
+                else:
+                    x_base = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
                 prefork_steps += 1
                 continue
 
@@ -1570,31 +1749,75 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 if use_cfg and ctx_neg is not None and payload_neg is not None:
                     v_neg = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_neg, payload_neg, base_topts)
                     v_base = _cfg_combine_latent(v_neg, v_base, float(cfg))
-                vb_vid, vb_aud, _ = _split_av_parts(v_base)
-                v_vars_eff = []
-                for vi in range(n_vars):
-                    d_cached = last_delta_vids[vi]
-                    assert d_cached is not None
-                    m = roi_masks_5d[vi].to(device=vb_vid.device, dtype=vb_vid.dtype)
-                    v_eff_vid = torch.where(
-                        m == 0.0,
-                        vb_vid,
-                        vb_vid + (float(var_specs[vi]["strength"]) * m) * d_cached.to(device=vb_vid.device, dtype=vb_vid.dtype),
-                    )
-                    if vb_aud is not None and _is_nested_container(v_base):
-                        v_vars_eff.append(_rebuild_nested(v_base, [v_eff_vid, vb_aud.clone()]))
-                    elif vb_aud is not None:
-                        v_vars_eff.append([v_eff_vid, vb_aud.clone()])
-                    else:
-                        v_vars_eff.append(v_eff_vid)
+                v_vars_eff = _reconstruct_strided_vars(v_base)
                 strided_skip_steps += 1
 
-            # Advance Base + all K variations with exact float32 Euler updates
+            # Advance Base + all K variations with the selected flow-matching step integrator
             x0_base = _velocity_to_denoised(x_base, v_base, sigma_val)
-            x_base = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
-            for vi in range(n_vars):
-                x0_v = _velocity_to_denoised(x_vars[vi], v_vars_eff[vi], sigma_val)
-                x_vars[vi] = _euler_step_latent(x_vars[vi], x0_v, sigma_hat, dt)
+            if step_mode == "heun_2nd_order" and sigma_next_val > 0.0:
+                x_base_pred = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
+                x_vars_pred = [
+                    _euler_step_latent(x_vars[vi], _velocity_to_denoised(x_vars[vi], v_vars_eff[vi], sigma_val), sigma_hat, dt)
+                    for vi in range(n_vars)
+                ]
+                if should_compute_lockstep:
+                    v_base_2, v_vars_raw_2 = run_h3_lockstep_single_step(
+                        dm,
+                        engine,
+                        x_base=x_base_pred,
+                        x_vars=x_vars_pred,
+                        sigma_val=sigma_next_val,
+                        ctx_base=ctx_base,
+                        payload_base=payload_base,
+                        ctx_vars=ctx_vars,
+                        payload_vars=payload_vars,
+                        halo_vid_idx_list=halo_vid_idx_list,
+                        halo_active_frac=max_halo_frac,
+                        transformer_options=base_topts,
+                    )
+                    if use_cfg and ctx_neg is not None and payload_neg is not None:
+                        v_neg_2 = _eval_base_single_step(model, dm, x_base_pred, sigma_next_val, ctx_neg, payload_neg, base_topts)
+                        v_base_2 = _cfg_combine_latent(v_neg_2, v_base_2, float(cfg))
+                        v_vars_raw_2 = [_cfg_combine_latent(v_neg_2, vv, float(cfg)) for vv in v_vars_raw_2]
+                    v_vars_eff_2: List[Any] = []
+                    for vi in range(n_vars):
+                        v_eff_2, _ = _apply_variation_velocity_lock(
+                            v_base_2,
+                            v_vars_raw_2[vi],
+                            roi_masks_5d[vi],
+                            strength=float(var_specs[vi]["strength"]),
+                            lock_audio_to_base=bool(lock_audio_to_base),
+                        )
+                        v_vars_eff_2.append(v_eff_2)
+                else:
+                    v_base_2 = _eval_base_single_step(model, dm, x_base_pred, sigma_next_val, ctx_base, payload_base, base_topts)
+                    if use_cfg and ctx_neg is not None and payload_neg is not None:
+                        v_neg_2 = _eval_base_single_step(model, dm, x_base_pred, sigma_next_val, ctx_neg, payload_neg, base_topts)
+                        v_base_2 = _cfg_combine_latent(v_neg_2, v_base_2, float(cfg))
+                    v_vars_eff_2 = _reconstruct_strided_vars(v_base_2)
+                x_base = _heun_step_latent(x_base, v_base, v_base_2, dt)
+                for vi in range(n_vars):
+                    x_vars[vi] = _heun_step_latent(x_vars[vi], v_vars_eff[vi], v_vars_eff_2[vi], dt)
+            elif step_mode == "lcm_ancestral":
+                # Share one deterministic eps_step across Base and all K variations -> exact 0.0 outside-ROI & audio lock!
+                eps_step = (
+                    _latent_to_device_dtype(
+                        _generate_deterministic_noise(raw_samples, seed=(int(seed) + 1000003 * (step + 1)) & 0xFFFFFFFFFFFFFFFF),
+                        load_device,
+                        torch.float32,
+                    )
+                    if sigma_next_val > 0.0
+                    else None
+                )
+                x_base = _lcm_ancestral_step_latent(x0_base, sigma_next_val, eps_step)
+                for vi in range(n_vars):
+                    x0_v = _velocity_to_denoised(x_vars[vi], v_vars_eff[vi], sigma_val)
+                    x_vars[vi] = _lcm_ancestral_step_latent(x0_v, sigma_next_val, eps_step)
+            else:
+                x_base = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
+                for vi in range(n_vars):
+                    x0_v = _velocity_to_denoised(x_vars[vi], v_vars_eff[vi], sigma_val)
+                    x_vars[vi] = _euler_step_latent(x_vars[vi], x0_v, sigma_hat, dt)
 
         # If fork_step >= total_steps (no post-fork steps ran), materialize x_vars as exact copies of x_base
         if n_vars > 0 and not x_vars:
@@ -1663,6 +1886,13 @@ class MAINodes_H3LockstepVariationBatchSampler:
             "variation_labels": [s["label"] for s in var_specs],
             "total_steps": total_steps,
             "fork_step": eff_fork,
+            "fork_schedule_mode": fork_meta["fork_schedule_mode"],
+            "fork_step_requested": fork_meta["fork_step_requested"],
+            "fork_step_effective": fork_meta["fork_step_effective"],
+            "fork_sigma_effective": fork_meta["fork_sigma_effective"],
+            "fork_step_clamped": fork_meta["fork_step_clamped"],
+            "sampler_step_mode": step_mode,
+            "schedule_sigmas_preview": fork_meta["schedule_sigmas_preview"],
             "step_stride": eff_stride,
             "prefork_steps": prefork_steps,
             "lockstep_steps": lockstep_steps,
@@ -1720,13 +1950,16 @@ NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
 __all__ = [
     "CATEGORY_LOCKSTEP",
     "DEFAULT_AUTO_MASK_BOX",
+    "FORK_SCHEDULE_MODES",
     "H3LockstepBlockEngine",
     "MAINodes_H3LockstepVariationBatchSampler",
     "MAINodes_H3VariationPromptStack",
     "MAX_VARIATIONS",
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",
+    "SAMPLER_STEP_MODES",
     "VARIATION_STACK_SOCKET",
     "parse_auto_mask_box",
+    "resolve_lockstep_fork_step",
     "run_h3_lockstep_single_step",
 ]
