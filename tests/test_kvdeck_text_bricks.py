@@ -1999,7 +1999,8 @@ def test_surgical_retake_node_room_kv_blend_and_lowvram_kijai_handoff():
     assert "room_kv=on(reused 8blk" in report
     assert preview_img.shape[0] == 1 and preview_img.shape[-1] == 3
 
-    v_mask, a_mask = masked_lat["noise_mask"]
+    nm = masked_lat["noise_mask"]
+    v_mask, a_mask = nm.unbind() if (hasattr(nm, "unbind") and callable(nm.unbind)) else nm
     assert v_mask.shape == (1, 1, lt, lh, lw)
     assert a_mask.shape == (1, 1, 1, 235)
     assert float(v_mask[:, :, :17].max().item()) == 0.0

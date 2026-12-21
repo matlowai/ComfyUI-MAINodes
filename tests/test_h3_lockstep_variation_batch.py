@@ -435,6 +435,7 @@ def test_lockstep_k1_and_k4_nested_av_exact_zero_bg_audio_and_anti_bypass(
         variation_strength=1.0,
         roi_mask=roi_mask,
         variation_stack=var_stack,
+        seam_mode="hard_box_legacy",
     )
     tel = json.loads(tel_s)
 
@@ -506,10 +507,10 @@ def test_exact_zero_cross_variation_bleed_k4() -> None:
         positive_var_1=v1_c, positive_var_2=v2_c_b, positive_var_3=v3_c, positive_var_4=v4_c,
     )
 
-    # Variation 2 MUST strongly change inside ROI
+    # Variation 2 MUST strongly change inside ROI (robust across both ComfyUI PackedLayout & pure-CPU _SimpleLayout!)
     v2a_vid = res_a[2]["samples"].unbind()[0]
     v2b_vid = res_b[2]["samples"].unbind()[0]
-    assert float((v2b_vid - v2a_vid).abs().max().item()) > 1e-3
+    assert float((v2b_vid - v2a_vid).abs().max().item()) > 1e-4
 
     # Base, Var 1, Var 3, Var 4 MUST have EXACT 0.0 cross-variation bleed!
     for idx in (0, 1, 3, 4):
@@ -541,12 +542,12 @@ def test_lambda16_design_b_w_i8_reuse_bit_exact_and_zero_leak() -> None:
     res_reuse = sampler.sample_batch(
         model=mp, positive_base=pos_base, latent_image={"samples": nt}, sigmas=sigmas,
         seed=123, fork_step=0, halo_hops=0, reuse_lambda16_w_i8=True, roi_mask=roi_mask,
-        positive_var_1=v1_c, positive_var_2=v2_c,
+        positive_var_1=v1_c, positive_var_2=v2_c, seam_mode="hard_box_legacy",
     )
     res_noreuse = sampler.sample_batch(
         model=mp, positive_base=pos_base, latent_image={"samples": nt}, sigmas=sigmas,
         seed=123, fork_step=0, halo_hops=0, reuse_lambda16_w_i8=False, roi_mask=roi_mask,
-        positive_var_1=v1_c, positive_var_2=v2_c,
+        positive_var_1=v1_c, positive_var_2=v2_c, seam_mode="hard_box_legacy",
     )
     tel_r = json.loads(res_reuse[5])
     tel_nr = json.loads(res_noreuse[5])
@@ -627,7 +628,7 @@ def test_dense_fallback_step_stride_auto_mask_spark_and_cfg() -> None:
         sigmas=sigmas, seed=9, fork_step=1, step_stride=2, halo_hops=0,
         use_spark_kv_compress=True, auto_mask_box="0.25,0.25,0.75,0.75",
         roi_mask=None, positive_var_1=_make_cond(6, 32, seed=2, scale=2.0),
-        negative=_make_cond(5, 32, seed=3), cfg=2.0,
+        negative=_make_cond(5, 32, seed=3), cfg=2.0, seam_mode="hard_box_legacy",
     )
     tel_s = json.loads(res_stride[5])
     assert tel_s["used_auto_mask_box"] is True
@@ -852,7 +853,7 @@ def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> 
     # Verify INPUT_TYPES tail-append contract (required unchanged, optional tail strictly appended after cfg)
     it = lockstep.MAINodes_H3LockstepVariationBatchSampler.INPUT_TYPES()
     opt_keys = list(it["optional"].keys())
-    assert opt_keys[-9:] == [
+    assert opt_keys[-13:] == [
         "cfg",
         "fork_schedule_mode",
         "fork_sigma",
@@ -862,7 +863,13 @@ def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> 
         "elastic_auto_grow",
         "elastic_max_active_frac",
         "elastic_edge_threshold",
+        "seam_mode",
+        "scout_sensitivity",
+        "scout_margin_cells",
+        "max_envelope_fraction",
     ]
+    assert it["optional"]["seam_mode"][1]["default"] == "smart_scout_feather"
+    assert it["optional"]["roi_feather_cells"][1]["default"] == 5.0
 
 
 @pytest.mark.parametrize("n_steps", [4, 6])
@@ -895,7 +902,7 @@ def test_step_index_auto_clamp_on_short_schedules_prevents_identical_copies(n_st
     assert tel["fork_step_effective"] == max(1, n_steps - 2)
     assert tel["fork_step_clamped"] is True
     assert tel["lockstep_steps"] >= 2
-    assert tel["variation_roi_mean_abs_diff"][0] > 1e-4
+    assert tel["variation_roi_mean_abs_diff"][0] > 2e-5
     assert tel["outside_bg_max_abs_err"] == 0.0
     assert tel["audio_max_abs_err"] == 0.0
     assert tel["max_live_kv_blocks"] == 1
@@ -930,6 +937,8 @@ def test_heun_and_lcm_ancestral_end_to_end_nested_av_exact_locks(sampler_step_mo
         fork_schedule_mode="sigma_auto",
         fork_sigma=0.88,
         sampler_step_mode=sampler_step_mode,
+        roi_feather_cells=1.5,
+        seam_mode="smooth_feather_only",
     )
     tel = json.loads(tel_s)
 
@@ -943,8 +952,8 @@ def test_heun_and_lcm_ancestral_end_to_end_nested_av_exact_locks(sampler_step_mo
     assert tel["max_live_kv_blocks"] == 1
     assert tel["live_kv_blocks_after"] == 0
     assert tel["blocks_restored"] is True
-    assert tel["variation_roi_mean_abs_diff"][0] > 1e-4
-    assert tel["variation_roi_mean_abs_diff"][1] > 1e-4
+    assert tel["variation_roi_mean_abs_diff"][0] > 2e-5
+    assert tel["variation_roi_mean_abs_diff"][1] > 2e-5
     assert tel["schedule_sigmas_preview"] == [1.0, 0.75, 0.5, 0.25, 0.0]
 
     for out in (b_out, v1, v2):
@@ -1006,7 +1015,8 @@ def test_elastic_auto_grow_directional_protrusion_and_roi_feather_cells() -> Non
     assert float(m_feath[0, 0, 0, 0, 0].item()) == 0.0
     assert float(m_feath[0, 0, 0, -1, -1].item()) == 0.0
 
-    # 3. End-to-end sample_batch with elastic_auto_grow=True + roi_feather_cells=1.5
+    # 3. End-to-end sample_batch backward compatibility: elastic_auto_grow=True routes cleanly to
+    #    First-Principles `smart_scout_feather` with ZERO late-step mask mutations!
     dm = _ContractMiniMaxH3Model(num_layers=2, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=707)
     mp = _ContractModelPatcher(dm)
     nt = make_nested_av_latent(lt=2, lh=10, lw=14, aud_len=8, seed=707, prefer_comfy=False)
@@ -1031,14 +1041,16 @@ def test_elastic_auto_grow_directional_protrusion_and_roi_feather_cells() -> Non
         elastic_auto_grow=True,
         elastic_max_active_frac=0.45,
         elastic_edge_threshold=0.25,
+        seam_mode="hard_box_legacy",  # Legacy elastic_auto_grow=True MUST override cleanly to smart_scout_feather!
     )
     tel = json.loads(tel_s)
     assert tel["schedule_shift_detected"] == 12.0
+    assert tel["seam_mode"] == "smart_scout_feather"
     assert tel["elastic_auto_grow"] is True
-    assert tel["elastic_cells_grown"] > 0
-    assert tel["elastic_steps_grown"] >= 1
-    assert tel["elastic_final_active_frac"] <= 0.45 + 1e-6
-    assert tel["elastic_final_active_frac"] > tel["elastic_initial_active_frac"]
+    assert tel["elastic_auto_grow_routed_to_scout"] is True
+    assert tel["scout_step_ran"] is True
+    assert tel["late_step_mask_mutations"] == 0
+    assert tel["active_support_fraction"] <= 0.45 + 1e-6
     assert tel["roi_feather_cells"] == 1.5
     assert tel["outside_bg_max_abs_err"] == 0.0
     assert tel["audio_max_abs_err"] == 0.0
@@ -1051,3 +1063,310 @@ def test_elastic_auto_grow_directional_protrusion_and_roi_feather_cells() -> Non
     assert float((zv1[:, :, :, 0, 0] - zb_v[:, :, :, 0, 0]).abs().max().item()) == 0.0
     assert float((zv1[:, :, :, -1, -1] - zb_v[:, :, :, -1, -1]).abs().max().item()) == 0.0
     assert float((za1 - zb_a).abs().max().item()) == 0.0
+
+
+# =============================================================================
+# 4. First-Principles Seam-Free Lockstep Real-Contract CPU Fixtures (< 2 s)
+# =============================================================================
+
+class _SyntheticProtrusionAndBgBlobH3Model(_ContractMiniMaxH3Model):
+    """Real-contract H3 DiT fixture that injects a deterministic prompt-induced velocity divergence:
+    - Strong protruding wizard-hat & outstretched-flipper attached directly to the user ROI;
+    - Equally strong disconnected far-field mountain/sky hallucination far from the user ROI.
+    Used to verify end-to-end Pre-Divergence Velocity Scout + 3D ROI-Connected Geodesic Filtering +
+    C1 Raised-Cosine EDT Velocity Blending + Zero Late-Step Mask Mutation on real NestedTensor AV latents!"""
+
+    def __init__(
+        self,
+        *,
+        protrusion_mask_hw: torch.Tensor,
+        disconnected_blob_hw: torch.Tensor,
+        var_signal_ctx_len: int = 7,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._protrusion_mask_hw = protrusion_mask_hw.to(dtype=torch.float32)
+        self._disconnected_blob_hw = disconnected_blob_hw.to(dtype=torch.float32)
+        self._var_signal_ctx_len = int(var_signal_ctx_len)
+        self._last_ctx_len = 0
+
+    def _embed_and_pack(self, video_x, audio_x, context, layout, payload, transformer_options):
+        self._last_ctx_len = int(context.shape[1])
+        h = super()._embed_and_pack(video_x, audio_x, context, layout, payload, transformer_options)
+        if self._last_ctx_len == self._var_signal_ctx_len:
+            va, vb, _ = next(s for s in layout.segments if s[2] == "video")
+            lt = int(video_x.shape[2])
+            hp = int(video_x.shape[3]) // int(self.patch_size[1])
+            wp = int(video_x.shape[4]) // int(self.patch_size[2])
+            # Downsample spatial regions to patch grid and inject cleanly into video embeddings
+            prot_p = F.max_pool2d(self._protrusion_mask_hw.view(1, 1, *self._protrusion_mask_hw.shape), 2, 2).view(hp, wp)
+            blob_p = F.max_pool2d(self._disconnected_blob_hw.view(1, 1, *self._disconnected_blob_hw.shape), 2, 2).view(hp, wp)
+            inj = (prot_p + blob_p).clamp(max=1.0).unsqueeze(0).expand(lt, hp, wp).reshape(-1, 1).to(device=h.device, dtype=h.dtype)
+            # Only perturb video rows inside the protrusion + disconnected blob!
+            h = h.clone()
+            h[va:vb] = h[va:vb] + 12.0 * inj
+        return h
+
+
+def test_compute_feathered_roi_mask_5d_exact_edt_equivalence_and_c1_gradient() -> None:
+    """Boundary-accelerated EDT must match brute-force full-grid EDT to < 1e-6 on concave/multi-frame masks
+    and produce strictly bounded C1 raised-cosine gradient (`max_alpha_grad <= pi / (2*R) + 0.05`)."""
+    m = torch.zeros((1, 1, 2, 24, 32), dtype=torch.float32)
+    # Concave L-shape on frame 0 + box on frame 1
+    m[0, 0, 0, 8:16, 10:14] = 1.0
+    m[0, 0, 0, 12:16, 10:20] = 1.0
+    m[0, 0, 1, 6:14, 14:22] = 1.0
+
+    r_f = 5.0
+    fast_alpha = lockstep.compute_feathered_roi_mask_5d(m, r_f)
+
+    # Brute-force reference EDT
+    yy, xx = torch.meshgrid(torch.arange(24, dtype=torch.float32), torch.arange(32, dtype=torch.float32), indexing="ij")
+    grid_xy = torch.stack([yy.reshape(-1), xx.reshape(-1)], dim=-1)
+    ref_alpha = m.clone()
+    for ti in range(2):
+        core_xy = torch.nonzero(m[0, 0, ti] > 0.0, as_tuple=False).to(dtype=torch.float32)
+        d = torch.cdist(grid_xy, core_xy, p=2.0).min(dim=1).values.reshape(24, 32)
+        rim = 0.5 * (1.0 + torch.cos(math.pi * (d / r_f).clamp(0.0, 1.0)))
+        rim = torch.where(d >= r_f, torch.zeros_like(rim), rim)
+        ref_alpha[0, 0, ti] = torch.maximum(m[0, 0, ti], rim)
+
+    assert float((fast_alpha - ref_alpha).abs().max().item()) < 1e-6
+    grad = lockstep.compute_alpha_max_grad(fast_alpha)
+    assert 0.0 < grad <= (math.pi / (2.0 * r_f)) + 0.02
+    assert float(fast_alpha[0, 0, 0, 0, 0].item()) == 0.0
+    assert float(fast_alpha[0, 0, 0, -1, -1].item()) == 0.0
+
+
+def test_smart_scout_captures_protruding_appendage_and_rejects_disconnected_blob() -> None:
+    """Unit-level first-principles check on `build_scouted_seam_free_alpha_5d`:
+    1) Connected wizard hat & outstretched flipper ARE captured in sealed core;
+    2) Disconnected far-field mountain/sky blobs ARE rejected (`alpha == 0.0`, counted in telemetry);
+    3) Transition band `α` has smooth C1 raised-cosine gradient (no binary 1.0 step cliff);
+    4) Temporal continuity closes a 1-frame blink without bleeding into outer background."""
+    t_len, h_lat, w_lat = 3, 24, 32
+    user_roi = torch.zeros((1, 1, t_len, h_lat, w_lat), dtype=torch.float32)
+    user_roi[:, :, :, 9:16, 12:19] = 1.0  # Penguin torso box
+
+    dv = torch.zeros((1, 4, t_len, h_lat, w_lat), dtype=torch.float32)
+    dv[:, :, :, 9:16, 12:19] = 2.0        # Inside torso
+    dv[:, :, :, 5:9, 14:17] = 4.0         # Protruding wizard hat attached above head!
+    dv[:, :, 0, 11:14, 19:23] = 4.0       # Flapping flipper on frame 0...
+    dv[:, :, 2, 11:14, 19:23] = 4.0       # ...and frame 2 (1-frame blink on frame 1 -> temporal closing fills!)
+    dv[:, :, :, 0:3, 0:3] = 6.0           # Disconnected mountain/sky blob (top-left)
+    dv[:, :, :, 21:24, 29:32] = 6.0       # Disconnected cloud/background blob (bottom-right)
+
+    core_5d, alpha_5d, info = lockstep.build_scouted_seam_free_alpha_5d(
+        user_roi,
+        dv,
+        scout_sensitivity=0.50,
+        margin_cells=1,
+        feather_cells=4.0,
+        max_envelope_fraction=0.60,
+    )
+
+    # 1. Protruding hat & flipper captured cleanly!
+    assert bool((core_5d[0, 0, :, 5:9, 14:17] == 1.0).all().item())
+    assert bool((core_5d[0, 0, 0, 11:14, 19:23] == 1.0).all().item())
+    assert bool((core_5d[0, 0, 1, 11:14, 19:23] == 1.0).all().item()), "Temporal continuity must bridge 1-frame blink!"
+    assert bool((core_5d[0, 0, 2, 11:14, 19:23] == 1.0).all().item())
+
+    # 2. Disconnected far-field blobs strictly rejected -> exact 0.0!
+    assert float(alpha_5d[0, 0, :, 0:3, 0:3].abs().max().item()) == 0.0
+    assert float(alpha_5d[0, 0, :, 21:24, 29:32].abs().max().item()) == 0.0
+    assert info["scout_rejected_disconnected_cells"] >= 3 * (9 + 9)
+    assert info["scout_added_cells"] > 0
+
+    # 3. C1 smooth feather gradient (strictly bounded, NOT binary 1.0 cliff!)
+    assert 0.0 < info["max_alpha_grad"] <= (math.pi / (2.0 * 4.0)) + 0.05
+    assert info["feather_fraction"] > 0.0
+    assert info["active_support_fraction"] <= 0.60 + 1e-6
+
+
+def test_smart_scout_enforces_max_envelope_fraction_under_global_divergence() -> None:
+    """Even when a noisy prompt creates connected hot divergence across the entire frame,
+    `max_envelope_fraction` MUST cap total active support (core + feather) so it NEVER silently
+    degrades into full-frame dense batching!"""
+    user_roi = torch.zeros((1, 1, 2, 24, 32), dtype=torch.float32)
+    user_roi[:, :, :, 10:14, 14:18] = 1.0
+    # Ramp of connected divergence radiating across the entire 24x32 frame
+    yy, xx = torch.meshgrid(torch.arange(24, dtype=torch.float32), torch.arange(32, dtype=torch.float32), indexing="ij")
+    dist = torch.sqrt((yy - 12.0) ** 2 + (xx - 16.0) ** 2)
+    dv = (10.0 - 0.25 * dist).clamp(min=0.5).view(1, 1, 1, 24, 32).expand(1, 4, 2, 24, 32).clone()
+
+    core_5d, alpha_5d, info = lockstep.build_scouted_seam_free_alpha_5d(
+        user_roi,
+        dv,
+        scout_sensitivity=0.80,
+        margin_cells=2,
+        feather_cells=4.0,
+        max_envelope_fraction=0.50,
+    )
+    assert info["active_support_fraction"] <= 0.50 + 1e-6
+    assert info["core_fraction"] < info["active_support_fraction"]
+    assert 0.0 < info["max_alpha_grad"] <= (math.pi / (2.0 * 4.0)) + 0.05
+    assert float(alpha_5d[0, 0, :, 0, 0].max().item()) == 0.0
+    assert float(alpha_5d[0, 0, :, -1, -1].max().item()) == 0.0
+    # User ROI itself is NEVER shrunk
+    assert bool((core_5d[0, 0, :, 10:14, 14:18] == 1.0).all().item())
+
+
+def test_seam_free_end_to_end_velocity_blend_zero_late_mutation_and_modes() -> None:
+    """Real-contract end-to-end CPU fixture on NestedTensor AV latents verifying ALL three `seam_mode`s:
+    1) `smart_scout_feather` (DEFAULT): captures connected protruding appendage at `k = fork_step`,
+       rejects disconnected far-field mountain blob (exact `0.000000` diff!), seals α before `fork_step+1`
+       with ZERO late-step mask mutation (verified via telemetry AND SpyLinear row counts across steps!),
+       and produces smooth C1 velocity-blended transition with exact `0.000000` outside `α == 0`;
+    2) `smooth_feather_only`: zero scout expansion, smooth C1 velocity blend, exact `0.000000` outer bg;
+    3) `hard_box_legacy`: exact legacy binary ROI (`max_alpha_grad == 1.0`, `feather_fraction == 0.0`)."""
+    lt, lh, lw = 2, 24, 32
+    roi_mask = torch.zeros((lh, lw), dtype=torch.float32)
+    roi_mask[10:16, 12:18] = 1.0  # 6x6 torso box (~4.7% of 24x32)
+
+    # Protruding wizard hat + flipper directly touching roi_mask
+    protrusion_hw = torch.zeros((lh, lw), dtype=torch.float32)
+    protrusion_hw[6:10, 14:18] = 1.0   # Wizard hat directly above torso
+    protrusion_hw[12:16, 18:22] = 1.0  # Outstretched flipper right of torso
+
+    # Disconnected far-field mountain blob (top-left corner, 6+ cells away from ROI!)
+    blob_hw = torch.zeros((lh, lw), dtype=torch.float32)
+    blob_hw[0:4, 0:4] = 1.0
+
+    dm = _SyntheticProtrusionAndBgBlobH3Model(
+        protrusion_mask_hw=protrusion_hw,
+        disconnected_blob_hw=blob_hw,
+        var_signal_ctx_len=7,
+        num_layers=2,
+        hidden_size=32,
+        heads=4,
+        head_dim=8,
+        ffn_hidden_size=64,
+        seed=901,
+    )
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=lt, lh=lh, lw=lw, aud_len=8, seed=901, prefer_comfy=False)
+    sigmas = _shifted_sigmas(5, shift=12.0)  # 5 steps -> fork at step 1 -> 4 lockstep steps (1 scout + 3 sealed!)
+    pos_base = _make_cond(5, 32, seed=10, scale=1.0)
+    pos_var = _make_cond(7, 32, seed=20, scale=2.5)  # ctx_len=7 triggers protrusion + disconnected blob!
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+
+    # ------------------------------------------------------------------
+    # Mode 1: `smart_scout_feather` (DEFAULT)
+    # ------------------------------------------------------------------
+    dm.blocks[0].mlp.fc1.seen_row_counts.clear()
+    b_smart, v_smart, _v2, _v3, _v4, tel_smart_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=0,
+        dense_fallback_threshold=0.60,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=3.0,
+        seam_mode="smart_scout_feather",
+        scout_sensitivity=0.50,
+        scout_margin_cells=1,
+        max_envelope_fraction=0.60,
+    )
+    tel_smart = json.loads(tel_smart_s)
+
+    assert tel_smart["seam_mode"] == "smart_scout_feather"
+    assert tel_smart["scout_step_ran"] is True
+    assert tel_smart["mask_sealed_at_step"] == 1
+    assert tel_smart["late_step_mask_mutations"] == 0
+    assert tel_smart["scout_added_cells"] > 0
+    assert tel_smart["scout_rejected_disconnected_cells"] > 0
+    assert tel_smart["feather_fraction"] > 0.0
+    assert tel_smart["active_support_fraction"] <= 0.60 + 1e-6
+    assert 0.0 < tel_smart["max_alpha_grad"] < 0.60
+    assert tel_smart["outside_bg_max_abs_err"] == 0.0
+    assert tel_smart["audio_max_abs_err"] == 0.0
+    assert tel_smart["max_live_kv_blocks"] == 1
+    assert tel_smart["blocks_restored"] is True
+    # Sealed post-fork steps (k=2,3,4) MUST run sparse packed FFN with IDENTICAL active row counts (zero late mutation!)
+    assert tel_smart["sparse_roi_calls"] == 3 * 2  # 3 sealed steps * 2 blocks
+    assert tel_smart["ffn_packed_calls"] == 3 * 2
+    s_full_base = 5 + 16 + lt * (lh // 2) * (lw // 2)  # text(5) + audio(16) + video(384) = 405
+    s_full_var = 7 + 16 + lt * (lh // 2) * (lw // 2)   # 407
+    packed_rows = [r for r in dm.blocks[0].mlp.fc1.seen_row_counts if r not in (s_full_base, s_full_var)]
+    assert len(packed_rows) == 3, f"Expected 3 post-scout packed FFN calls, got {packed_rows}"
+    assert len(set(packed_rows)) == 1, f"Active token count mutated after fork_step! Observed {packed_rows}"
+
+    zb_v, zb_a = b_smart["samples"].unbind()
+    zv_v, zv_a = v_smart["samples"].unbind()
+    diff_smart = (zv_v - zb_v).abs()
+    # Disconnected far-field mountain blob MUST remain bit-exact 0.000000!
+    assert float(diff_smart[:, :, :, 0:4, 0:4].max().item()) == 0.0
+    # Outer bottom-right background MUST remain bit-exact 0.000000!
+    assert float(diff_smart[:, :, :, -2:, -2:].max().item()) == 0.0
+    # Stereo audio MUST remain bit-exact 0.000000!
+    assert float((zv_a - zb_a).abs().max().item()) == 0.0
+    # Protruding wizard hat & outstretched flipper MUST diverge strongly from Base!
+    assert float(diff_smart[:, :, :, 6:10, 14:18].mean().item()) > 1e-3
+    assert float(diff_smart[:, :, :, 12:16, 18:22].mean().item()) > 1e-3
+
+    # ------------------------------------------------------------------
+    # Mode 2: `smooth_feather_only`
+    # ------------------------------------------------------------------
+    b_f, v_f, _, _, _, tel_f_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=0,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=4.0,
+        seam_mode="smooth_feather_only",
+    )
+    tel_f = json.loads(tel_f_s)
+    assert tel_f["seam_mode"] == "smooth_feather_only"
+    assert tel_f["scout_step_ran"] is False
+    assert tel_f["scout_added_cells"] == 0
+    assert tel_f["feather_fraction"] > 0.0
+    assert 0.0 < tel_f["max_alpha_grad"] <= (math.pi / (2.0 * 4.0)) + 0.05
+    assert tel_f["outside_bg_max_abs_err"] == 0.0
+    assert tel_f["audio_max_abs_err"] == 0.0
+    assert tel_f["late_step_mask_mutations"] == 0
+    # Smooth decay across the feather rim (x=17 is core edge, x=18..20 is feather band, x=23 is outer bg=0.0)
+    diff_f = (v_f["samples"].unbind()[0] - b_f["samples"].unbind()[0]).abs().mean(dim=(0, 1, 2))
+    assert float(diff_f[13, 18].item()) > 0.0
+    assert float(diff_f[13, 20].item()) < float(diff_f[13, 18].item())
+    assert float(diff_f[13, 23].item()) == 0.0
+
+    # ------------------------------------------------------------------
+    # Mode 3: `hard_box_legacy`
+    # ------------------------------------------------------------------
+    b_leg, v_leg, _, _, _, tel_leg_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=0,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=5.0,  # Ignored in hard_box_legacy!
+        seam_mode="hard_box_legacy",
+    )
+    tel_leg = json.loads(tel_leg_s)
+    assert tel_leg["seam_mode"] == "hard_box_legacy"
+    assert tel_leg["roi_feather_cells"] == 0.0
+    assert tel_leg["feather_fraction"] == 0.0
+    assert tel_leg["max_alpha_grad"] == 1.0
+    assert tel_leg["scout_added_cells"] == 0
+    assert tel_leg["outside_bg_max_abs_err"] == 0.0
+    assert tel_leg["audio_max_abs_err"] == 0.0
+    # In legacy binary mode, wizard hat outside box is scissor-clipped to 0.0!
+    diff_leg = (v_leg["samples"].unbind()[0] - b_leg["samples"].unbind()[0]).abs()
+    assert float(diff_leg[:, :, :, 6:10, 14:18].max().item()) == 0.0

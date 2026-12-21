@@ -3677,7 +3677,17 @@ class H3SalienceHandle:
 
 def _held_video_latents_mask(denoise_mask: Any, latent_t: int) -> Optional[torch.Tensor]:
     """Mirror of `geiru_context_suite.keystone_attention._held_video_latents`."""
-    if denoise_mask is None or not torch.is_tensor(denoise_mask):
+    if denoise_mask is None:
+        return None
+    if not torch.is_tensor(denoise_mask):
+        if hasattr(denoise_mask, "unbind") and callable(denoise_mask.unbind):
+            parts = denoise_mask.unbind()
+            denoise_mask = parts[0] if parts else None
+        elif isinstance(denoise_mask, (tuple, list)) and len(denoise_mask) > 0:
+            denoise_mask = denoise_mask[0]
+        else:
+            return None
+    if not torch.is_tensor(denoise_mask):
         return None
     m = denoise_mask[0, 0].to(torch.float32)
     if m.dim() != 3:

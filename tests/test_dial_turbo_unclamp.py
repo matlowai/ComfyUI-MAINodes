@@ -10,27 +10,23 @@ Exit code 0 = pass.
 """
 import importlib.util
 import os
+from pathlib import Path
 import sys
 import tempfile
 import types
 
+import pytest
 import torch
 from aiohttp import web
 from safetensors.torch import save_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-COMFY = os.environ.get("COMFYUI_ROOT") or os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-sys.path.insert(0, COMFY)
-
-import comfy.cli_args  # noqa: E402
-comfy.cli_args.args.cpu = True
-import comfy.model_patcher  # noqa: E402
-from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers  # noqa: E402
-import server  # noqa: E402
-server.PromptServer.instance = types.SimpleNamespace(routes=web.RouteTableDef())
+D = 24
+FFN = 32
+N_BLKS = 3
 
 
-def load_dials():
+def _load_dials():
     pkg_dir = os.path.join(HERE, "..", "dials")
     spec = importlib.util.spec_from_file_location("mai_dials", os.path.join(pkg_dir, "__init__.py"), submodule_search_locations=[pkg_dir])
     pkg = importlib.util.module_from_spec(spec)
@@ -39,10 +35,42 @@ def load_dials():
     return importlib.import_module("mai_dials.turbo_unclamp"), importlib.import_module("mai_dials.nodes")
 
 
-tu, nodes = load_dials()
-D = 24
-FFN = 32
-N_BLKS = 3
+def _resolve_comfy_root() -> str:
+    env_root = os.environ.get("COMFYUI_ROOT") or os.environ.get("COMFYUI_DIR")
+    if env_root and os.path.isdir(env_root):
+        return os.path.abspath(env_root)
+    candidate = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+    if os.path.isdir(os.path.join(candidate, "comfy")):
+        return candidate
+    return ""
+
+
+@pytest.fixture
+def dial_env(monkeypatch):
+    """Scope ComfyUI CPU-mode flag, PromptServer stub, and optional COMFYUI_ROOT cleanly per test."""
+    comfy_root = _resolve_comfy_root()
+    if comfy_root and comfy_root not in sys.path:
+        monkeypatch.syspath_prepend(comfy_root)
+    comfy_cli = pytest.importorskip("comfy.cli_args")
+    monkeypatch.setattr(comfy_cli.args, "cpu", True)
+    comfy_mp = pytest.importorskip("comfy.model_patcher")
+    pe = pytest.importorskip("comfy.patcher_extension")
+    server = pytest.importorskip("server")
+    monkeypatch.setattr(
+        server.PromptServer,
+        "instance",
+        types.SimpleNamespace(routes=web.RouteTableDef()),
+        raising=False,
+    )
+    tu_mod, nodes_mod = _load_dials()
+    return types.SimpleNamespace(
+        comfy_model_patcher=comfy_mp,
+        WrapperExecutor=pe.WrapperExecutor,
+        WrappersMP=pe.WrappersMP,
+        get_all_wrappers=pe.get_all_wrappers,
+        tu=tu_mod,
+        nodes=nodes_mod,
+    )
 
 
 class _MossBlock(torch.nn.Module):
@@ -82,6 +110,8 @@ class MOSSImage(torch.nn.Module):
         self.fail_on_call = False
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+
         return WrapperExecutor.new_class_executor(
             self._forward, self, get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options)
         ).execute(x, timestep, context, transformer_options, **kwargs)
@@ -170,6 +200,8 @@ class MiniMaxH3Model(torch.nn.Module):
         self.proj_out = torch.nn.Linear(D, 16, bias=False)
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+
         return WrapperExecutor.new_class_executor(
             self._forward, self, get_all_wrappers(WrappersMP.DIFFUSION_MODEL, transformer_options)
         ).execute(x, timestep, context, transformer_options, **kwargs)
@@ -225,6 +257,8 @@ def make_h3_lora_file(path, rank=4, seed=29):
 
 def run_sampler(patcher, sigmas, call_fn):
     """Execute SAMPLER_SAMPLE wrappers around a synthetic multi-step CFG sampler loop."""
+    from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+
     extra_args = {"model_options": {"transformer_options": {}, "wrappers": {k: dict(v) for k, v in patcher.wrappers.items()}}}
 
     def inner_sample(model, sigmas_t, ea, *args, **kwargs):
@@ -244,7 +278,10 @@ def run_sampler(patcher, sigmas, call_fn):
     return WrapperExecutor.new_executor(inner_sample, sampler_wrappers).execute(patcher, sigmas, extra_args)
 
 
-def test_qr_svd_and_moss(tmp):
+def test_qr_svd_and_moss(tmp_path: Path, dial_env):
+    tmp = str(tmp_path)
+    tu = dial_env.tu
+    comfy_model_patcher = dial_env.comfy_model_patcher
     torch.manual_seed(1)
     # 1. QR-SVD truncation exactness vs dense SVD
     B = torch.randn(48, 8)
@@ -264,8 +301,8 @@ def test_qr_svd_and_moss(tmp):
                 torch.cat([dm_split.layers[b].proj[p].weight for p in ("q", "k", "v")], dim=0)
             )
 
-    p_split = comfy.model_patcher.ModelPatcher(_Wrap(dm_split), torch.device("cpu"), torch.device("cpu"))
-    p_fused = comfy.model_patcher.ModelPatcher(_Wrap(dm_fused), torch.device("cpu"), torch.device("cpu"))
+    p_split = comfy_model_patcher.ModelPatcher(_Wrap(dm_split), torch.device("cpu"), torch.device("cpu"))
+    p_fused = comfy_model_patcher.ModelPatcher(_Wrap(dm_fused), torch.device("cpu"), torch.device("cpu"))
 
     lora_split = os.path.join(tmp, "moss_split.safetensors")
     lora_fused = os.path.join(tmp, "moss_fused.safetensors")
@@ -361,10 +398,14 @@ def test_qr_svd_and_moss(tmp):
     assert "quality graft" in rep
 
 
-def test_h3_and_node(tmp):
+def test_h3_and_node(tmp_path: Path, dial_env):
+    tmp = str(tmp_path)
+    tu = dial_env.tu
+    nodes = dial_env.nodes
+    comfy_model_patcher = dial_env.comfy_model_patcher
     torch.manual_seed(7)
     dm_h3 = MiniMaxH3Model().eval()
-    p_h3 = comfy.model_patcher.ModelPatcher(_Wrap(dm_h3), torch.device("cpu"), torch.device("cpu"))
+    p_h3 = comfy_model_patcher.ModelPatcher(_Wrap(dm_h3), torch.device("cpu"), torch.device("cpu"))
     lora_h3 = os.path.join(tmp, "h3_turbo.safetensors")
     make_h3_lora_file(lora_h3, rank=4, seed=29)
 
@@ -447,6 +488,8 @@ class SingleStreamDiT(torch.nn.Module):
         self.last = torch.nn.Linear(D, 16)
 
     def forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+
         return WrapperExecutor.new_class_executor(
             self._forward,
             self,
@@ -480,10 +523,13 @@ def make_krea2_lora_file(path, rank=4, seed=41):
     return sd
 
 
-def test_krea2_and_node(tmp):
+def test_krea2_and_node(tmp_path: Path, dial_env):
+    tmp = str(tmp_path)
+    tu = dial_env.tu
+    comfy_model_patcher = dial_env.comfy_model_patcher
     torch.manual_seed(13)
     dm_k2 = SingleStreamDiT().eval()
-    p_k2 = comfy.model_patcher.ModelPatcher(_Wrap(dm_k2), torch.device("cpu"), torch.device("cpu"))
+    p_k2 = comfy_model_patcher.ModelPatcher(_Wrap(dm_k2), torch.device("cpu"), torch.device("cpu"))
     lora_k2 = os.path.join(tmp, "krea2_turbo.safetensors")
     make_krea2_lora_file(lora_k2, rank=4, seed=41)
     orig_mod0 = dm_k2.blocks[0].mod.lin.data.clone()
@@ -557,6 +603,8 @@ class Ideogram4Transformer2DModel(torch.nn.Module):
         self.final_lin = torch.nn.Linear(D, 16, bias=True)
 
     def forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+
         return WrapperExecutor.new_class_executor(
             self._forward,
             self,
@@ -604,10 +652,13 @@ def make_ig46_lora_file(path, rank=4, seed=61, diffusers=False):
     return sd
 
 
-def test_ig46_and_native_graft(tmp):
+def test_ig46_and_native_graft(tmp_path: Path, dial_env):
+    tmp = str(tmp_path)
+    tu = dial_env.tu
+    comfy_model_patcher = dial_env.comfy_model_patcher
     torch.manual_seed(29)
     dm_ig = Ideogram4Transformer2DModel().eval()
-    p_ig = comfy.model_patcher.ModelPatcher(_Wrap(dm_ig), torch.device("cpu"), torch.device("cpu"))
+    p_ig = comfy_model_patcher.ModelPatcher(_Wrap(dm_ig), torch.device("cpu"), torch.device("cpu"))
     lora_comfy = os.path.join(tmp, "ig46_comfy.safetensors")
     lora_diff = os.path.join(tmp, "ig46_diffusers.safetensors")
     make_ig46_lora_file(lora_comfy, rank=4, seed=61, diffusers=False)
@@ -649,11 +700,35 @@ def test_ig46_and_native_graft(tmp):
 
 
 def main():
-    with tempfile.TemporaryDirectory() as tmp:
-        test_qr_svd_and_moss(tmp)
-        test_h3_and_node(tmp)
-        test_krea2_and_node(tmp)
-        test_ig46_and_native_graft(tmp)
+    with pytest.MonkeyPatch.context() as mp, tempfile.TemporaryDirectory() as tmp:
+        comfy_root = _resolve_comfy_root()
+        if comfy_root and comfy_root not in sys.path:
+            mp.syspath_prepend(comfy_root)
+        import comfy.cli_args
+        mp.setattr(comfy.cli_args.args, "cpu", True)
+        import comfy.model_patcher
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+        import server
+        mp.setattr(
+            server.PromptServer,
+            "instance",
+            types.SimpleNamespace(routes=web.RouteTableDef()),
+            raising=False,
+        )
+        tu_mod, nodes_mod = _load_dials()
+        env = types.SimpleNamespace(
+            comfy_model_patcher=comfy.model_patcher,
+            WrapperExecutor=WrapperExecutor,
+            WrappersMP=WrappersMP,
+            get_all_wrappers=get_all_wrappers,
+            tu=tu_mod,
+            nodes=nodes_mod,
+        )
+        tmp_p = Path(tmp)
+        test_qr_svd_and_moss(tmp_p, env)
+        test_h3_and_node(tmp_p, env)
+        test_krea2_and_node(tmp_p, env)
+        test_ig46_and_native_graft(tmp_p, env)
     print("dial turbo unclamp: QR-SVD, MOSS/H3/Krea2/IG4.6 identity, S/M/D, fused-QKV, hook cleanup, native graft and node passed")
 
 
