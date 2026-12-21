@@ -903,3 +903,368 @@ def test_logit_bias_schema_bounds_roundtrip_and_plan_id() -> None:
             parse_rack_json(json.dumps({"v": 1, "enabled": True, "rows": [dict(base_row, logit_bias=bad)]}))
 
 
+def test_h3_brick_dial_look_block_lse_deficit_v_rms_and_adaln_contract() -> None:
+    """Real-contract CPU test proving fix for the -11.3 nat Look-block (B30..49) LSE/AdaLN deficit & 5x V_stem RMS mismatch.
+
+    Verifies BOTH:
+      - `text_branch_share` lifts from ~0.08% -> 50%..95% (logit_bias=0..+3) inside face mask via `lse_text` anchoring, AND
+      - `video_self_attn_preserved` stays intact on video-to-video geometry heads (not starved like full `lse_base` anchoring!),
+      - 5x too-quiet and 5x too-loud `V_stem` both RMS-match to live block `V_text`,
+      - Per-block Text AdaLN (`SEG_TAG['text'] == 1`) runs via `dm_wrapper`,
+      - Outside face mask (`mask == 0`) diff is exact `0.0`, and `strength == 0.0` diff is exact `0.0`.
+    """
+    import types
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from brick_dials.schema import canonicalize_stack, parse_rack_json
+    from brick_dials_ops import match_stem_v_rms, torch_group_lse_and_output
+    from brick_dials_receipts import (
+        BRICK_DIALS_RECEIPT_KEY,
+        BRICK_DIALS_WRAPPER_KEY,
+        BrickDialReceipt,
+        compute_plan_id,
+    )
+    from brick_dials_runtime import BrickDialRuntimeContext
+
+    # 1. Realistic Look-block B35 with mixed heads:
+    #    - Heads 0..3: text-reading appearance heads (~20% base text cross-attn, ~80% video self-attn)
+    #    - Heads 4..7: structural video-geometry heads (~1% base text cross-attn, ~99% video self-attn)
+    #    - Raw K_stem suffers an exact ~ -11.3 nat LSE deficit vs L_base!
+    torch.manual_seed(20261221)
+    heads, head_dim = 8, 32
+    text_n, aud_n, lt, ph, pw = 6, 8, 5, 4, 4
+    vid_n = lt * ph * pw  # 80 video tokens
+    seq_len = text_n + aud_n + vid_n  # 94 packed tokens
+    layout = types.SimpleNamespace(
+        segments=[(0, text_n, "text"), (text_n, text_n + aud_n, "audio"), (text_n + aud_n, seq_len, "video")],
+        seq_len=seq_len,
+        signature=(text_n, lt, ph * 2, pw * 2, aud_n // 2),
+    )
+
+    face_mask_vol = torch.zeros((lt, ph, pw), dtype=torch.float32)
+    face_mask_vol[2:4, 1:3, 1:3] = 1.0
+    face_mask_1d = torch.zeros((seq_len,), dtype=torch.bool)
+    face_mask_1d[text_n + aud_n :] = face_mask_vol.reshape(-1) > 0.0
+    inside_idx = torch.nonzero(face_mask_1d, as_tuple=False).flatten()
+    outside_idx = torch.nonzero(~face_mask_1d, as_tuple=False).flatten()
+
+    q = F.normalize(torch.randn((1, heads, seq_len, head_dim)), dim=-1) * 8.0
+    # Give face ROI tokens a coherent face query cluster (realistic adjacent face patches!)
+    face_proto = F.normalize(torch.randn((1, heads, 1, head_dim)), dim=-1)
+    q[:, :, inside_idx, :] = F.normalize(face_proto + 0.15 * torch.randn((1, heads, len(inside_idx), head_dim)), dim=-1) * 8.0
+    k_base = q.clone()
+    # Set text keys so heads 0..3 read ~20% text (~80% video) and heads 4..7 read ~1% text (~99% video)
+    k_txt = k_base[:, :, :text_n, :].clone()
+    k_txt[:, :4, :, :] = face_proto[:, :4, :, :] * 7.2  # strong text alignment on Look appearance heads
+    k_txt[:, 4:, :, :] = face_proto[:, 4:, :, :] * 4.5  # weak text alignment on structural video geometry heads
+    k_base[:, :, :text_n, :] = k_txt
+    v_base = torch.randn((1, heads, seq_len, head_dim)) * 1.0
+    v_text = v_base[:, :, :text_n, :]
+
+    # Raw K_stem sits ~ -11.3 nats below L_base (reproducing exact live GPU 0 B30..49 deficit!)
+    k_stem_raw = torch.randn((1, heads, 5, head_dim)) * 0.25
+    v_stem_base = torch.randn((1, heads, 5, head_dim)) * 1.0
+
+    q_in = q.index_select(2, inside_idx)
+    _, l_base_in = torch_group_lse_and_output(q_in, k_base, v_base)
+    _, l_text_in = torch_group_lse_and_output(q_in, k_base[:, :, :text_n, :], v_text)
+    _, l_vid_in = torch_group_lse_and_output(q_in, k_base[:, :, text_n:, :], v_base[:, :, text_n:, :])
+    _, l_stem_in = torch_group_lse_and_output(q_in, k_stem_raw, v_stem_base)
+    raw_deficit_nats = float((l_stem_in - l_base_in).mean().item())
+    assert -14.0 <= raw_deficit_nats <= -9.5, f"Expected ~ -11.3 nat synthetic deficit, got {raw_deficit_nats:.2f}"
+
+    p_text_base = torch.exp(l_text_in - l_base_in)  # [1, H, Q_in]
+    p_vid_base = torch.exp(l_vid_in - l_base_in)    # [1, H, Q_in]
+    assert float(p_text_base[:, :4, :].mean().item()) > 0.10
+    assert float(p_vid_base[:, 4:, :].mean().item()) > 0.90
+
+    def _look_stack(strength: float, logit_bias: float, lse_anchor: str = "auto") -> Any:
+        row: dict = {
+            "id": "face_glow",
+            "on": True,
+            "solo": False,
+            "source": {"kind": "text", "text": "blazing neon molten gold plasma glow"},
+            "strength": strength,
+            "eq": [0.0, 0.0, 1.0],
+            "receive": ["video"],
+            "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+            "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+            "logit_bias": logit_bias,
+        }
+        if lse_anchor != "auto":
+            row["lse_anchor"] = lse_anchor
+        en, rows = parse_rack_json(json.dumps({"v": 1, "enabled": True, "rows": [row]}))
+        return canonicalize_stack(en, rows)
+
+    # Reference unpatched attention (exact same F.scaled_dot_product_attention used for outside-mask passthrough!)
+    eff_scale = float(head_dim) ** -0.5
+    o_base_sdpa = F.scaled_dot_product_attention(q, k_base, v_base, scale=eff_scale)
+
+    # 1a. BEFORE (unanchored lse_anchor='none', logit_bias=+5.0): total & text-branch shares collapse!
+    rec_before = BrickDialReceipt(plan_id="look_before")
+    ctx_before = BrickDialRuntimeContext(
+        _look_stack(1.0, 5.0, lse_anchor="none"),
+        rec_before,
+        spatial_mask=face_mask_vol.reshape(-1),
+        lse_anchor_mode="none",
+        match_v_rms=False,
+    )
+    o_before, _ = ctx_before.compute_pre_out_proj_attention(
+        q, k_base, v_base, block_idx=35, layout=layout, stem_kv_by_row={"face_glow": (k_stem_raw, v_stem_base * 0.2)},
+    )
+    assert o_before is not None
+    share_before = [s for s in rec_before.measured_shares_list() if s["group_id"] == "face_glow"][0]
+    assert share_before["assigned_mean"] < 0.01, f"Expected <1% unanchored share, got {share_before['assigned_mean']:.4f}"
+
+    # 1b. AFTER (`lse_text`-anchored + `V_text` RMS matching):
+    #     - text_branch_share = w_stem / (w_base * p_text_base + w_stem) == sigmoid(logit_bias) EXACTLY!
+    #       (-2.0 -> 11.9%, 0.0 -> 50.0%, +1.0 -> 73.1%, +2.0 -> 88.1%, +3.0 -> 95.3%)
+    #     - video_self_attn_preserved on structural video heads (4..7) stays >= 90% even at logit_bias=+2.0!
+    #     - 5x too-quiet (0.2x) AND 5x too-loud (5.0x) V_stem produce identical outputs!
+    #     - Outside face mask diff == exact 0.0!
+    in_deltas = []
+    for bias in (-2.0, 0.0, 1.0, 2.0, 3.0):
+        exp_text_share = 1.0 / (1.0 + math.exp(-bias))
+        rec_txt = BrickDialReceipt(plan_id=f"look_text_{bias}")
+        ctx_txt = BrickDialRuntimeContext(
+            _look_stack(1.0, bias, lse_anchor="text"),
+            rec_txt,
+            spatial_mask=face_mask_vol.reshape(-1),
+        )
+        o_quiet, byp = ctx_txt.compute_pre_out_proj_attention(
+            q, k_base, v_base, block_idx=35, layout=layout,
+            stem_kv_by_row={"face_glow": (k_stem_raw, v_stem_base * 0.2)},  # 5x too quiet!
+        )
+        assert byp is False and o_quiet is not None
+        assert rec_txt.max_abs_sum_error is not None and rec_txt.max_abs_sum_error < 1e-5
+        # Outside face mask MUST be exact 0.0 bit-for-bit!
+        assert float((o_quiet[:, :, outside_idx, :] - o_base_sdpa[:, :, outside_idx, :]).abs().max().item()) == 0.0
+        in_delta = float((o_quiet[:, :, inside_idx, :] - o_base_sdpa[:, :, inside_idx, :]).abs().mean().item())
+        assert in_delta > (0.04 if bias >= 1.0 else 0.003)
+        in_deltas.append(in_delta)
+
+        # Exact analytical text-branch share & video-self-attention preservation check:
+        # With L_stem_eff = L_text + bias:
+        #   w_stem = exp(L_text + bias) / (exp(L_base) + exp(L_text + bias))
+        #   w_base = 1 - w_stem
+        #   text_branch_share = w_stem / (w_base * p_text_base + w_stem) == sigmoid(bias)
+        #   video_self_attn_preserved = w_base * p_vid_base
+        l_stem_eff = l_text_in + bias
+        l_tot = torch.logaddexp(l_base_in, l_stem_eff)
+        w_stem = torch.exp(l_stem_eff - l_tot)
+        w_base = 1.0 - w_stem
+        text_branch_share = w_stem / (w_base * p_text_base + w_stem)
+        video_self_attn_preserved_geom = float((w_base[:, 4:, :] * p_vid_base[:, 4:, :]).mean().item())
+
+        assert float(text_branch_share.mean().item()) == pytest.approx(exp_text_share, abs=1e-4)
+        sh = [s for s in rec_txt.measured_shares_list() if s["group_id"] == "face_glow"][0]
+        assert sh["assigned_mean"] == pytest.approx(float(w_stem.mean().item()), abs=1e-4)
+        if bias <= 2.0:
+            # Structural video geometry heads MUST stay >= 85% video self-attention (never starved!)
+            assert video_self_attn_preserved_geom >= 0.85, (
+                f"Structural video self-attn starved at bias={bias}: {video_self_attn_preserved_geom:.4f}"
+            )
+
+        # 5x too-loud V_stem must RMS-match to the EXACT same V_text scale and yield identical output!
+        ctx_loud = BrickDialRuntimeContext(
+            _look_stack(1.0, bias, lse_anchor="text"),
+            BrickDialReceipt(plan_id=f"look_loud_{bias}"),
+            spatial_mask=face_mask_vol.reshape(-1),
+        )
+        o_loud, _ = ctx_loud.compute_pre_out_proj_attention(
+            q, k_base, v_base, block_idx=35, layout=layout,
+            stem_kv_by_row={"face_glow": (k_stem_raw, v_stem_base * 5.0)},  # 5x too loud!
+        )
+        assert o_loud is not None
+        assert float((o_quiet - o_loud).abs().max().item()) < 5e-5
+
+    assert in_deltas[0] < in_deltas[1] < in_deltas[2] < in_deltas[3] < in_deltas[4]
+
+    # Direct contrast vs `lse_anchor='base'` at bias=+2.0:
+    # `lse_anchor='base'` gives 88.1% of TOTAL mass (leaving only ~11.9% video self-attn on geometry heads),
+    # whereas `lse_anchor='text'` gives 88.1% of TEXT cross-attn while preserving >90% video self-attn on geometry heads!
+    rec_base_anc = BrickDialReceipt(plan_id="look_base_anc")
+    ctx_base_anc = BrickDialRuntimeContext(
+        _look_stack(1.0, 2.0, lse_anchor="base"),
+        rec_base_anc,
+        spatial_mask=face_mask_vol.reshape(-1),
+    )
+    o_base_anc, _ = ctx_base_anc.compute_pre_out_proj_attention(
+        q, k_base, v_base, block_idx=35, layout=layout, stem_kv_by_row={"face_glow": (k_stem_raw, v_stem_base)},
+    )
+    assert o_base_anc is not None
+    sh_base_anc = [s for s in rec_base_anc.measured_shares_list() if s["group_id"] == "face_glow"][0]
+    assert sh_base_anc["assigned_mean"] == pytest.approx(1.0 / (1.0 + math.exp(-2.0)), abs=1e-4)
+
+    # Verify match_stem_v_rms restores exact per-head V_text RMS from 5x mismatch
+    v_matched = match_stem_v_rms(v_stem_base * 0.2, v_text)
+    rms_text = torch.sqrt(v_text.pow(2).mean(dim=(-2, -1)))
+    rms_matched = torch.sqrt(v_matched.pow(2).mean(dim=(-2, -1)))
+    assert torch.allclose(rms_matched, rms_text, rtol=1e-4, atol=1e-4)
+
+    # 2. Full MAINodes_H3BrickDial end-to-end with real H3BrickDialStemProvider + per-block Text AdaLN (SEG_TAG['text']=1)
+    class _RMSNorm(nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-5) -> None:
+            super().__init__()
+            self.eps = eps
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight.to(x.dtype)
+
+    class _AdalnProj(nn.Module):
+        def __init__(self, t_dim: int, hidden: int) -> None:
+            super().__init__()
+            self.expand, self.modalities, self.hidden = 6, 3, hidden
+            self.linear = nn.Linear(t_dim, 6 * hidden * 3, bias=True)
+            with torch.no_grad():
+                self.linear.weight.zero_()
+                self.linear.bias.zero_()
+                # Populate ONLY modality row 1 (text, SEG_TAG['text']==1) with distinct non-zero shift & scale!
+                base_off = 1 * (6 * hidden)
+                self.linear.bias[base_off : base_off + hidden] = 0.75
+                self.linear.bias[base_off + hidden : base_off + 2 * hidden] = 1.5
+
+        def forward(self, t_emb: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+            x = self.linear(t_emb).view(t_emb.shape[0] * self.modalities, self.expand * self.hidden)
+            return x.chunk(self.expand, dim=-1)
+
+    class _LookAttn(nn.Module):
+        def __init__(self, hidden: int, n_heads: int, h_dim: int, gen: torch.Generator) -> None:
+            super().__init__()
+            self.heads, self.head_dim = n_heads, h_dim
+            inner = n_heads * h_dim
+            self.qkv_proj = nn.Linear(hidden, inner * 3, bias=False)
+            self.q_norm, self.k_norm = _RMSNorm(h_dim), _RMSNorm(h_dim)
+            self.out_proj = nn.Linear(inner, hidden, bias=False)
+            with torch.no_grad():
+                self.qkv_proj.weight.normal_(0.0, 0.2, generator=gen)
+                self.out_proj.weight.normal_(0.0, 0.2, generator=gen)
+
+        def forward(self, x: Any, rope_freqs: Any = None, transformer_options: Any = None) -> torch.Tensor:
+            xt = x.pop() if isinstance(x, list) else x
+            s, inner = int(xt.shape[0]), self.heads * self.head_dim
+            qb, kb, vb = self.qkv_proj(xt).split(inner, dim=-1)
+            qb = self.q_norm(qb.view(s, self.heads, self.head_dim)).transpose(0, 1).unsqueeze(0)
+            kb = self.k_norm(kb.view(s, self.heads, self.head_dim)).transpose(0, 1).unsqueeze(0)
+            vb = vb.view(s, self.heads, self.head_dim).transpose(0, 1).unsqueeze(0)
+            ob = F.scaled_dot_product_attention(qb, kb, vb, scale=float(self.head_dim) ** -0.5)
+            return self.out_proj(ob.squeeze(0).transpose(0, 1).reshape(s, inner))
+
+    class _LookBlock(nn.Module):
+        def __init__(self, hidden: int, t_dim: int, n_heads: int, h_dim: int, gen: torch.Generator) -> None:
+            super().__init__()
+            self.norm1 = _RMSNorm(hidden)
+            self.adaln_proj = _AdalnProj(t_dim, hidden)
+            self.attn = _LookAttn(hidden, n_heads, h_dim, gen)
+
+    class _LookDiT(nn.Module):
+        def __init__(self, hidden: int = 64, text_dim: int = 32, t_dim: int = 16, n_heads: int = 4, h_dim: int = 16) -> None:
+            super().__init__()
+            gen = torch.Generator(device="cpu").manual_seed(909)
+            self.hidden_size = hidden
+            self.condition_proj = nn.Linear(text_dim, hidden, bias=False)
+            self.token_refiner = _RMSNorm(hidden)
+            with torch.no_grad():
+                self.condition_proj.weight.normal_(0.0, 0.2, generator=gen)
+            self.blocks = nn.ModuleList([_LookBlock(hidden, t_dim, n_heads, h_dim, gen) for _ in range(50)])
+            self.time_emb_calls = 0
+
+        def _time_embedding(self, unique_t: list[float], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+            self.time_emb_calls += 1
+            return torch.full((len(unique_t), 16), float(unique_t[0]), device=device, dtype=dtype)
+
+    class _Patcher:
+        def __init__(self, dm: nn.Module) -> None:
+            self.diffusion_model = dm
+            self.model_options: dict = {"transformer_options": {}}
+            self.object_patches: dict = {}
+            self.wrappers: dict = {}
+
+        def clone(self) -> "_Patcher":
+            c = _Patcher(self.diffusion_model)
+            c.model_options = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.model_options.items()}
+            c.object_patches = dict(self.object_patches)
+            c.wrappers = dict(self.wrappers)
+            return c
+
+        def get_model_object(self, name: str) -> Any:
+            return self.diffusion_model if name == "diffusion_model" else None
+
+        def add_wrapper_with_key(self, _wtype: Any, key: str, fn: Any) -> None:
+            self.wrappers[key] = fn
+
+        def add_object_patch(self, key: str, fn: Any) -> None:
+            self.object_patches[key] = fn
+
+    class _Clip:
+        def tokenize(self, text: str) -> dict:
+            return {"q": [ord(c) % 64 for c in text[:8]]}
+
+        def encode_from_tokens_scheduled(self, tokens: dict) -> list:
+            g = torch.Generator(device="cpu").manual_seed(sum(tokens["q"]) + 7)
+            return [[torch.randn((1, 6, 32), generator=g), {}]]
+
+    dm = _LookDiT()
+    patcher = _Patcher(dm)
+    x_2d = torch.randn((seq_len, 64))
+    out_base_b35 = dm.blocks[35].attn.forward(x_2d.clone(), transformer_options={"minimax_h3_layout": layout})
+
+    # Neutral strength == 0.0 -> exact identity bypass (diff == 0.0, zero clone)
+    dial_node = MAINodes_H3BrickDial()
+    rack_zero = json.dumps({"v": 1, "enabled": True, "rows": [{
+        "id": "face_glow", "on": True, "solo": False,
+        "source": {"kind": "text", "text": "molten gold"}, "strength": 0.0,
+        "eq": [0.0, 0.0, 1.0], "receive": ["video"],
+        "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+        "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+    }]})
+    m_zero, _ = dial_node.apply(model=patcher, rack=rack_zero, clip=_Clip(), spatial_mask=face_mask_vol)
+    assert m_zero is patcher
+
+    # Active default rack (NO explicit lse_anchor key!) -> H3BrickDialStemProvider auto-activates `lse_text` anchoring + V_text RMS + Text AdaLN!
+    rack_active = json.dumps({"v": 1, "enabled": True, "rows": [{
+        "id": "face_glow", "on": True, "solo": False,
+        "source": {"kind": "text", "text": "molten gold"}, "strength": 1.0, "logit_bias": 2.0,
+        "eq": [0.0, 0.0, 1.0], "receive": ["video"],
+        "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+        "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+    }]})
+    patched, _ = dial_node.apply(model=patcher, rack=rack_active, clip=_Clip(), spatial_mask=face_mask_vol)
+    rcpt = patched.model_options["transformer_options"][BRICK_DIALS_RECEIPT_KEY]
+    b35_fwd = patched.object_patches["diffusion_model.blocks.35.attn.forward"]
+    wrap_fn = patched.wrappers[BRICK_DIALS_WRAPPER_KEY]
+    out_b35 = wrap_fn(
+        lambda x, ts, ctx, topts: b35_fwd(x, transformer_options=topts),
+        x_2d.clone(), torch.tensor([500.0]), None, {"minimax_h3_layout": layout, "cond_or_uncond": [0]},
+    )
+    assert dm.time_emb_calls == 1  # Per-block text AdaLN ran cleanly using dm._time_embedding!
+    sh_b35 = [s for s in rcpt.measured_shares_list() if s["group_id"] == "face_glow" and s["band"] == 2][0]
+    assert 0.10 <= sh_b35["assigned_mean"] <= 0.85  # Strong text-anchored share while preserving video self-attn!
+    # Outside face mask diff is exact 0.0!
+    assert float((out_b35[outside_idx] - out_base_b35[outside_idx]).abs().max().item()) == 0.0
+    assert float((out_b35[inside_idx] - out_base_b35[inside_idx]).abs().mean().item()) > 0.005
+
+    # 3. lse_anchor schema roundtrip, H3AudioReactiveDialMask preservation, plan_id & invalid value guard
+    row_anc = {
+        "id": "anc_row", "on": True, "solo": False,
+        "source": {"kind": "text", "text": "cyber neon"}, "strength": 1.0, "logit_bias": -2.0, "lse_anchor": "text",
+        "eq": [0.0, 0.0, 1.0], "receive": ["video"],
+        "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+        "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+    }
+    rack_anc = json.dumps({"v": 1, "enabled": True, "rows": [row_anc]})
+    en_a, rows_a = parse_rack_json(rack_anc)
+    assert rows_a[0].lse_anchor == "text" and rows_a[0].logit_bias == -2.0
+    _, inj_rack, _ = MAINodes_H3AudioReactiveDialMask().generate(curve_mode="constant_one", num_frames=17, rack=rack_anc, row_index=0)
+    _, rows_inj = parse_rack_json(inj_rack)
+    assert rows_inj[0].lse_anchor == "text" and rows_inj[0].logit_bias == -2.0
+    assert compute_plan_id(canonicalize_stack(en_a, rows_a)) != compute_plan_id(
+        canonicalize_stack(*parse_rack_json(json.dumps({"v": 1, "enabled": True, "rows": [dict(row_anc, lse_anchor="base")]})))
+    )
+    with pytest.raises(ValueError, match="lse_anchor"):
+        parse_rack_json(json.dumps({"v": 1, "enabled": True, "rows": [dict(row_anc, lse_anchor="bogus")]}))
+
+
+

@@ -13,6 +13,7 @@ All caches use `weakref.WeakKeyDictionary` keyed by model/block module objects (
 """
 from __future__ import annotations
 
+import math
 import weakref
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -243,13 +244,58 @@ def _project_text_to_model_space(
     )
 
 
+def extract_text_t(timestep: Any) -> Optional[float]:
+    """Convert ComfyUI MiniMax-H3 `timestep = sigma * 1000` to text-modality `t_v = 1 - sigma_v`."""
+    if timestep is None:
+        return None
+    try:
+        t0 = float(timestep.flatten()[0].float().item()) if torch.is_tensor(timestep) else float(timestep)
+    except Exception:
+        return None
+    if not math.isfinite(t0):
+        return None
+    sigma_v = max(1e-6, min(1.0, t0 / 1000.0))
+    return 1.0 - sigma_v
+
+
+def _compute_text_adaln_shift_scale(
+    dm: Any, block: Any, text_t: Optional[float], device: torch.device, dtype: torch.dtype
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Compute block text-modality AdaLN `(shift_msa, scale_msa)` (SEG_TAG['text'] == 1) when exposed."""
+    if text_t is None:
+        return None
+    adaln_proj = getattr(block, "adaln_proj", None)
+    time_emb_fn = getattr(dm, "_time_embedding", None)
+    if adaln_proj is None or not callable(time_emb_fn):
+        return None
+    with torch.no_grad():
+        t_emb = time_emb_fn([float(text_t)], device, dtype)
+        p = _first_real_param(adaln_proj)
+        if p is not None and not _module_handles_device_cast(adaln_proj):
+            t_in = t_emb.to(device=p.device, dtype=p.dtype if p.is_floating_point() else dtype)
+        else:
+            t_in = t_emb.to(device=device)
+        mods = adaln_proj(t_in)
+        if not isinstance(mods, (tuple, list)) or len(mods) < 2:
+            return None
+        shift_msa, scale_msa = mods[0], mods[1]
+        row_idx = 1 if int(shift_msa.shape[0]) >= 3 else 0
+        shift_txt = shift_msa[row_idx].to(device=device, dtype=dtype)
+        scale_txt = scale_msa[row_idx].to(device=device, dtype=dtype)
+        if not (bool(torch.isfinite(shift_txt).all().item()) and bool(torch.isfinite(scale_txt).all().item())):
+            return None
+        return shift_txt, scale_txt
+
+
 def _project_block_stem_kv(
     block: Any,
     h_model: torch.Tensor,
     device: torch.device,
     dtype: torch.dtype,
+    *,
+    text_adaln: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Project `[S_txt, D_model]` through `block.norm1` (if present) + `attn.qkv_proj` + `attn.k_norm` (NO RoPE)."""
+    """Project `[S_txt, D_model]` through `block.norm1` (+ optional text AdaLN) + `attn.qkv_proj` + `attn.k_norm` (NO RoPE)."""
     attn = block.attn
     heads, head_dim = int(attn.heads), int(attn.head_dim)
     inner = heads * head_dim
@@ -257,6 +303,9 @@ def _project_block_stem_kv(
     with torch.no_grad():
         norm1 = getattr(block, "norm1", None)
         h_in = _call_module_safe(norm1, h_model, device, dtype) if norm1 is not None else h_model.to(device=device, dtype=dtype)
+        if text_adaln is not None:
+            shift_txt, scale_txt = text_adaln
+            h_in = h_in * (1.0 + scale_txt) + shift_txt
         qkv = _call_module_safe(attn.qkv_proj, h_in, device, dtype)
         if int(qkv.shape[-1]) != 3 * inner:
             raise RuntimeError(
@@ -308,9 +357,13 @@ class H3BrickDialStemProvider:
         self._refined_cache: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, str, int], torch.Tensor]]" = (
             weakref.WeakKeyDictionary()
         )
-        self._block_kv_cache: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, str, Any], Tuple[torch.Tensor, torch.Tensor]]]" = (
+        self._block_kv_cache: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, str, Any], Tuple[Optional[float], torch.Tensor, torch.Tensor]]]" = (
             weakref.WeakKeyDictionary()
         )
+        self._current_text_t: Optional[float] = None
+
+    def set_text_timestep(self, text_t: Optional[float]) -> None:
+        self._current_text_t = None if text_t is None else float(text_t)
 
     def _get_diffusion_model(self) -> Any:
         dm = self._dm_ref() if self._dm_ref is not None else self._dm_fallback
@@ -368,6 +421,8 @@ class H3BrickDialStemProvider:
 
         from brick_dials.clock import resolve_band_eq_gain
 
+        text_adaln = _compute_text_adaln_shift_scale(dm, block, self._current_text_t, device, dtype)
+        t_key = round(self._current_text_t, 5) if (text_adaln is not None and self._current_text_t is not None) else None
         target_row_ids = [r.id for r in self._stack.active_rows if resolve_band_eq_gain(r.eq, int(block_idx)) > 0.0]
         out: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
         for row_id in target_row_ids:
@@ -376,15 +431,17 @@ class H3BrickDialStemProvider:
             if row_id not in self._raw_embeds_by_row:
                 continue
             kv_key = (row_id, str(dtype), precision_tier)
-            if attn_bucket is not None and kv_key in attn_bucket:
-                k_cpu, v_cpu = attn_bucket[kv_key]
+            cached = attn_bucket.get(kv_key) if attn_bucket is not None else None
+            if cached is not None and cached[0] == t_key:
+                _, k_cpu, v_cpu = cached
                 k_stem = k_cpu.to(device=device, dtype=dtype)
                 v_stem = v_cpu.to(device=device, dtype=dtype)
             else:
                 h_model = self._get_refined_embed(dm, row_id, d_model, device, dtype)
-                k_stem, v_stem = _project_block_stem_kv(block, h_model, device, dtype)
+                k_stem, v_stem = _project_block_stem_kv(block, h_model, device, dtype, text_adaln=text_adaln)
                 if attn_bucket is not None:
                     attn_bucket[kv_key] = (
+                        t_key,
                         k_stem.detach().to(device="cpu").contiguous(),
                         v_stem.detach().to(device="cpu").contiguous(),
                     )

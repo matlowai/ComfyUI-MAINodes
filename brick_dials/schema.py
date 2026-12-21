@@ -24,10 +24,11 @@ CANONICAL_AUDIO_CHANNELS: Tuple[str, ...] = ("audio_l", "audio_r")
 VALID_BRICK_SOCKETS: Tuple[str, ...] = ("brick_1", "brick_2", "brick_3", "brick_4", "brick_5")
 VALID_COUPLER_KINDS: Tuple[str, ...] = ("beat", "pair", "viscosity")
 VALID_PAIR_DIRECTIONS: Tuple[str, ...] = ("a_reads_b", "b_reads_a", "both")
+VALID_LSE_ANCHORS: Tuple[str, ...] = ("auto", "base", "text", "none")
 
 _RACK_KEYS = frozenset({"v", "enabled", "rows"})
 _ROW_KEYS = frozenset({"id", "on", "solo", "source", "strength", "eq", "receive", "mask", "curve"})
-_ROW_OPT_KEYS = frozenset({"logit_bias"})
+_ROW_OPT_KEYS = frozenset({"logit_bias", "lse_anchor"})
 _COUPLER_DOC_KEYS = frozenset({"v", "enabled", "rules"})
 _COUPLER_COMMON_KEYS = frozenset({"id", "on", "kind", "gain", "blocks", "curve"})
 _COUPLER_EXTRA_KEYS = {
@@ -64,12 +65,12 @@ def _check_bool(val: Any, path: str) -> bool:
     return val
 
 
-def _check_float(val: Any, path: str, *, upper: float | None = 1.0) -> float:
+def _check_float(val: Any, path: str, *, lower: float = 0.0, upper: float | None = 1.0) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{path}: expected finite number, got {val!r}")
     f = float(val)
-    if not math.isfinite(f) or f < 0.0 or (upper is not None and f > upper):
-        bound = f"[0.0, {upper}]" if upper is not None else ">= 0.0"
+    if not math.isfinite(f) or f < lower or (upper is not None and f > upper):
+        bound = f"[{lower}, {upper}]" if upper is not None else f">= {lower}"
         raise ValueError(f"{path}: value {f!r} out of {bound}")
     return f
 
@@ -238,12 +239,10 @@ class PhraseMaskSpec:
 
     @staticmethod
     def _clean(chips: Sequence[str], path: str) -> list[str]:
-        if not isinstance(chips, (list, tuple)):
-            raise ValueError(f"{path}: expected list of strings")
+        if not isinstance(chips, (list, tuple)): raise ValueError(f"{path}: expected list of strings")
         out: list[str] = []
         for idx, c in enumerate(chips):
-            if not isinstance(c, str) or not c.strip():
-                raise ValueError(f"{path}[{idx}]: chip must be a non-blank string")
+            if not isinstance(c, str) or not c.strip(): raise ValueError(f"{path}[{idx}]: chip must be a non-blank string")
             out.append(c.strip())
         return out
 
@@ -310,13 +309,17 @@ class DialSpec:
     mask: PhraseMaskSpec = PhraseMaskSpec()
     curve: TemporalCurve = TemporalCurve()
     logit_bias: float = 0.0
+    lse_anchor: str = "auto"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", _check_id(self.id, "row.id"))
         object.__setattr__(self, "on", _check_bool(self.on, f"row[{self.id}].on"))
         object.__setattr__(self, "solo", _check_bool(self.solo, f"row[{self.id}].solo"))
         object.__setattr__(self, "strength", _check_float(self.strength, f"row[{self.id}].strength"))
-        object.__setattr__(self, "logit_bias", _check_float(self.logit_bias, f"row[{self.id}].logit_bias", upper=MAX_LOGIT_BIAS))
+        if not isinstance(self.lse_anchor, str) or self.lse_anchor not in VALID_LSE_ANCHORS:
+            raise ValueError(f"row[{self.id}].lse_anchor: unsupported {self.lse_anchor!r}")
+        lb_lo = -MAX_LOGIT_BIAS if self.lse_anchor in ("base", "text") else 0.0
+        object.__setattr__(self, "logit_bias", _check_float(self.logit_bias, f"row[{self.id}].logit_bias", lower=lb_lo, upper=MAX_LOGIT_BIAS))
         if self.mask.kind == "phrase" and not self.receive.is_video_only:
             raise ValueError(f"row[{self.id}]: spatial phrase mask requires receive == ['video'] only")
 
@@ -325,6 +328,7 @@ class DialSpec:
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"id": self.id, "on": self.on, "solo": self.solo, "source": self.source.to_dict(), "strength": self.strength, "eq": list(self.eq.as_tuple()), "receive": list(self.receive.to_receive_list()), "mask": self.mask.to_dict(), "curve": self.curve.to_dict()}
         if self.logit_bias != 0.0: d["logit_bias"] = self.logit_bias
+        if self.lse_anchor != "auto": d["lse_anchor"] = self.lse_anchor
         return d
 
     @classmethod
@@ -336,7 +340,7 @@ class DialSpec:
             raw["id"], raw["on"], raw["solo"], SourceSpec.from_raw(raw["source"], f"{path}.source"),
             raw["strength"], BandEQ.from_raw(raw["eq"], f"{path}.eq"), ModalityMask.from_raw(raw["receive"], f"{path}.receive"),
             PhraseMaskSpec.from_raw(raw["mask"], f"{path}.mask"), TemporalCurve.from_raw(raw["curve"], f"{path}.curve"),
-            raw.get("logit_bias", 0.0),
+            raw.get("logit_bias", 0.0), raw.get("lse_anchor", "auto"),
         )
 
 

@@ -140,6 +140,7 @@ def compute_plan_id(stack: BrickDialStack, *, node_id: Optional[str] = None) -> 
             ).hexdigest()[:12],
             "strength": r.strength, "eq": list(r.eq.as_tuple()),
             **({"logit_bias": r.logit_bias} if getattr(r, "logit_bias", 0.0) != 0.0 else {}),
+            **({"lse_anchor": r.lse_anchor} if getattr(r, "lse_anchor", "auto") != "auto" else {}),
             "receive": list(r.receive.to_receive_list()), "mask_kind": r.mask.kind,
             "mask_invert": r.mask.invert, "curve": r.curve.to_dict(),
         }

@@ -20,7 +20,7 @@ from brick_dials.clock import eval_audio_latent_curve, eval_video_latent_curve, 
 from brick_dials.schema import BrickDialStack, CouplerSpec, DialSpec
 from brick_dials_ops import (
     MAX_PAIRWISE_DENSE_TOKENS, adapt_spatial_temporal_mask_to_video_tokens,
-    extract_layout_spans, extract_retake_receiver_gate, torch_beat_coupled_base,
+    extract_layout_spans, extract_retake_receiver_gate, match_stem_v_rms, torch_beat_coupled_base,
     torch_compose_retake, torch_group_lse_and_output, torch_mix_lse_stems, torch_pairwise_coupled_base,
 )
 from brick_dials_receipts import (
@@ -29,7 +29,9 @@ from brick_dials_receipts import (
     detect_output_only_backend, inspect_model_attention_ownership,
 )
 from brick_dials_stems import (
+    H3BrickDialStemProvider,
     expand_cfg_pos_flags as _expand_cfg_pos_flags,
+    extract_text_t as _extract_text_t,
     project_qkv_for_block as _project_qkv_for_block,
     resolve_cfg_flags as _resolve_cfg_flags,
 )
@@ -43,10 +45,13 @@ class BrickDialRuntimeContext:
         retake_info: Optional[Dict[str, Any]] = None, spatial_mask: Optional[torch.Tensor] = None,
         stem_provider: Optional[Callable[[int, torch.Tensor, Dict[str, Any]], Mapping[str, Tuple[torch.Tensor, torch.Tensor]]]] = None,
         max_pairwise_tokens: int = MAX_PAIRWISE_DENSE_TOKENS, block_size: Optional[int] = None,
+        lse_anchor_mode: str = "auto", match_v_rms: Optional[bool] = None,
     ) -> None:
         self.stack, self.receipt, self.retake_info = stack, receipt, retake_info
         self.spatial_mask = spatial_mask.detach().float().cpu() if torch.is_tensor(spatial_mask) else None
         self.stem_provider, self.max_pairwise_tokens, self.block_size = stem_provider, int(max_pairwise_tokens), block_size
+        self.lse_anchor_mode, self.match_v_rms = str(lse_anchor_mode), match_v_rms
+        self._is_projected_provider: bool = isinstance(stem_provider, H3BrickDialStemProvider)
         self._active_eval_id: int = 0
         self._seen_slots: set[Tuple[int, int, Tuple[int, int]]] = set()
 
@@ -107,24 +112,47 @@ class BrickDialRuntimeContext:
                 gate_q[aa:ab] = (float(row.strength) * float(band_g)) * ca
         return gate_q.clamp(0.0, 1.0)
 
+    def _resolve_row_anchor(self, row: DialSpec) -> str:
+        rm = str(getattr(row, "lse_anchor", "auto"))
+        if rm != "auto": return rm
+        if self.lse_anchor_mode != "auto": return self.lse_anchor_mode
+        return "text" if self._is_projected_provider else "none"
+
     def _mix_stems_and_record(
-        self, q_eval: torch.Tensor, o_base_eval: torch.Tensor, l_base_eval: torch.Tensor, *,
-        block_idx: int, rows_b: Sequence[DialSpec], row_gates_1d: Sequence[torch.Tensor],
+        self, q_eval: torch.Tensor, k_base: torch.Tensor, v_base: torch.Tensor,
+        o_base_eval: torch.Tensor, l_base_eval: torch.Tensor, *,
+        block_idx: int, spans: Mapping[str, Any], rows_b: Sequence[DialSpec], row_gates_1d: Sequence[torch.Tensor],
         kv_map: Mapping[str, Tuple[torch.Tensor, torch.Tensor]], scale: Optional[float],
         applied_rules: Sequence[str], r_gate: Optional[torch.Tensor], active_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        stem_outs, stem_lses, stem_gates, stem_biases, used_rows = [], [], [], [], []
+        stem_outs, stem_lses, stem_gates, stem_biases, stem_anchors, used_rows = [], [], [], [], [], []
+        txt_sp = spans.get("text_span")
+        has_txt = txt_sp is not None and (int(txt_sp[1]) > int(txt_sp[0]))
+        v_ref = v_base[:, :, txt_sp[0] : txt_sp[1], :] if has_txt else v_base
+        l_text_eval: Optional[torch.Tensor] = None
         for row, g_1d in zip(rows_b, row_gates_1d):
             if row.id not in kv_map:
                 raise RuntimeError(f"Active Brick Dial row {row.id!r} missing projected (K_stem, V_stem) on block {block_idx}")
             ks, vs = kv_map[row.id]
+            anc_mode = self._resolve_row_anchor(row)
+            if self.match_v_rms if self.match_v_rms is not None else (self._is_projected_provider or anc_mode != "none"):
+                vs = match_stem_v_rms(vs, v_ref)
             os_i, ls_i = torch_group_lse_and_output(q_eval, ks, vs, scale=scale)
             stem_outs.append(os_i); stem_lses.append(ls_i)
             g_sub = g_1d.index_select(0, active_idx) if active_idx is not None else g_1d
             stem_gates.append(g_sub.view(1, 1, -1))
             stem_biases.append(float(getattr(row, "logit_bias", 0.0)))
+            if anc_mode == "base": stem_anchors.append(l_base_eval)
+            elif anc_mode == "text":
+                if l_text_eval is None:
+                    l_text_eval = torch_group_lse_and_output(q_eval, k_base[:, :, txt_sp[0] : txt_sp[1], :], v_ref, scale=scale)[1] if has_txt else l_base_eval
+                stem_anchors.append(l_text_eval)
+            else: stem_anchors.append(None)
             used_rows.append(row)
-        mix = torch_mix_lse_stems(o_base_eval, l_base_eval, stem_outs, stem_lses, stem_gates, logit_biases=stem_biases)
+        mix = torch_mix_lse_stems(
+            o_base_eval, l_base_eval, stem_outs, stem_lses, stem_gates,
+            logit_biases=stem_biases, lse_anchors=stem_anchors if any(a is not None for a in stem_anchors) else None,
+        )
         self.receipt.record_active_call(block_idx=block_idx, applied_rule_ids=applied_rules, group_calls_inc=1 + len(used_rows))
         n_qh = int(l_base_eval.numel())
         r_bc = (r_gate.index_select(0, active_idx) if (r_gate is not None and active_idx is not None) else r_gate)
@@ -149,22 +177,12 @@ class BrickDialRuntimeContext:
         return mix["output"]
 
     def compute_pre_out_proj_attention(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        *,
-        block_idx: int,
-        layout: Any,
-        scale: Optional[float] = None,
-        stem_kv_by_row: Optional[Mapping[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
-        retake_gate_q: Optional[torch.Tensor] = None,
-        upstream_out: Optional[torch.Tensor] = None,
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, block_idx: int, layout: Any,
+        scale: Optional[float] = None, stem_kv_by_row: Optional[Mapping[str, Tuple[torch.Tensor, torch.Tensor]]] = None,
+        retake_gate_q: Optional[torch.Tensor] = None, upstream_out: Optional[torch.Tensor] = None,
         pairwise_eligibilities: Optional[Sequence[Tuple[str, float, torch.Tensor]]] = None,
-        branch: str = "positive",
-        eval_id: Optional[int] = None,
-        head_slice: Optional[Tuple[int, int]] = None,
-        backend_label: str = "dense_lse_pre_out_proj",
+        branch: str = "positive", eval_id: Optional[int] = None,
+        head_slice: Optional[Tuple[int, int]] = None, backend_label: str = "dense_lse_pre_out_proj",
     ) -> Tuple[Optional[torch.Tensor], bool]:
         """Single-owner pre-`out_proj` attention execution returning `(out_or_None, bypassed)`."""
         if str(branch).lower() != "positive":
@@ -218,20 +236,17 @@ class BrickDialRuntimeContext:
                 q_eval = q.index_select(2, active_idx)
                 o_base_eval, l_base_eval = torch_group_lse_and_output(q_eval, k, v, scale=scale)
                 mixed_act = self._mix_stems_and_record(
-                    q_eval, o_base_eval, l_base_eval, block_idx=block_idx, rows_b=rows_b,
+                    q_eval, k, v, o_base_eval, l_base_eval, block_idx=block_idx, spans=spans, rows_b=rows_b,
                     row_gates_1d=row_gates_1d, kv_map=kv_map, scale=scale,
                     applied_rules=applied_rules, r_gate=r_gate, active_idx=active_idx,
                 )
-                o_mix = o_base_full.clone()
-                o_mix.index_copy_(2, active_idx, mixed_act)
+                o_mix = o_base_full.clone(); o_mix.index_copy_(2, active_idx, mixed_act)
             else:
                 o_base_eval, l_base_eval = torch_group_lse_and_output(q, k, v, scale=scale)
-                if o_u_ref is None:
-                    o_u_ref = o_base_eval
+                if o_u_ref is None: o_u_ref = o_base_eval
                 o_mix = self._mix_stems_and_record(
-                    q, o_base_eval, l_base_eval, block_idx=block_idx, rows_b=rows_b,
-                    row_gates_1d=row_gates_1d, kv_map=kv_map, scale=scale,
-                    applied_rules=applied_rules, r_gate=r_gate,
+                    q, k, v, o_base_eval, l_base_eval, block_idx=block_idx, spans=spans, rows_b=rows_b,
+                    row_gates_1d=row_gates_1d, kv_map=kv_map, scale=scale, applied_rules=applied_rules, r_gate=r_gate,
                 )
         else:
             if pw_rules:
@@ -263,9 +278,8 @@ class BrickDialRuntimeContext:
             if rows_b:
                 kv_map = stem_kv_by_row if stem_kv_by_row is not None else (self.stem_provider(block_idx, q, spans) if self.stem_provider else {})
                 o_mix = self._mix_stems_and_record(
-                    q, o_base, l_base, block_idx=block_idx, rows_b=rows_b,
-                    row_gates_1d=row_gates_1d, kv_map=kv_map, scale=scale,
-                    applied_rules=applied_rules, r_gate=r_gate,
+                    q, k, v, o_base, l_base, block_idx=block_idx, spans=spans, rows_b=rows_b,
+                    row_gates_1d=row_gates_1d, kv_map=kv_map, scale=scale, applied_rules=applied_rules, r_gate=r_gate,
                 )
             else:
                 o_mix = o_base
@@ -410,51 +424,34 @@ def _install_override_seam(m: Any, ctx: BrickDialRuntimeContext) -> None:
 
 
 def attach_brick_dials_runtime(
-    model: Any,
-    stack: BrickDialStack,
-    *,
-    retake_latent: Any = None,
-    spatial_mask: Optional[torch.Tensor] = None,
+    model: Any, stack: BrickDialStack, *, retake_latent: Any = None, spatial_mask: Optional[torch.Tensor] = None,
     stem_provider: Optional[Callable[[int, torch.Tensor, Dict[str, Any]], Mapping[str, Tuple[torch.Tensor, torch.Tensor]]]] = None,
-    node_id: Optional[str] = None,
-    plan_id: Optional[str] = None,
-    use_override_seam: Optional[bool] = None,
-    max_pairwise_tokens: int = MAX_PAIRWISE_DENSE_TOKENS,
-    block_size: Optional[int] = None,
+    node_id: Optional[str] = None, plan_id: Optional[str] = None, use_override_seam: Optional[bool] = None,
+    max_pairwise_tokens: int = MAX_PAIRWISE_DENSE_TOKENS, block_size: Optional[int] = None,
+    lse_anchor_mode: str = "auto", match_v_rms: Optional[bool] = None,
 ) -> Tuple[Any, BrickDialReceipt, Dict[str, Any]]:
     """Attach the single-owner pre-`out_proj` Brick Dials seam (or exact identity bypass)."""
     pid = plan_id or compute_plan_id(stack, node_id=node_id)
     ownership = inspect_model_attention_ownership(model)
     if stack.is_globally_neutral:
         return model, BrickDialReceipt(plan_id=pid, node_id=node_id, status="bypassed"), ownership
-
     if ownership["has_brick_dials_owner"]:
-        raise RuntimeError(
-            "Duplicate Brick Dials owner detected on model: only one MAINodes_H3BrickDial may own attention dispatch."
-        )
+        raise RuntimeError("Duplicate Brick Dials owner detected on model: only one MAINodes_H3BrickDial may own attention dispatch.")
     if ownership["override"]["is_output_only_sparse"]:
-        raise RuntimeError(
-            f"Active Brick Dials Share/Coupling is unsupported on output-only sparse backend "
-            f"({ownership['override']['output_only_reason']}): backend exposes no LSE normalizer."
-        )
+        raise RuntimeError(f"Active Brick Dials Share/Coupling is unsupported on output-only sparse backend ({ownership['override']['output_only_reason']}): backend exposes no LSE normalizer.")
 
     retake_info = extract_retake_receiver_gate(retake_latent) if retake_latent is not None else None
-    receipt = BrickDialReceipt(
-        plan_id=pid, node_id=node_id, status="pending",
-        backend_requested=ownership["override"]["name"] or "dense_lse",
-    )
+    receipt = BrickDialReceipt(plan_id=pid, node_id=node_id, status="pending", backend_requested=ownership["override"]["name"] or "dense_lse")
     ctx = BrickDialRuntimeContext(
         stack, receipt, retake_info=retake_info, spatial_mask=spatial_mask,
         stem_provider=stem_provider, max_pairwise_tokens=max_pairwise_tokens, block_size=block_size,
+        lse_anchor_mode=lse_anchor_mode, match_v_rms=match_v_rms,
     )
     active_blocks = ctx.all_active_blocks()
     for bi in active_blocks:
         existing = ownership["block_owners"].get(bi)
         if existing is not None and not existing.get("composable", False):
-            raise RuntimeError(
-                f"Room KV / direct-forward owner ({existing['kind']}: {existing['name']}) on block {bi} "
-                f"lacks a certified pre-out_proj LSE seam; active Brick Dials cannot silently bypass it."
-            )
+            raise RuntimeError(f"Room KV / direct-forward owner ({existing['kind']}: {existing['name']}) on block {bi} lacks a certified pre-out_proj LSE seam; active Brick Dials cannot silently bypass it.")
 
     m = model.clone()
     if hasattr(m, "model_options") and isinstance(m.model_options, dict):
@@ -464,15 +461,14 @@ def attach_brick_dials_runtime(
         topts = dict(transformer_options) if isinstance(transformer_options, dict) else {}
         cfg_mode, cfg_pos_flags = _resolve_cfg_flags(topts)
         topts["cond_or_uncond_branch"] = cfg_mode
-        topts[BRICK_DIALS_WRAPPER_KEY] = {
-            "ctx": ctx,
-            "eval_id": ctx.begin_eval(),
-            "cfg_mode": cfg_mode,
-            "cfg_pos_flags": cfg_pos_flags,
-        }
+        topts[BRICK_DIALS_WRAPPER_KEY] = {"ctx": ctx, "eval_id": ctx.begin_eval(), "cfg_mode": cfg_mode, "cfg_pos_flags": cfg_pos_flags}
+        if hasattr(ctx.stem_provider, "set_text_timestep"):
+            ctx.stem_provider.set_text_timestep(_extract_text_t(timestep))
         try:
             return executor(x, timestep, context, topts, *args, **kwargs)
         finally:
+            if hasattr(ctx.stem_provider, "set_text_timestep"):
+                ctx.stem_provider.set_text_timestep(None)
             ctx.end_eval()
             topts.pop(BRICK_DIALS_WRAPPER_KEY, None)
 

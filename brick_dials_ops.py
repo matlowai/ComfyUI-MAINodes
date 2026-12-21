@@ -129,38 +129,20 @@ def torch_beat_coupled_base(
     device, acc_dt = q.device, _accum_dtype(q)
     q_len, k_len = int(q.shape[2]), int(k.shape[2])
     vq = video_q_mask.to(device=device, dtype=torch.bool).reshape(1, 1, q_len)
-    al = (
-        audio_l_k_mask.to(device=device, dtype=torch.bool).reshape(k_len)
-        if audio_l_k_mask is not None
-        else torch.zeros(k_len, device=device, dtype=torch.bool)
-    )
-    ar = (
-        audio_r_k_mask.to(device=device, dtype=torch.bool).reshape(k_len)
-        if audio_r_k_mask is not None
-        else torch.zeros(k_len, device=device, dtype=torch.bool)
-    )
-    if bool((al & ar).any().item()):
-        raise ValueError("audio_l_k_mask and audio_r_k_mask must be disjoint")
+    al = audio_l_k_mask.to(device=device, dtype=torch.bool).reshape(k_len) if audio_l_k_mask is not None else torch.zeros(k_len, device=device, dtype=torch.bool)
+    ar = audio_r_k_mask.to(device=device, dtype=torch.bool).reshape(k_len) if audio_r_k_mask is not None else torch.zeros(k_len, device=device, dtype=torch.bool)
+    if bool((al & ar).any().item()): raise ValueError("audio_l_k_mask and audio_r_k_mask must be disjoint")
 
     a_l = torch.ones((1, 1, q_len), device=device, dtype=acc_dt)
     a_r = torch.ones((1, 1, q_len), device=device, dtype=acc_dt)
     applied: List[str] = []
     for rule in active:
-        cq = (
-            curve_q_by_rule[rule.id].to(device=device, dtype=acc_dt).reshape(1, 1, q_len)
-            if (curve_q_by_rule and rule.id in curve_q_by_rule)
-            else torch.ones((1, 1, q_len), device=device, dtype=acc_dt)
-        )
+        cq = curve_q_by_rule[rule.id].to(device=device, dtype=acc_dt).reshape(1, 1, q_len) if (curve_q_by_rule and rule.id in curve_q_by_rule) else torch.ones((1, 1, q_len), device=device, dtype=acc_dt)
         factor = torch.where(vq, 1.0 + (float(rule.gain) - 1.0) * cq, torch.ones_like(cq))
         hit = False
-        if "audio_l" in rule.channels and bool(al.any().item()):
-            a_l = a_l * factor
-            hit = True
-        if "audio_r" in rule.channels and bool(ar.any().item()):
-            a_r = a_r * factor
-            hit = True
-        if hit:
-            applied.append(rule.id)
+        if "audio_l" in rule.channels and bool(al.any().item()): a_l, hit = a_l * factor, True
+        if "audio_r" in rule.channels and bool(ar.any().item()): a_r, hit = a_r * factor, True
+        if hit: applied.append(rule.id)
 
     if not applied:
         o0, l0 = torch_group_lse_and_output(q, k, v, scale=scale)
@@ -168,17 +150,11 @@ def torch_beat_coupled_base(
 
     rest = ~(al | ar)
     g_outs, g_lses, g_facs = [], [], []
-    for mask_k, fac in (
-        (rest, torch.ones((1, 1, q_len), device=device, dtype=acc_dt)),
-        (al, a_l),
-        (ar, a_r),
-    ):
+    for mask_k, fac in ((rest, torch.ones((1, 1, q_len), device=device, dtype=acc_dt)), (al, a_l), (ar, a_r)):
         if bool(mask_k.any().item()):
             idx = torch.nonzero(mask_k, as_tuple=False).flatten()
             og, lg = torch_group_lse_and_output(q, k.index_select(2, idx), v.index_select(2, idx), scale=scale)
-            g_outs.append(og)
-            g_lses.append(lg)
-            g_facs.append(fac)
+            g_outs.append(og); g_lses.append(lg); g_facs.append(fac)
 
     o_c, l_c = _merge_disjoint_lse_groups(g_outs, g_lses, g_facs, out_dtype=v.dtype)
     return o_c, l_c, tuple(applied)
@@ -222,17 +198,34 @@ def torch_pairwise_coupled_base(
     return out, lse, tuple(rid for rid, _, _ in active)
 
 
+def match_stem_v_rms(
+    v_stem: torch.Tensor, v_ref: torch.Tensor, *, eps: float = 1e-6, min_scale: float = 0.05, max_scale: float = 20.0,
+) -> torch.Tensor:
+    """Per-head RMS-match `v_stem` `[B, H, S_stem, D]` to live block `v_ref` `[B, H, S_ref, D]`."""
+    acc_dt = _accum_dtype(v_stem)
+    vs_f, vr_f = v_stem.to(acc_dt), v_ref.to(device=v_stem.device, dtype=acc_dt)
+    if int(vr_f.shape[0]) != int(vs_f.shape[0]):
+        if int(vs_f.shape[0]) == 1: vs_f = vs_f.expand(int(vr_f.shape[0]), -1, -1, -1)
+        elif int(vr_f.shape[0]) == 1: vr_f = vr_f.expand(int(vs_f.shape[0]), -1, -1, -1)
+    rms_stem = torch.sqrt(vs_f.pow(2).mean(dim=(-2, -1), keepdim=True) + eps)
+    rms_ref = torch.sqrt(vr_f.pow(2).mean(dim=(-2, -1), keepdim=True) + eps)
+    return (vs_f * (rms_ref / rms_stem).clamp(min=float(min_scale), max=float(max_scale))).to(dtype=v_stem.dtype)
+
+
 def torch_mix_lse_stems(
     base_out: torch.Tensor, base_lse: torch.Tensor,
     stem_outs: Sequence[torch.Tensor], stem_lses: Sequence[torch.Tensor],
     stem_gates: Sequence[torch.Tensor | float], *, active_stem_mask: Optional[Sequence[bool]] = None,
     logit_biases: Optional[Sequence[float]] = None,
+    lse_anchors: Optional[Sequence[Optional[torch.Tensor]]] = None,
 ) -> Dict[str, Any]:
-    """Exact §3.3 RAMP LSE mass-conserving simultaneous stem mixer in PyTorch (with optional logit_biases)."""
+    """Exact §3.3 RAMP LSE mass-conserving simultaneous stem mixer (with optional LSE anchoring & logit_biases)."""
     if not (len(stem_outs) == len(stem_lses) == len(stem_gates)):
         raise ValueError("stem_outs, stem_lses, and stem_gates must have equal length")
     if logit_biases is not None and len(logit_biases) != len(stem_lses):
         raise ValueError("logit_biases must have equal length to stem_lses")
+    if lse_anchors is not None and len(lse_anchors) != len(stem_lses):
+        raise ValueError("lse_anchors must have equal length to stem_lses")
 
     keep_idx = list(range(len(stem_outs))) if active_stem_mask is None else [i for i, fl in enumerate(active_stem_mask) if bool(fl)]
     acc_dt = base_lse.dtype
@@ -258,9 +251,16 @@ def torch_mix_lse_stems(
     biased_lses: List[torch.Tensor] = [base_lse]
     for i in keep_idx:
         li = stem_lses[i].to(device=base_lse.device, dtype=acc_dt)
+        anc_i = lse_anchors[i] if lse_anchors is not None else None
+        if anc_i is not None:
+            if bool(torch.isnan(li).any().item()) or bool(torch.isposinf(li).any().item()):
+                raise ValueError("Non-finite (+inf or NaN) LSE encountered")
+            anc_t = torch.broadcast_to(anc_i.to(device=base_lse.device, dtype=acc_dt), base_lse.shape)
+            li = torch.where(torch.isneginf(li), li, anc_t)
         if logit_biases is not None:
             bi = float(logit_biases[i])
-            if not math.isfinite(bi) or bi < 0.0: raise ValueError(f"Stem {i}: logit_bias must be finite and >= 0.0, got {bi!r}")
+            if not math.isfinite(bi) or (anc_i is None and bi < 0.0):
+                raise ValueError(f"Stem {i}: logit_bias must be finite{' and >= 0.0' if anc_i is None else ''}, got {bi!r}")
             if bi != 0.0: li = li + bi
         biased_lses.append(li)
     lse_stack = torch.stack(biased_lses, dim=0)
@@ -452,38 +452,29 @@ def extract_retake_receiver_gate(retake_latent: Any) -> Optional[Dict[str, Any]]
         return None
     if not isinstance(retake_latent, Mapping) or "noise_mask" not in retake_latent:
         raise ValueError("retake_latent must be a LATENT dict containing 'noise_mask'")
-    nm = retake_latent["noise_mask"]
-    is_nested = False
+    nm, is_nested = retake_latent["noise_mask"], False
     if hasattr(nm, "unbind") and getattr(nm, "is_nested", False):
-        parts = nm.unbind()
-        v_mask, a_mask, is_nested = parts[0], (parts[1] if len(parts) >= 2 else None), True
+        parts = nm.unbind(); v_mask, a_mask, is_nested = parts[0], (parts[1] if len(parts) >= 2 else None), True
     elif isinstance(nm, (tuple, list)):
         v_mask, a_mask, is_nested = nm[0], (nm[1] if len(nm) >= 2 else None), True
     else:
         v_mask, a_mask = nm, None
-
-    if not torch.is_tensor(v_mask):
-        raise ValueError("retake_latent['noise_mask'] video mask must be a Tensor")
+    if not torch.is_tensor(v_mask): raise ValueError("retake_latent['noise_mask'] video mask must be a Tensor")
     vm = v_mask.detach().float().cpu()
     if vm.ndim == 5:
         _, _, lt, lh, lw = vm.shape
         ph_pad, pw_pad = lh + (lh % 2), lw + (lw % 2)
-        if ph_pad != lh or pw_pad != lw:
-            vm = F.pad(vm, (0, pw_pad - lw, 0, ph_pad - lh), mode="replicate")
+        if ph_pad != lh or pw_pad != lw: vm = F.pad(vm, (0, pw_pad - lw, 0, ph_pad - lh), mode="replicate")
         v_patch = vm[0, 0].reshape(lt, ph_pad // 2, 2, pw_pad // 2, 2).mean(dim=(2, 4)).clamp(0.0, 1.0).reshape(-1)
-    elif vm.ndim == 1:
-        v_patch = vm.clamp(0.0, 1.0)
-    else:
-        raise ValueError(f"Unsupported retake video noise_mask shape: {tuple(vm.shape)}")
-
+    elif vm.ndim == 1: v_patch = vm.clamp(0.0, 1.0)
+    else: raise ValueError(f"Unsupported retake video noise_mask shape: {tuple(vm.shape)}")
     a_gate = a_mask.detach().float().cpu().reshape(-1).clamp(0.0, 1.0) if torch.is_tensor(a_mask) else None
     meta = retake_latent.get("kvdeck_surgical_retake_meta")
     return {
         "video_gate_1d": v_patch, "audio_gate_1d": a_gate, "is_nested_av": is_nested,
         "meta": dict(meta) if isinstance(meta, Mapping) else None,
         "summary": {
-            "video_tokens": int(v_patch.numel()),
-            "locked_video_tokens": int((v_patch == 0.0).sum().item()),
+            "video_tokens": int(v_patch.numel()), "locked_video_tokens": int((v_patch == 0.0).sum().item()),
             "has_audio_gate": a_gate is not None, "is_nested_av": is_nested,
             "boundary": dict(meta["boundary"]) if isinstance(meta, Mapping) and isinstance(meta.get("boundary"), Mapping) else None,
         },
