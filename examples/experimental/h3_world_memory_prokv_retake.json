@@ -1392,7 +1392,7 @@
         "text": ""
       },
       "widgets_values": [
-        "CLOWN / GEIRU DEPENDENCY (>= 1.1.49):\nH3ClownLateLock was merged into H3ClownKeyframe.\nIf ComfyUI shows a missing node or widget mismatch error on H3ClownKeyframe, UPDATE geiru_context_suite (Clown) to >= 1.1.49!"
+        "CLOWN / GEIRU DEPENDENCY (>= 1.1.49):\nThe old late-lock node was merged into H3ClownKeyframe.\nIf ComfyUI shows a missing node or widget mismatch error on H3ClownKeyframe, UPDATE geiru_context_suite (Clown) to >= 1.1.49!"
       ]
     }
   ],
