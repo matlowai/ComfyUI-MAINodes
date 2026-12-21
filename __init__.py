@@ -61,7 +61,7 @@ for _mod in ("window_loop", "window_expand", "timeline.nodes",
              "h3_measure", "h3_mask_conv", "h3_core_compat",
              "h3_guide_anchor", "h3_cond_strength", "h3_fast_antispaghetti", "h3_accel", "flow",
              "kvdeck_text_bricks", "brick_dials_nodes", "h3_diff_branch_alpha", "nodes_e8_e2m1_loader", "nodes_h3_crystal_lora",
-             "nodes_h3_world_memory_bridge", *_snap):
+             "nodes_h3_world_memory_bridge", "h3_true_clock_speed", *_snap):
     try:
         _m = __import__(f"{__name__}.{_mod}", fromlist=["*"])
     except Exception as _e:                       # an alpha module must never
