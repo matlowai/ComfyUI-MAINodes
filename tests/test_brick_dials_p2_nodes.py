@@ -127,7 +127,7 @@ def _beat_rule_dict(rid: str = "beat1", *, gain: float = 1.5, blocks=(15, 29), c
 def test_p2_hygiene_loc_cap_and_zero_torch_invariants():
     all_files = [
         *(REPO_ROOT / "brick_dials" / f for f in ("__init__.py", "schema.py", "clock.py", "mass.py", "coupling.py", "mask_geometry.py")),
-        *(REPO_ROOT / f for f in ("brick_dials_receipts.py", "brick_dials_ops.py", "brick_dials_runtime.py", "brick_dials_nodes.py")),
+        *(REPO_ROOT / f for f in ("brick_dials_receipts.py", "brick_dials_ops.py", "brick_dials_runtime.py", "brick_dials_nodes.py", "brick_dials_stems.py", "brick_dials_stem_manifold.py")),
         REPO_ROOT / "tests" / "test_brick_dials_p2_nodes.py",
     ]
     for fpath in all_files:

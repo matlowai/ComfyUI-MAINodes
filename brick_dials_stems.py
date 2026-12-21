@@ -3,13 +3,14 @@
 
 Projects inline CLIP text prompts (`source.kind == "text"`) and wired `KVDECK_TEXT_BRICK`
 tensors (`source.kind == "brick"`) through the target model's exact text-input path
-(`condition_proj` + `token_refiner`, or `txt_in`, or `preprocess_text_embeds`) and each
-active block's actual `norm1` + `attn.qkv_proj` (supporting standard `nn.Linear`, quantized
-ComfyUI `Linear`, and `AlphaV03CrystalLinear`) + `attn.k_norm` (exact `num_heads`, `head_dim`,
-`Sv == Sk`, NO RoPE on stem text tokens).
+(`condition_proj` + `token_refiner`, or `txt_in`, or `preprocess_text_embeds`) and then
+propagates the compact stem text stream `[S_txt, D_model]` natively through
+`blocks[0..max_needed]` via exact text-modality self-attention, 1D text RoPE, SwiGLU MLP,
+and row-1 text AdaLN (`SEG_TAG['text'] == 1`) so `(K_stem^(b), V_stem^(b))` live in the
+true Block-`b` representation manifold.
 
-All caches use `weakref.WeakKeyDictionary` keyed by model/block module objects (zero
-`id(tensor)` aliasing and zero dangling VRAM on offload).
+All caches are strictly bounded: `WeakKeyDictionary` for Block-0 refined embeds on CPU,
+and a single-slot per-step `(id(dm), t_v)` cache cleared automatically in `finally:`.
 """
 from __future__ import annotations
 
@@ -19,8 +20,17 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import torch
 
-from brick_dials.schema import BrickDialStack
+from brick_dials.clock import resolve_band_eq_gain
+from brick_dials.schema import BrickDialStack, DialSpec
 from brick_dials_receipts import BRICK_DIALS_WRAPPER_KEY
+from brick_dials_stem_manifold import (
+    _call_module_safe,
+    _compute_text_adaln_shift_scale,
+    _first_real_param,
+    _module_handles_device_cast,
+    _project_block_stem_kv,
+    propagate_stem_text_blocks,
+)
 
 
 def resolve_cfg_flags(topts: Mapping[str, Any]) -> Tuple[str, Optional[Tuple[bool, ...]]]:
@@ -143,58 +153,6 @@ def _extract_brick_embed(brick_obj: Any, *, clip: Any, row_id: str, socket_name:
     return None
 
 
-def _module_handles_device_cast(mod: Any) -> bool:
-    if getattr(mod, "comfy_cast_weights", False) or getattr(mod, "comfy_force_forward", False):
-        return True
-    if hasattr(mod, "modules"):
-        for sub in mod.modules():
-            if getattr(sub, "comfy_cast_weights", False) or getattr(sub, "comfy_force_forward", False):
-                return True
-    return False
-
-
-def _first_real_param(mod: Any) -> Optional[torch.Tensor]:
-    if not hasattr(mod, "parameters"):
-        return None
-    for p in mod.parameters():
-        if torch.is_tensor(p) and p.device.type != "meta" and p.numel() > 0:
-            return p
-    return None
-
-
-def _call_module_safe(
-    mod: Any,
-    x: torch.Tensor,
-    target_device: torch.device,
-    target_dtype: torch.dtype,
-    *,
-    extra_kwargs: Optional[Dict[str, Any]] = None,
-) -> torch.Tensor:
-    """Invoke a linear/norm/refiner module cleanly across nn.Linear, ComfyUI ops, and AlphaV03CrystalLinear."""
-    kw = extra_kwargs or {}
-    saved_audio_slice = None
-    has_audio_slice = hasattr(mod, "_audio_token_slice")
-    if has_audio_slice:
-        saved_audio_slice = getattr(mod, "_audio_token_slice")
-        if saved_audio_slice is not None:
-            setattr(mod, "_audio_token_slice", None)
-    try:
-        if _module_handles_device_cast(mod):
-            out = mod(x.to(device=target_device, dtype=target_dtype), **kw)
-            return out.to(device=target_device, dtype=target_dtype)
-        p = _first_real_param(mod)
-        if p is not None:
-            run_dev = p.device
-            run_dt = p.dtype if p.is_floating_point() else target_dtype
-            out = mod(x.to(device=run_dev, dtype=run_dt), **kw)
-            return out.to(device=target_device, dtype=target_dtype)
-        out = mod(x.to(device=target_device, dtype=target_dtype), **kw)
-        return out.to(device=target_device, dtype=target_dtype)
-    finally:
-        if has_audio_slice and saved_audio_slice is not None:
-            setattr(mod, "_audio_token_slice", saved_audio_slice)
-
-
 def _infer_qkv_in_features(attn: Any, dm: Any) -> int:
     qkv = getattr(attn, "qkv_proj", None)
     in_f = getattr(qkv, "in_features", None)
@@ -258,74 +216,8 @@ def extract_text_t(timestep: Any) -> Optional[float]:
     return 1.0 - sigma_v
 
 
-def _compute_text_adaln_shift_scale(
-    dm: Any, block: Any, text_t: Optional[float], device: torch.device, dtype: torch.dtype
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """Compute block text-modality AdaLN `(shift_msa, scale_msa)` (SEG_TAG['text'] == 1) when exposed."""
-    if text_t is None:
-        return None
-    adaln_proj = getattr(block, "adaln_proj", None)
-    time_emb_fn = getattr(dm, "_time_embedding", None)
-    if adaln_proj is None or not callable(time_emb_fn):
-        return None
-    with torch.no_grad():
-        t_emb = time_emb_fn([float(text_t)], device, dtype)
-        p = _first_real_param(adaln_proj)
-        if p is not None and not _module_handles_device_cast(adaln_proj):
-            t_in = t_emb.to(device=p.device, dtype=p.dtype if p.is_floating_point() else dtype)
-        else:
-            t_in = t_emb.to(device=device)
-        mods = adaln_proj(t_in)
-        if not isinstance(mods, (tuple, list)) or len(mods) < 2:
-            return None
-        shift_msa, scale_msa = mods[0], mods[1]
-        row_idx = 1 if int(shift_msa.shape[0]) >= 3 else 0
-        shift_txt = shift_msa[row_idx].to(device=device, dtype=dtype)
-        scale_txt = scale_msa[row_idx].to(device=device, dtype=dtype)
-        if not (bool(torch.isfinite(shift_txt).all().item()) and bool(torch.isfinite(scale_txt).all().item())):
-            return None
-        return shift_txt, scale_txt
-
-
-def _project_block_stem_kv(
-    block: Any,
-    h_model: torch.Tensor,
-    device: torch.device,
-    dtype: torch.dtype,
-    *,
-    text_adaln: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Project `[S_txt, D_model]` through `block.norm1` (+ optional text AdaLN) + `attn.qkv_proj` + `attn.k_norm` (NO RoPE)."""
-    attn = block.attn
-    heads, head_dim = int(attn.heads), int(attn.head_dim)
-    inner = heads * head_dim
-    s_txt = int(h_model.shape[0])
-    with torch.no_grad():
-        norm1 = getattr(block, "norm1", None)
-        h_in = _call_module_safe(norm1, h_model, device, dtype) if norm1 is not None else h_model.to(device=device, dtype=dtype)
-        if text_adaln is not None:
-            shift_txt, scale_txt = text_adaln
-            h_in = h_in * (1.0 + scale_txt) + shift_txt
-        qkv = _call_module_safe(attn.qkv_proj, h_in, device, dtype)
-        if int(qkv.shape[-1]) != 3 * inner:
-            raise RuntimeError(
-                f"Unexpected qkv_proj output width {int(qkv.shape[-1])} != 3 * heads({heads}) * head_dim({head_dim})"
-            )
-        _, k_flat, v_flat = qkv.split(inner, dim=-1)
-        k_3d = k_flat.view(s_txt, heads, head_dim)
-        v_3d = v_flat.view(s_txt, heads, head_dim)
-        k_norm = getattr(attn, "k_norm", None)
-        if k_norm is not None:
-            k_3d = _call_module_safe(k_norm, k_3d, device, dtype)
-        k_stem = k_3d.transpose(0, 1).unsqueeze(0).contiguous()
-        v_stem = v_3d.transpose(0, 1).unsqueeze(0).contiguous()
-    if int(k_stem.shape[2]) != int(v_stem.shape[2]) or tuple(k_stem.shape) != (1, heads, s_txt, head_dim):
-        raise RuntimeError(f"Projected stem KV geometry mismatch: k={tuple(k_stem.shape)}, v={tuple(v_stem.shape)}")
-    return k_stem, v_stem
-
-
 class H3BrickDialStemProvider:
-    """Real MiniMax-H3 `(K_stem, V_stem)` provider with `WeakKeyDictionary` model/block caches."""
+    """Real MiniMax-H3 `(K_stem^(b), V_stem^(b))` provider with native `blocks[0..b-1]` manifold propagation."""
 
     def __init__(
         self,
@@ -335,6 +227,7 @@ class H3BrickDialStemProvider:
         missing_errors_by_row: Dict[str, str],
     ) -> None:
         self._stack = stack
+        self._rows_by_id: Dict[str, DialSpec] = {r.id: r for r in stack.active_rows}
         dm = model.get_model_object("diffusion_model") if hasattr(model, "get_model_object") else getattr(model, "diffusion_model", None)
         if dm is None and hasattr(model, "model"):
             dm = getattr(model.model, "diffusion_model", None)
@@ -357,13 +250,25 @@ class H3BrickDialStemProvider:
         self._refined_cache: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, str, int], torch.Tensor]]" = (
             weakref.WeakKeyDictionary()
         )
-        self._block_kv_cache: "weakref.WeakKeyDictionary[Any, Dict[Tuple[str, str, Any], Tuple[Optional[float], torch.Tensor, torch.Tensor]]]" = (
-            weakref.WeakKeyDictionary()
-        )
+        # Single-slot per-step cache keyed by `(id(dm), t_v_key, str(dtype), precision_tier)`.
+        # Cleared automatically in `set_text_timestep(None)` (called inside `dm_wrapper`'s `finally:`).
+        self._step_cache_key: Optional[Tuple[int, Optional[float], str, Any]] = None
+        self._step_kv_cache: Dict[Tuple[str, int], Tuple[torch.Tensor, torch.Tensor]] = {}
         self._current_text_t: Optional[float] = None
 
+    def clear_step_cache(self) -> None:
+        self._step_kv_cache.clear()
+        self._step_cache_key = None
+
     def set_text_timestep(self, text_t: Optional[float]) -> None:
-        self._current_text_t = None if text_t is None else float(text_t)
+        if text_t is None:
+            self._current_text_t = None
+            self.clear_step_cache()
+            return
+        new_t = float(text_t)
+        if self._current_text_t is None or round(new_t, 5) != round(self._current_text_t, 5):
+            self.clear_step_cache()
+        self._current_text_t = new_t
 
     def _get_diffusion_model(self) -> Any:
         dm = self._dm_ref() if self._dm_ref is not None else self._dm_fallback
@@ -403,48 +308,43 @@ class H3BrickDialStemProvider:
         spans: Mapping[str, Any],
     ) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
         dm = self._get_diffusion_model()
-        block = dm.blocks[int(block_idx)]
+        bi = int(block_idx)
+        block = dm.blocks[bi]
         attn = block.attn
         device, dtype = q.device, q.dtype
         batch_sz = int(q.shape[0])
         d_model = _infer_qkv_in_features(attn, dm)
         precision_tier = getattr(getattr(attn, "qkv_proj", None), "active_precision_tier", None)
 
-        attn_bucket: Optional[Dict[Tuple[str, str, Any], Tuple[torch.Tensor, torch.Tensor]]] = None
-        try:
-            attn_bucket = self._block_kv_cache.get(attn)
-            if attn_bucket is None:
-                attn_bucket = {}
-                self._block_kv_cache[attn] = attn_bucket
-        except TypeError:
-            attn_bucket = None
+        t_key = round(self._current_text_t, 5) if self._current_text_t is not None else None
+        step_key = (id(dm), t_key, str(dtype), precision_tier)
+        if self._step_cache_key != step_key:
+            self._step_kv_cache.clear()
+            self._step_cache_key = step_key
 
-        from brick_dials.clock import resolve_band_eq_gain
-
-        text_adaln = _compute_text_adaln_shift_scale(dm, block, self._current_text_t, device, dtype)
-        t_key = round(self._current_text_t, 5) if (text_adaln is not None and self._current_text_t is not None) else None
-        target_row_ids = [r.id for r in self._stack.active_rows if resolve_band_eq_gain(r.eq, int(block_idx)) > 0.0]
+        target_row_ids = [r.id for r in self._stack.active_rows if resolve_band_eq_gain(r.eq, bi) > 0.0]
+        n_blocks = len(dm.blocks)
         out: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
         for row_id in target_row_ids:
             if row_id in self._missing_errors_by_row:
                 raise RuntimeError(self._missing_errors_by_row[row_id])
             if row_id not in self._raw_embeds_by_row:
                 continue
-            kv_key = (row_id, str(dtype), precision_tier)
-            cached = attn_bucket.get(kv_key) if attn_bucket is not None else None
-            if cached is not None and cached[0] == t_key:
-                _, k_cpu, v_cpu = cached
-                k_stem = k_cpu.to(device=device, dtype=dtype)
-                v_stem = v_cpu.to(device=device, dtype=dtype)
-            else:
-                h_model = self._get_refined_embed(dm, row_id, d_model, device, dtype)
-                k_stem, v_stem = _project_block_stem_kv(block, h_model, device, dtype, text_adaln=text_adaln)
-                if attn_bucket is not None:
-                    attn_bucket[kv_key] = (
-                        t_key,
-                        k_stem.detach().to(device="cpu").contiguous(),
-                        v_stem.detach().to(device="cpu").contiguous(),
-                    )
+            entry = self._step_kv_cache.get((row_id, bi))
+            if entry is None:
+                row = self._rows_by_id[row_id]
+                needed = sorted({b for b in row.eq.active_block_indices() if 0 <= b < n_blocks} | {bi})
+                h_0 = self._get_refined_embed(dm, row_id, d_model, device, dtype)
+                kv_by_block = propagate_stem_text_blocks(
+                    dm, h_0, needed, text_t=self._current_text_t, device=device, dtype=dtype
+                )
+                for b_done, kv_pair in kv_by_block.items():
+                    self._step_kv_cache[(row_id, b_done)] = kv_pair
+                entry = self._step_kv_cache[(row_id, bi)]
+            k_stem, v_stem = entry
+            if k_stem.device != device or k_stem.dtype != dtype:
+                k_stem = k_stem.to(device=device, dtype=dtype)
+                v_stem = v_stem.to(device=device, dtype=dtype)
             if batch_sz > 1 and int(k_stem.shape[0]) == 1:
                 k_stem = k_stem.expand(batch_sz, -1, -1, -1)
                 v_stem = v_stem.expand(batch_sz, -1, -1, -1)

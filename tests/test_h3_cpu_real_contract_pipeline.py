@@ -1267,4 +1267,254 @@ def test_h3_brick_dial_look_block_lse_deficit_v_rms_and_adaln_contract() -> None
         parse_rack_json(json.dumps({"v": 1, "enabled": True, "rows": [dict(row_anc, lse_anchor="bogus")]}))
 
 
+def test_brick_dials_stem_manifold_propagation_multi_block_contract() -> None:
+    """Real-contract CPU test: `H3BrickDialStemProvider` propagates stem text through `blocks[0..b-1]`."""
+    import json
+    import types
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from brick_dials_nodes import MAINodes_H3BrickDial
+    from brick_dials_receipts import BRICK_DIALS_WRAPPER_KEY
+    from brick_dials_stem_manifold import (
+        _project_block_stem_kv,
+        apply_split_half_partial_rope,
+        build_text_rope_cos_sin,
+        propagate_stem_text_blocks,
+    )
+
+    hidden, text_dim, t_dim, n_heads, h_dim, ffn_dim = 64, 32, 16, 4, 16, 96
+    n_blocks = 36
+
+    class _RMSNorm(nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-5) -> None:
+            super().__init__()
+            self.eps = eps
+            self.weight = nn.Parameter(torch.ones(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight.to(x.dtype)
+
+    class _SwiGLUMLP(nn.Module):
+        def __init__(self, d_in: int, d_ffn: int, gen: torch.Generator) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(d_in, d_ffn * 2, bias=False)
+            self.fc2 = nn.Linear(d_ffn, d_in, bias=False)
+            self.fc1._audio_token_slice = (2, 4)  # Verify stem propagation masks & restores audio slice!
+            with torch.no_grad():
+                self.fc1.weight.normal_(0.0, 0.15, generator=gen)
+                self.fc2.weight.normal_(0.0, 0.15, generator=gen)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            assert self.fc1._audio_token_slice is None, "audio_token_slice must be masked during stem propagation!"
+            a, b = self.fc1(x).chunk(2, dim=-1)
+            return self.fc2(F.silu(a) * b)
+
+    class _FullAdalnProj(nn.Module):
+        def __init__(self, td: int, d: int, gen: torch.Generator) -> None:
+            super().__init__()
+            self.expand, self.modalities, self.hidden = 6, 3, d
+            self.linear = nn.Linear(td, 6 * d * 3, bias=True)
+            with torch.no_grad():
+                self.linear.weight.normal_(0.0, 0.08, generator=gen)
+                self.linear.bias.zero_()
+                # Populate modality row 1 (SEG_TAG['text'] == 1) with non-zero shift/scale/gate for MSA & MLP
+                off = 1 * (6 * d)
+                self.linear.bias[off + 0 * d : off + 1 * d] = 0.08   # shift_msa
+                self.linear.bias[off + 1 * d : off + 2 * d] = 0.12   # scale_msa
+                self.linear.bias[off + 2 * d : off + 3 * d] = 0.35   # gate_msa
+                self.linear.bias[off + 3 * d : off + 4 * d] = -0.05  # shift_mlp
+                self.linear.bias[off + 4 * d : off + 5 * d] = 0.10   # scale_mlp
+                self.linear.bias[off + 5 * d : off + 6 * d] = 0.30   # gate_mlp
+
+        def forward(self, t_emb: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+            x = self.linear(F.silu(t_emb)).view(t_emb.shape[0] * self.modalities, self.expand * self.hidden)
+            return x.chunk(self.expand, dim=-1)
+
+    class _FullAttn(nn.Module):
+        def __init__(self, d: int, heads: int, hd: int, gen: torch.Generator) -> None:
+            super().__init__()
+            self.heads, self.head_dim = heads, hd
+            inner = heads * hd
+            self.qkv_proj = nn.Linear(d, inner * 3, bias=False)
+            self.q_norm, self.k_norm = _RMSNorm(hd), _RMSNorm(hd)
+            self.out_proj = nn.Linear(inner, d, bias=False)
+            self.qkv_proj._audio_token_slice = (1, 3)
+            with torch.no_grad():
+                self.qkv_proj.weight.normal_(0.0, 0.15, generator=gen)
+                self.out_proj.weight.normal_(0.0, 0.15, generator=gen)
+
+        def forward(self, x: Any, rope_freqs: Any = None, transformer_options: Any = None) -> torch.Tensor:
+            xt = x.pop() if isinstance(x, list) else x
+            s, inner = int(xt.shape[0]), self.heads * self.head_dim
+            qb, kb, vb = self.qkv_proj(xt).split(inner, dim=-1)
+            qb = self.q_norm(qb.view(s, self.heads, self.head_dim)).transpose(0, 1).unsqueeze(0)
+            kb = self.k_norm(kb.view(s, self.heads, self.head_dim)).transpose(0, 1).unsqueeze(0)
+            vb = vb.view(s, self.heads, self.head_dim).transpose(0, 1).unsqueeze(0)
+            ob = F.scaled_dot_product_attention(qb, kb, vb, scale=float(self.head_dim) ** -0.5)
+            return self.out_proj(ob.squeeze(0).transpose(0, 1).reshape(s, inner))
+
+    class _FullDiTBlock(nn.Module):
+        def __init__(self, gen: torch.Generator) -> None:
+            super().__init__()
+            self.norm1 = _RMSNorm(hidden)
+            self.norm2 = _RMSNorm(hidden)
+            self.attn = _FullAttn(hidden, n_heads, h_dim, gen)
+            self.mlp = _SwiGLUMLP(hidden, ffn_dim, gen)
+            self.adaln_proj = _FullAdalnProj(t_dim, hidden, gen)
+
+    class _FullDiT(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            gen = torch.Generator(device="cpu").manual_seed(20261221)
+            self.hidden_size = hidden
+            self.condition_proj = nn.Linear(text_dim, hidden, bias=False)
+            self.token_refiner = _RMSNorm(hidden)
+            self.rope = nn.Module()
+            self.rope.register_buffer("inv_freq", torch.tensor([1.0, 0.25], dtype=torch.float32))  # 3*2*2 = 12 <= 16
+            with torch.no_grad():
+                self.condition_proj.weight.normal_(0.0, 0.2, generator=gen)
+            self.blocks = nn.ModuleList([_FullDiTBlock(gen) for _ in range(n_blocks)])
+            self.time_emb_calls = 0
+
+        def _time_embedding(self, unique_t: list[float], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+            self.time_emb_calls += 1
+            t0 = float(unique_t[0])
+            return torch.linspace(0.2 + t0, 1.0 + t0, t_dim, device=device, dtype=dtype).unsqueeze(0)
+
+    class _Patcher:
+        def __init__(self, dm_obj: nn.Module) -> None:
+            self.diffusion_model = dm_obj
+            self.model_options: dict = {"transformer_options": {}}
+            self.object_patches: dict = {}
+            self.wrappers: dict = {}
+
+        def clone(self) -> "_Patcher":
+            c = _Patcher(self.diffusion_model)
+            c.model_options = {k: (dict(v) if isinstance(v, dict) else v) for k, v in self.model_options.items()}
+            c.object_patches = dict(self.object_patches)
+            c.wrappers = dict(self.wrappers)
+            return c
+
+        def get_model_object(self, name: str) -> Any:
+            return self.diffusion_model if name == "diffusion_model" else None
+
+        def add_wrapper_with_key(self, _wtype: Any, key: str, fn: Any) -> None:
+            self.wrappers[key] = fn
+
+        def add_object_patch(self, key: str, fn: Any) -> None:
+            self.object_patches[key] = fn
+
+    class _Clip:
+        def tokenize(self, text: str) -> dict:
+            return {"q": [ord(c) % 64 for c in text[:10]]}
+
+        def encode_from_tokens_scheduled(self, tokens: dict) -> list:
+            g = torch.Generator(device="cpu").manual_seed(sum(tokens["q"]) + 31)
+            return [[torch.randn((1, 8, text_dim), generator=g), {}]]
+
+    dm = _FullDiT()
+    patcher = _Patcher(dm)
+    clip = _Clip()
+    rack_look = json.dumps({"v": 1, "enabled": True, "rows": [{
+        "id": "molten_gold", "on": True, "solo": False,
+        "source": {"kind": "text", "text": "molten gold solar fire"}, "strength": 1.0, "logit_bias": 3.0,
+        "lse_anchor": "text", "eq": [0.0, 0.0, 1.0], "receive": ["video"],
+        "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+        "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+    }]})
+
+    # 1. Exact independent reference forward through blocks[0..35] for text tokens
+    raw_emb = clip.encode_from_tokens_scheduled(clip.tokenize("molten gold solar fire"))[0][0][0]
+    h_0 = dm.token_refiner(dm.condition_proj(raw_emb))
+    t_v = 0.65
+    t_emb_ref = torch.linspace(0.2 + t_v, 1.0 + t_v, t_dim).unsqueeze(0)
+    rope_ref = build_text_rope_cos_sin(dm, int(h_0.shape[0]), torch.device("cpu"))
+    assert rope_ref is not None
+
+    h_ref = h_0.clone()
+    h_ref_at_35 = None
+    k_ref_35 = v_ref_35 = None
+    for bi in range(n_blocks):
+        blk = dm.blocks[bi]
+        s_msa, sc_msa, g_msa, s_mlp, sc_mlp, g_mlp = [m[1] for m in blk.adaln_proj(t_emb_ref)]
+        if bi == 35:
+            h_ref_at_35 = h_ref.clone()
+        hi = blk.norm1(h_ref) * (1.0 + sc_msa) + s_msa
+        q_f, k_f, v_f = blk.attn.qkv_proj(hi).split(hidden, dim=-1)
+        q3 = apply_split_half_partial_rope(blk.attn.q_norm(q_f.view(8, n_heads, h_dim)), rope_ref)
+        k3 = apply_split_half_partial_rope(blk.attn.k_norm(k_f.view(8, n_heads, h_dim)), rope_ref)
+        v3 = v_f.view(8, n_heads, h_dim)
+        qb = q3.transpose(0, 1).unsqueeze(0)
+        kb = k3.transpose(0, 1).unsqueeze(0)
+        vb = v3.transpose(0, 1).unsqueeze(0)
+        if bi == 35:
+            k_ref_35, v_ref_35 = kb.clone(), vb.clone()
+            break
+        ao = F.scaled_dot_product_attention(qb, kb, vb, scale=float(h_dim) ** -0.5)
+        h_ref = h_ref + g_msa * blk.attn.out_proj(ao.squeeze(0).transpose(0, 1).reshape(8, hidden))
+        hm = blk.norm2(h_ref) * (1.0 + sc_mlp) + s_mlp
+        a_m, b_m = blk.mlp.fc1(hm).chunk(2, dim=-1)
+        h_ref = h_ref + g_mlp * blk.mlp.fc2(F.silu(a_m) * b_m)
+
+    # 2. Direct `propagate_stem_text_blocks` parity vs exact reference & contrast vs raw Block-0 `h_0`
+    kv_prop, h_prop = propagate_stem_text_blocks(
+        dm, h_0, [30, 35], text_t=t_v, device=torch.device("cpu"), dtype=torch.float32, return_hidden=True
+    )
+    assert float((h_prop[35] - h_ref_at_35).abs().max().item()) < 1e-4
+    assert float((kv_prop[35][0] - k_ref_35).abs().max().item()) < 1e-4
+    assert float((kv_prop[35][1] - v_ref_35).abs().max().item()) < 1e-4
+
+    # Must differ substantially from raw Block-0 `h_0` fed directly into Block 35!
+    s35, sc35 = [m[1] for m in dm.blocks[35].adaln_proj(t_emb_ref)[:2]]
+    k_raw_b0, v_raw_b0 = _project_block_stem_kv(
+        dm.blocks[35], h_0, torch.device("cpu"), torch.float32, text_adaln=(s35, sc35), rope_cos_sin=rope_ref
+    )
+    assert float((h_prop[35] - h_0).abs().max().item()) > 0.1
+    assert float((kv_prop[35][1] - v_raw_b0).abs().max().item()) > 0.05
+    # Verify `_audio_token_slice` restored cleanly across all blocks!
+    assert dm.blocks[0].attn.qkv_proj._audio_token_slice == (1, 3)
+    assert dm.blocks[0].mlp.fc1._audio_token_slice == (2, 4)
+
+    # 3. End-to-end `MAINodes_H3BrickDial` + `dm_wrapper` single-slot cache reuse & `finally:` cleanup!
+    dm.time_emb_calls = 0
+    patched, _ = MAINodes_H3BrickDial().apply(model=patcher, rack=rack_look, clip=clip)
+    wrap_fn = patched.wrappers[BRICK_DIALS_WRAPPER_KEY]
+    layout = types.SimpleNamespace(
+        segments=[(0, 6, "text"), (6, 10, "audio"), (10, 26, "video")],
+        seq_len=26, latent_t=2, latent_h=2, latent_w=4,
+    )
+    x_2d = torch.randn((26, hidden))
+    captured_provider: list[Any] = []
+
+    def _run_look_blocks(x, ts, ctx_arg, topts):
+        captured_provider.append(topts[BRICK_DIALS_WRAPPER_KEY]["ctx"].stem_provider)
+        out_30 = patched.object_patches["diffusion_model.blocks.30.attn.forward"](x.clone(), transformer_options=topts)
+        out_35 = patched.object_patches["diffusion_model.blocks.35.attn.forward"](x.clone(), transformer_options=topts)
+        # Single-slot cache populated during the step (all active blocks 30..35 cached on first call!)
+        assert len(captured_provider[0]._step_kv_cache) == 6
+        return out_30, out_35
+
+    out_30, out_35 = wrap_fn(
+        _run_look_blocks, x_2d, torch.tensor([350.0]), None, {"minimax_h3_layout": layout, "cond_or_uncond": [0]}
+    )
+    provider = captured_provider[0]
+    assert dm.time_emb_calls == 1  # Computed ONCE for the entire step (blocks 30..35 reused cache)!
+    assert len(provider._step_kv_cache) == 0 and provider._step_cache_key is None  # 0 retained tensors after finally!
+    assert torch.isfinite(out_30).all() and torch.isfinite(out_35).all()
+
+    # Exception inside forward MUST still clear per-step cache (0 retained tensors)!
+    def _fail_after_b30(x, ts, ctx_arg, topts):
+        patched.object_patches["diffusion_model.blocks.30.attn.forward"](x.clone(), transformer_options=topts)
+        assert len(provider._step_kv_cache) == 6
+        raise RuntimeError("simulated cancel")
+
+    with pytest.raises(RuntimeError, match="simulated cancel"):
+        wrap_fn(_fail_after_b30, x_2d, torch.tensor([200.0]), None, {"minimax_h3_layout": layout, "cond_or_uncond": [0]})
+    assert dm.time_emb_calls == 2
+    assert len(provider._step_kv_cache) == 0 and provider._step_cache_key is None
+
+
+
 
