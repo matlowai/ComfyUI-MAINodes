@@ -771,7 +771,11 @@
         "step_index",
         0.88,
         0.25,
-        "euler_flow_match"
+        "euler_flow_match",
+        0.0,
+        false,
+        0.45,
+        0.3
       ]
     },
     {

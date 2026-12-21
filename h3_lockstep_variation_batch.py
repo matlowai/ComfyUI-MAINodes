@@ -173,16 +173,34 @@ def resolve_lockstep_fork_step(
     fork_fraction: float = 0.25,
     *,
     has_variations: bool = True,
+    shift: float = 1.0,
 ) -> Tuple[int, Dict[str, Any]]:
     """Resolve effective prefix-fork step across low-step (4-8), high-step (20-50), and shifted sigma schedules.
 
+    When `fork_schedule_mode == "sigma_auto"` and `shift > 1.0`, each sigma is unshifted via
+    `t_i = s_i / (shift - (shift - 1.0) * s_i)` before comparing against `fork_sigma` so the
+    threshold is shift-invariant across `shift=1.0`, `shift=3.0`, and `shift=12.0` schedules.
+
     Returns `(fork_step_effective, meta)` where `meta` contains telemetry fields:
     `fork_schedule_mode`, `fork_step_requested`, `fork_step_effective`, `fork_sigma_effective`,
-    `fork_step_clamped`, and `schedule_sigmas_preview`.
+    `fork_unshifted_t_effective`, `schedule_shift_detected`, `fork_step_clamped`, and
+    `schedule_sigmas_preview`.
     """
     mode = str(fork_schedule_mode or "step_index").strip().lower()
     if mode not in FORK_SCHEDULE_MODES:
         raise ValueError(f"Unsupported fork_schedule_mode {fork_schedule_mode!r}; expected one of {FORK_SCHEDULE_MODES}")
+
+    eff_shift = float(shift)
+    if (not math.isfinite(eff_shift)) or eff_shift <= 0.0:
+        eff_shift = 1.0
+
+    def _unshift_sigma(s_val: float) -> float:
+        if eff_shift <= 1.0:
+            return float(s_val)
+        denom = eff_shift - (eff_shift - 1.0) * float(s_val)
+        if abs(denom) < 1e-8:
+            return float(s_val)
+        return max(0.0, min(1.0, float(s_val) / denom))
 
     sigmas_f32 = (
         sigmas.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
@@ -210,12 +228,13 @@ def resolve_lockstep_fork_step(
             target_sigma = float(fork_sigma)
             found: Optional[int] = None
             for i in range(lo, hi + 1):
-                if float(sigmas_f32[i].item()) <= target_sigma:
+                cmp_val = _unshift_sigma(float(sigmas_f32[i].item()))
+                if cmp_val <= target_sigma:
                     found = i
                     break
             if found is not None:
                 eff_fork = found
-                clamped = float(sigmas_f32[0].item()) <= target_sigma
+                clamped = _unshift_sigma(float(sigmas_f32[0].item())) <= target_sigma
             else:
                 eff_fork = hi
                 clamped = True
@@ -238,15 +257,130 @@ def resolve_lockstep_fork_step(
                 clamped = False
 
     eff_sigma = float(sigmas_f32[eff_fork].item()) if (0 <= eff_fork < n_sig) else 0.0
+    eff_t_unshifted = _unshift_sigma(eff_sigma)
     meta: Dict[str, Any] = {
         "fork_schedule_mode": mode,
         "fork_step_requested": req_fork,
         "fork_step_effective": int(eff_fork),
         "fork_sigma_effective": round(eff_sigma, 6),
+        "fork_unshifted_t_effective": round(eff_t_unshifted, 6),
+        "schedule_shift_detected": round(eff_shift, 4),
         "fork_step_clamped": bool(clamped),
         "schedule_sigmas_preview": sigmas_preview,
     }
     return int(eff_fork), meta
+
+
+def compute_feathered_roi_mask_5d(m_core_5d: torch.Tensor, feather_cells: float) -> torch.Tensor:
+    """Compute smooth cosine-feathered ROI rim `[1, 1, T, H, W]` with exact `0.0` outside `dist >= feather_cells`.
+
+    Strict bit-exact no-op when `feather_cells <= 0.0`.
+    """
+    r_f = max(0.0, float(feather_cells))
+    if r_f <= 0.0:
+        return m_core_5d
+    t_len, h_lat, w_lat = int(m_core_5d.shape[2]), int(m_core_5d.shape[3]), int(m_core_5d.shape[4])
+    if h_lat == 0 or w_lat == 0:
+        return m_core_5d
+    device = m_core_5d.device
+    yy = torch.arange(h_lat, device=device, dtype=torch.float32)
+    xx = torch.arange(w_lat, device=device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+    grid_xy = torch.stack([gy.reshape(-1), gx.reshape(-1)], dim=-1)
+    n_grid = int(grid_xy.shape[0])
+
+    out = m_core_5d.clone().to(dtype=torch.float32)
+    for ti in range(t_len):
+        frame = out[0, 0, ti]
+        core_mask = frame > 0.0
+        if not bool(core_mask.any().item()):
+            continue
+        core_xy = torch.nonzero(core_mask, as_tuple=False).to(dtype=torch.float32)
+        min_dist = torch.empty((n_grid,), device=device, dtype=torch.float32)
+        chunk = 2048
+        for g0 in range(0, n_grid, chunk):
+            g1 = min(n_grid, g0 + chunk)
+            min_dist[g0:g1] = torch.cdist(grid_xy[g0:g1], core_xy, p=2.0).min(dim=1).values
+        dist_hw = min_dist.reshape(h_lat, w_lat)
+        rim = 0.5 * (1.0 + torch.cos(math.pi * (dist_hw / r_f).clamp(0.0, 1.0)))
+        rim = torch.where(dist_hw >= r_f, torch.zeros_like(rim), rim)
+        out[0, 0, ti] = torch.maximum(frame, rim)
+    return out.to(dtype=m_core_5d.dtype)
+
+
+def elastic_auto_grow_step(
+    m_core_5d: torch.Tensor,
+    dv_vid_5d: torch.Tensor,
+    *,
+    edge_threshold: float = 0.30,
+    max_active_frac: float = 0.45,
+) -> Tuple[torch.Tensor, int, torch.Tensor]:
+    """Edge-Pressure Elastic Auto-Grow on a `[1, 1, T, H, W]` binary/float core ROI mask.
+
+    Checks `||dv||` along the 1-cell inner perimeter of `m_core_5d > 0` per frame `t`, dilates ONLY
+    hot border cells (`dv_norm >= edge_threshold * max(p90_inside, 1e-4)`) by +1 spatial cell
+    (3x3 max-pool) into inactive neighbors while strictly enforcing `new_active_frac <= max_active_frac`.
+
+    Returns `(m_new_5d, cells_grown, newly_added_bool_thw)`.
+    """
+    active = m_core_5d[0, 0] > 0.0  # [T, H, W]
+    t_len, h_lat, w_lat = int(active.shape[0]), int(active.shape[1]), int(active.shape[2])
+    total_cells = max(1, t_len * h_lat * w_lat)
+    cur_active = int(active.sum().item())
+    max_cells = int(math.floor(max(0.0, min(1.0, float(max_active_frac))) * float(total_cells)))
+    empty_added = torch.zeros_like(active)
+    if cur_active == 0 or cur_active >= max_cells or h_lat == 0 or w_lat == 0:
+        return m_core_5d, 0, empty_added
+
+    dv_norm = dv_vid_5d.detach().to(device=m_core_5d.device, dtype=torch.float32).norm(dim=1).mean(dim=0)  # [T, H, W]
+    inactive_f = (~active).float().unsqueeze(1)  # [T, 1, H, W]
+    has_inactive_nbr = F.max_pool2d(inactive_f, kernel_size=3, stride=1, padding=1).squeeze(1) > 0.0
+    inner_rim = active & has_inactive_nbr
+
+    cand_all = torch.zeros_like(active)
+    score_all = torch.zeros((t_len, h_lat, w_lat), device=m_core_5d.device, dtype=torch.float32)
+    thr_ratio = max(0.0, float(edge_threshold))
+
+    for ti in range(t_len):
+        act_t = active[ti]
+        if not bool(act_t.any().item()):
+            continue
+        vals_in = dv_norm[ti][act_t]
+        p90_in = float(torch.quantile(vals_in, 0.90).item())
+        thr = thr_ratio * max(p90_in, 1e-4)
+        hot_rim_t = inner_rim[ti] & (dv_norm[ti] >= thr)
+        if not bool(hot_rim_t.any().item()):
+            continue
+        hot_scores = torch.where(hot_rim_t, dv_norm[ti], torch.zeros_like(dv_norm[ti]))
+        dilated_scores = F.max_pool2d(hot_scores.view(1, 1, h_lat, w_lat), kernel_size=3, stride=1, padding=1).view(h_lat, w_lat)
+        dilated_mask = F.max_pool2d(hot_rim_t.float().view(1, 1, h_lat, w_lat), kernel_size=3, stride=1, padding=1).view(h_lat, w_lat) > 0.0
+        cand_t = dilated_mask & (~act_t)
+        cand_all[ti] = cand_t
+        score_all[ti] = torch.where(cand_t, dilated_scores, torch.zeros_like(dilated_scores))
+
+    n_cand = int(cand_all.sum().item())
+    room = max(0, max_cells - cur_active)
+    if n_cand == 0 or room == 0:
+        return m_core_5d, 0, empty_added
+
+    if n_cand <= room:
+        newly_added = cand_all
+    else:
+        cand_flat_idx = torch.nonzero(cand_all.reshape(-1), as_tuple=False).reshape(-1)
+        cand_scores = score_all.reshape(-1).index_select(0, cand_flat_idx)
+        _, top_local = torch.topk(cand_scores, k=room, sorted=False)
+        chosen_flat = cand_flat_idx.index_select(0, top_local)
+        newly_added = torch.zeros_like(active).reshape(-1)
+        newly_added[chosen_flat] = True
+        newly_added = newly_added.reshape(t_len, h_lat, w_lat)
+
+    n_added = int(newly_added.sum().item())
+    if n_added == 0:
+        return m_core_5d, 0, empty_added
+
+    m_new = m_core_5d.clone()
+    m_new[0, 0][newly_added] = 1.0
+    return m_new, n_added, newly_added
 
 
 def _generate_deterministic_noise(latent_samples: Any, seed: int) -> Any:
@@ -1424,6 +1558,10 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 "fork_sigma": ("FLOAT", {"default": 0.88, "min": 0.05, "max": 0.999, "step": 0.01, "tooltip": "Target noise sigma for fork_schedule_mode='sigma_auto' (0.88 lands ~step 2 on 8-step Pika and ~step 5-6 on 20-step Base H3)."}),
                 "fork_fraction": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 0.85, "step": 0.05, "tooltip": "Fraction of total steps run as shared Base prefix for fork_schedule_mode='step_fraction'."}),
                 "sampler_step_mode": (["euler_flow_match", "heun_2nd_order", "lcm_ancestral"], {"default": "euler_flow_match", "tooltip": "Flow-matching / low-step ODE step integrator: euler_flow_match (default), heun_2nd_order (2nd-order predictor-corrector for low-step schedules), or lcm_ancestral (x0-re-noising for LCM/distilled schedules)."}),
+                "roi_feather_cells": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 4.0, "step": 0.25, "tooltip": "Smooth cosine/Gaussian feather width (in latent patch cells) along the ROI rim so protruding limbs/props blend cleanly instead of scissor-clipping (0.0 = bit-exact legacy binary crop)."}),
+                "elastic_auto_grow": ("BOOLEAN", {"default": False, "tooltip": "Edge-Pressure Elastic Auto-Grow: at each lockstep step, checks ||v_var - v_base|| along the 1-cell inner perimeter of each variation ROI per frame t and expands ONLY hot border cells outward by +1 latent cell so moving flippers/staffs never clip against a static box."}),
+                "elastic_max_active_frac": ("FLOAT", {"default": 0.45, "min": 0.15, "max": 0.80, "step": 0.05, "tooltip": "Hard cap on 3D active token fraction during elastic_auto_grow so background stays bit-locked."}),
+                "elastic_edge_threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.90, "step": 0.05, "tooltip": "Relative inner-rim velocity ratio (rim ||dv|| / p90_inside ||dv||) that triggers +1 cell outward elastic expansion on that border cell."}),
             },
         }
 
@@ -1461,6 +1599,10 @@ class MAINodes_H3LockstepVariationBatchSampler:
         fork_sigma: float = 0.88,
         fork_fraction: float = 0.25,
         sampler_step_mode: str = "euler_flow_match",
+        roi_feather_cells: float = 0.0,
+        elastic_auto_grow: bool = False,
+        elastic_max_active_frac: float = 0.45,
+        elastic_edge_threshold: float = 0.30,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], str]:
         t_start = time.perf_counter()
 
@@ -1528,6 +1670,8 @@ class MAINodes_H3LockstepVariationBatchSampler:
         noise_cpu = _generate_deterministic_noise(raw_samples, seed=int(seed))
         sigmas_f32 = sigmas.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
         total_steps = max(0, int(sigmas_f32.shape[0]) - 1)
+        ms_obj = getattr(inner_model, "model_sampling", None)
+        schedule_shift = float(getattr(ms_obj, "shift", 1.0)) if ms_obj is not None else 1.0
         eff_fork, fork_meta = resolve_lockstep_fork_step(
             sigmas_f32,
             fork_step=int(fork_step),
@@ -1535,6 +1679,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
             fork_sigma=float(fork_sigma),
             fork_fraction=float(fork_fraction),
             has_variations=(n_vars > 0),
+            shift=schedule_shift,
         )
         eff_stride = max(1, int(step_stride))
 
@@ -1571,10 +1716,12 @@ class MAINodes_H3LockstepVariationBatchSampler:
         n_vid_patch = orig_t * h_patch * w_patch
 
         default_mask = roi_mask if roi_mask is not None else parse_auto_mask_box(auto_mask_box, orig_h, orig_w)
+        roi_core_masks_5d: List[torch.Tensor] = []
         roi_masks_5d: List[torch.Tensor] = []
         halo_vid_idx_list: List[torch.Tensor] = []
         roi_fracs: List[float] = []
         halo_fracs: List[float] = []
+        eff_feather_cells = max(0.0, float(roi_feather_cells))
 
         for spec in var_specs:
             m_src = spec["roi_mask"] if spec["roi_mask"] is not None else default_mask
@@ -1582,12 +1729,15 @@ class MAINodes_H3LockstepVariationBatchSampler:
             m_lat_flat = adapt_spatial_temporal_mask_to_video_tokens(
                 m_src, n_vid=orig_t * orig_h * orig_w, lt=orig_t, latent_h=orig_h, latent_w=orig_w
             ).to(device=load_device, dtype=torch.float32)
-            m_lat_5d = m_lat_flat.reshape(1, 1, orig_t, orig_h, orig_w).contiguous()
+            m_core_5d = m_lat_flat.reshape(1, 1, orig_t, orig_h, orig_w).contiguous()
+            roi_core_masks_5d.append(m_core_5d)
+            m_lat_5d = compute_feathered_roi_mask_5d(m_core_5d, eff_feather_cells)
             roi_masks_5d.append(m_lat_5d)
 
             # 2. Patch-grid mask + optional spatial halo hops for sparse attention/FFN
+            m_for_patch = m_lat_5d[0, 0] if eff_feather_cells > 0.0 else m_src
             roi_thw, halo_thw, roi_idx, halo_idx = compute_active_video_token_indices(
-                m_src, orig_t, h_patch, w_patch, halo_hops=int(halo_hops), threshold=0.0, device=load_device
+                m_for_patch, orig_t, h_patch, w_patch, halo_hops=int(halo_hops), threshold=0.0, device=load_device
             )
             halo_vid_idx_list.append(halo_idx)
             roi_fracs.append(float(roi_idx.numel()) / float(max(1, n_vid_patch)))
@@ -1595,6 +1745,13 @@ class MAINodes_H3LockstepVariationBatchSampler:
 
         mean_roi_frac = (sum(roi_fracs) / len(roi_fracs)) if roi_fracs else 0.0
         max_halo_frac = max(halo_fracs) if halo_fracs else 0.0
+        elastic_initial_active_frac = (
+            sum(float((m > 0.0).float().mean().item()) for m in roi_core_masks_5d) / len(roi_core_masks_5d)
+            if roi_core_masks_5d
+            else 0.0
+        )
+        elastic_cells_grown = 0
+        elastic_steps_grown = 0
 
         # Extract & preprocess text embeddings ONCE for Base + K variations (+ optional negative)
         audio_t = int(aud0_cpu.shape[-1]) if has_audio else 0
@@ -1819,6 +1976,51 @@ class MAINodes_H3LockstepVariationBatchSampler:
                     x0_v = _velocity_to_denoised(x_vars[vi], v_vars_eff[vi], sigma_val)
                     x_vars[vi] = _euler_step_latent(x_vars[vi], x0_v, sigma_hat, dt)
 
+            # Optional Edge-Pressure Elastic Auto-Grow after each lockstep step
+            if elastic_auto_grow and should_compute_lockstep and step < (total_steps - 1):
+                eff_cap = min(float(elastic_max_active_frac), float(dense_fallback_threshold))
+                xb_vid_cur, _, _ = _split_av_parts(x_base)
+                step_grew = False
+                for vi in range(n_vars):
+                    d_vid = last_delta_vids[vi]
+                    if d_vid is None:
+                        continue
+                    m_new_core, n_added, newly_added = elastic_auto_grow_step(
+                        roi_core_masks_5d[vi],
+                        d_vid,
+                        edge_threshold=float(elastic_edge_threshold),
+                        max_active_frac=eff_cap,
+                    )
+                    if n_added > 0:
+                        roi_core_masks_5d[vi] = m_new_core
+                        roi_masks_5d[vi] = compute_feathered_roi_mask_5d(m_new_core, eff_feather_cells)
+                        _, _, _, halo_idx_new = compute_active_video_token_indices(
+                            roi_masks_5d[vi][0, 0],
+                            orig_t,
+                            h_patch,
+                            w_patch,
+                            halo_hops=int(halo_hops),
+                            threshold=0.0,
+                            device=load_device,
+                        )
+                        halo_vid_idx_list[vi] = halo_idx_new
+                        halo_fracs[vi] = float(halo_idx_new.numel()) / float(max(1, n_vid_patch))
+                        # Seamlessly align newly activated cells with x_base
+                        xv_vid, xv_aud, _ = _split_av_parts(x_vars[vi])
+                        add_5d = newly_added.view(1, 1, orig_t, orig_h, orig_w).expand_as(xv_vid)
+                        xv_vid_aligned = torch.where(add_5d, xb_vid_cur.to(dtype=xv_vid.dtype), xv_vid)
+                        if xv_aud is not None and _is_nested_container(x_vars[vi]):
+                            x_vars[vi] = _rebuild_nested(x_vars[vi], [xv_vid_aligned, xv_aud])
+                        elif xv_aud is not None:
+                            x_vars[vi] = [xv_vid_aligned, xv_aud]
+                        else:
+                            x_vars[vi] = xv_vid_aligned
+                        elastic_cells_grown += n_added
+                        step_grew = True
+                if step_grew:
+                    elastic_steps_grown += 1
+                    max_halo_frac = max(halo_fracs) if halo_fracs else 0.0
+
         # If fork_step >= total_steps (no post-fork steps ran), materialize x_vars as exact copies of x_base
         if n_vars > 0 and not x_vars:
             x_vars = [_clone_latent_safe(x_base) for _ in range(n_vars)]
@@ -1878,6 +2080,12 @@ class MAINodes_H3LockstepVariationBatchSampler:
         while len(var_outs) < MAX_VARIATIONS:
             var_outs.append(base_out)
 
+        elastic_final_active_frac = (
+            sum(float((m > 0.0).float().mean().item()) for m in roi_core_masks_5d) / len(roi_core_masks_5d)
+            if roi_core_masks_5d
+            else 0.0
+        )
+
         telemetry = {
             "schema": "mainodes.h3.lockstep_variation_batch/1",
             "wall_s": wall_s,
@@ -1890,9 +2098,17 @@ class MAINodes_H3LockstepVariationBatchSampler:
             "fork_step_requested": fork_meta["fork_step_requested"],
             "fork_step_effective": fork_meta["fork_step_effective"],
             "fork_sigma_effective": fork_meta["fork_sigma_effective"],
+            "fork_unshifted_t_effective": fork_meta["fork_unshifted_t_effective"],
+            "schedule_shift_detected": fork_meta["schedule_shift_detected"],
             "fork_step_clamped": fork_meta["fork_step_clamped"],
             "sampler_step_mode": step_mode,
             "schedule_sigmas_preview": fork_meta["schedule_sigmas_preview"],
+            "roi_feather_cells": eff_feather_cells,
+            "elastic_auto_grow": bool(elastic_auto_grow),
+            "elastic_cells_grown": int(elastic_cells_grown),
+            "elastic_steps_grown": int(elastic_steps_grown),
+            "elastic_initial_active_frac": round(elastic_initial_active_frac, 6),
+            "elastic_final_active_frac": round(elastic_final_active_frac, 6),
             "step_stride": eff_stride,
             "prefork_steps": prefork_steps,
             "lockstep_steps": lockstep_steps,
@@ -1959,6 +2175,8 @@ __all__ = [
     "NODE_DISPLAY_NAME_MAPPINGS",
     "SAMPLER_STEP_MODES",
     "VARIATION_STACK_SOCKET",
+    "compute_feathered_roi_mask_5d",
+    "elastic_auto_grow_step",
     "parse_auto_mask_box",
     "resolve_lockstep_fork_step",
     "run_h3_lockstep_single_step",

@@ -849,15 +849,19 @@ def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> 
         assert eff_s == 0
         assert meta_s["fork_step_clamped"] is True
 
-    # Verify INPUT_TYPES tail-append contract (required unchanged, 4 new optional keys strictly at end after cfg)
+    # Verify INPUT_TYPES tail-append contract (required unchanged, optional tail strictly appended after cfg)
     it = lockstep.MAINodes_H3LockstepVariationBatchSampler.INPUT_TYPES()
     opt_keys = list(it["optional"].keys())
-    assert opt_keys[-5:] == [
+    assert opt_keys[-9:] == [
         "cfg",
         "fork_schedule_mode",
         "fork_sigma",
         "fork_fraction",
         "sampler_step_mode",
+        "roi_feather_cells",
+        "elastic_auto_grow",
+        "elastic_max_active_frac",
+        "elastic_edge_threshold",
     ]
 
 
@@ -947,3 +951,103 @@ def test_heun_and_lcm_ancestral_end_to_end_nested_av_exact_locks(sampler_step_mo
         vid, aud = out["samples"].unbind()
         assert torch.isfinite(vid).all()
         assert torch.isfinite(aud).all()
+
+
+def test_shift_invariant_sigma_auto_pika8_and_base20_shift12() -> None:
+    """With `shift=12.0` unshifting, `fork_sigma=0.88` must pick `step 1` on Pika 8-step `shift=12.0`
+    AND `step 3..4` on 20-step `shift=12.0`, emitting `schedule_shift_detected` & `fork_unshifted_t_effective`."""
+    pika_8_shift12 = torch.tensor([1.0, 0.9797, 0.9480, 0.8923, 0.8000, 0.6667, 0.4800, 0.2400, 0.0], dtype=torch.float32)
+    eff_p8, meta_p8 = lockstep.resolve_lockstep_fork_step(
+        pika_8_shift12, fork_step=6, fork_schedule_mode="sigma_auto", fork_sigma=0.88, shift=12.0
+    )
+    assert eff_p8 == 1, f"Expected step 1 on Pika 8-step shift=12, got {eff_p8} ({meta_p8})"
+    assert meta_p8["schedule_shift_detected"] == 12.0
+    assert 0.78 <= meta_p8["fork_unshifted_t_effective"] <= 0.82
+
+    base_20_shift12 = _shifted_sigmas(20, shift=12.0)
+    eff_b20, meta_b20 = lockstep.resolve_lockstep_fork_step(
+        base_20_shift12, fork_step=6, fork_schedule_mode="sigma_auto", fork_sigma=0.88, shift=12.0
+    )
+    assert eff_b20 in (3, 4), f"Expected step 3..4 on 20-step shift=12, got {eff_b20} ({meta_b20})"
+    assert meta_b20["schedule_shift_detected"] == 12.0
+    assert meta_b20["fork_unshifted_t_effective"] <= 0.88
+
+
+def test_elastic_auto_grow_directional_protrusion_and_roi_feather_cells() -> None:
+    """Verify:
+    1) `elastic_auto_grow_step` expands ONLY hot right-edge cells while keeping left/top/bottom tight
+       and strictly respecting `elastic_max_active_frac`.
+    2) `roi_feather_cells=1.5` produces a smooth rim with exact `0.0` outer background lock.
+    3) End-to-end `sample_batch` with `elastic_auto_grow=True` and `roi_feather_cells=1.5` preserves
+       exact `0.0` outside-rim drift and audio lock and logs all telemetry fields."""
+    # 1. Directional right-edge protrusion on 2x10x14 grid
+    m_core = torch.zeros((1, 1, 2, 10, 14), dtype=torch.float32)
+    m_core[:, :, :, 3:7, 4:8] = 1.0  # core: y=3..6, x=4..7
+    dv = torch.zeros((1, 4, 2, 10, 14), dtype=torch.float32)
+    dv[:, :, :, 4:6, 7] = 5.0   # hot protrusion ONLY at middle of right inner rim (y=4..5, x=7)!
+    dv[:, :, :, 3:7, 4:7] = 0.2  # quiet left/top/bottom interior
+
+    m_grown, n_added, newly_added = lockstep.elastic_auto_grow_step(
+        m_core, dv, edge_threshold=0.30, max_active_frac=0.45
+    )
+    assert n_added > 0
+    # Right edge (x=8, y=4..5) MUST expand
+    assert bool(newly_added[:, 4:6, 8].all().item())
+    # Left (x=3), top (y=2), and bottom (y=7) MUST stay completely tight (0 cells grown)!
+    assert not bool(newly_added[:, :, 3].any().item())
+    assert not bool(newly_added[:, 2, :].any().item())
+    assert not bool(newly_added[:, 7, :].any().item())
+    assert float((m_grown > 0.0).float().mean().item()) <= 0.45
+
+    # 2. Feathered rim: core=1.0, immediate 1-cell rim in (0, 1), far outer corners exact 0.0
+    m_feath = lockstep.compute_feathered_roi_mask_5d(m_core, feather_cells=1.5)
+    assert float(m_feath[0, 0, 0, 4, 5].item()) == 1.0
+    assert 0.0 < float(m_feath[0, 0, 0, 4, 8].item()) < 1.0
+    assert float(m_feath[0, 0, 0, 0, 0].item()) == 0.0
+    assert float(m_feath[0, 0, 0, -1, -1].item()) == 0.0
+
+    # 3. End-to-end sample_batch with elastic_auto_grow=True + roi_feather_cells=1.5
+    dm = _ContractMiniMaxH3Model(num_layers=2, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=707)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=2, lh=10, lw=14, aud_len=8, seed=707, prefer_comfy=False)
+    sigmas = _shifted_sigmas(4, shift=12.0)
+    roi_mask = torch.zeros((10, 14), dtype=torch.float32)
+    roi_mask[3:7, 4:8] = 1.0
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+    b_out, v1, _v2, _v3, _v4, tel_s = sampler.sample_batch(
+        model=mp,
+        positive_base=_make_cond(5, 32, seed=1),
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=707,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=_make_cond(6, 32, seed=2, scale=3.0),
+        fork_schedule_mode="sigma_auto",
+        fork_sigma=0.88,
+        roi_feather_cells=1.5,
+        elastic_auto_grow=True,
+        elastic_max_active_frac=0.45,
+        elastic_edge_threshold=0.25,
+    )
+    tel = json.loads(tel_s)
+    assert tel["schedule_shift_detected"] == 12.0
+    assert tel["elastic_auto_grow"] is True
+    assert tel["elastic_cells_grown"] > 0
+    assert tel["elastic_steps_grown"] >= 1
+    assert tel["elastic_final_active_frac"] <= 0.45 + 1e-6
+    assert tel["elastic_final_active_frac"] > tel["elastic_initial_active_frac"]
+    assert tel["roi_feather_cells"] == 1.5
+    assert tel["outside_bg_max_abs_err"] == 0.0
+    assert tel["audio_max_abs_err"] == 0.0
+    assert tel["max_live_kv_blocks"] == 1
+    assert tel["blocks_restored"] is True
+
+    # Far outer corners remain bit-exact 0.0 vs Base
+    zb_v, zb_a = b_out["samples"].unbind()
+    zv1, za1 = v1["samples"].unbind()
+    assert float((zv1[:, :, :, 0, 0] - zb_v[:, :, :, 0, 0]).abs().max().item()) == 0.0
+    assert float((zv1[:, :, :, -1, -1] - zb_v[:, :, :, -1, -1]).abs().max().item()) == 0.0
+    assert float((za1 - zb_a).abs().max().item()) == 0.0
