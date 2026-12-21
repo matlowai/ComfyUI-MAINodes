@@ -25,10 +25,33 @@ DEFAULT_PROKV_KEY: bytes = b"kvlink-t232-h3-room-brick"
 DEFAULT_H3_AXES_DIMS: Tuple[int, int, int] = (32, 48, 48)
 DEFAULT_ROPE_THETA: float = 10000.0
 E8P18B_CALIBRATED_ALPHA: float = 1.19
+ENCODE_MISS_CHUNK_SIZE: int = 16384
 TWO_PI_F64: float = 2.0 * math.pi
 _VELTKAMP_SPLIT_F32: float = 4097.0  # 2^12 + 1 for exact FP32 Dekker product
 
 _ABS_CODEBOOK_CACHE: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
+_E8P_TABLE_CACHE: Dict[Tuple[str, float], Dict[str, torch.Tensor]] = {}
+
+
+def _get_e8p_device_tables(device: torch.device, alpha: float) -> Dict[str, torch.Tensor]:
+    """Return cached per-device E8P-18b lookup tables (avoids 32 MiB H2D churn per codec init)."""
+    dev = torch.device(device)
+    cache_key = (str(dev), float(alpha))
+    cached = _E8P_TABLE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    abs_2c, abs_c, abs_norm2, abs_parity, abs_hash = _build_e8p_abs_tables()
+    tables = {
+        "abs_2c": torch.from_numpy(abs_2c.copy()).to(dev, dtype=torch.int32),
+        "abs_c": torch.from_numpy(abs_c.copy()).to(dev, dtype=torch.float32),
+        "abs_norm2": torch.from_numpy(abs_norm2.copy()).to(dev, dtype=torch.float32),
+        "abs_parity": torch.from_numpy(abs_parity.copy()).to(dev, dtype=torch.int32),
+        "abs_hash": torch.from_numpy(abs_hash.copy()).to(dev),
+        "key_shifts": (torch.arange(8, device=dev, dtype=torch.long) * 3).view(1, 8),
+        "shifts7": torch.arange(7, device=dev, dtype=torch.int32),
+    }
+    _E8P_TABLE_CACHE[cache_key] = tables
+    return tables
 
 
 def _build_e8p_abs_tables() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -258,14 +281,15 @@ class H3ProKvE8pBrickCodec:
         self.rope_theta, self.device = float(rope_theta), torch.device(device)
         self.transform = Keyed2RTransform(dim=self.head_dim, key=key, device=self.device)
         self.c_hi, self.c_lo, self.axis_idx = make_3d_inv_freq_dekker(self.axes_dims, self.rope_theta, self.device)
-        abs_2c, abs_c, abs_norm2, abs_parity, abs_hash = _build_e8p_abs_tables()
-        self.abs_2c = torch.from_numpy(abs_2c.copy()).to(self.device, dtype=torch.int32)
-        self.abs_c = torch.from_numpy(abs_c.copy()).to(self.device, dtype=torch.float32)
-        self.abs_norm2 = torch.from_numpy(abs_norm2.copy()).to(self.device, dtype=torch.float32)
-        self.abs_parity = torch.from_numpy(abs_parity.copy()).to(self.device, dtype=torch.int32)
-        self.abs_hash = torch.from_numpy(abs_hash.copy()).to(self.device)
         self.alpha = E8P18B_CALIBRATED_ALPHA
-        self._key_shifts = (torch.arange(8, device=self.device, dtype=torch.long) * 3).view(1, 8)
+        tables = _get_e8p_device_tables(self.device, self.alpha)
+        self.abs_2c = tables["abs_2c"]
+        self.abs_c = tables["abs_c"]
+        self.abs_norm2 = tables["abs_norm2"]
+        self.abs_parity = tables["abs_parity"]
+        self.abs_hash = tables["abs_hash"]
+        self._key_shifts = tables["key_shifts"]
+        self._shifts7 = tables["shifts7"]
 
     @torch.no_grad()
     def _encode_rows(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -285,38 +309,41 @@ class H3ProKvE8pBrickCodec:
         au = u.abs()
         key = (((au.clamp(1, 9).to(torch.long) - 1) >> 1) << self._key_shifts).sum(dim=-1)
         abs_idx = torch.where((au <= 9).all(dim=-1), self.abs_hash[key].to(torch.int32), torch.full_like(coset, -1))
-        shifts7 = torch.arange(7, device=self.device, dtype=torch.int32)
+        shifts7 = self._shifts7
         codes = abs_idx | (((u[:, :7] < 0).to(torch.int32) << shifts7).sum(dim=-1) << 10) | (coset << 17)
 
         miss_mask = abs_idx < 0
         if miss_mask.any():
             miss_idx = torch.nonzero(miss_mask, as_tuple=False).flatten()
-            xm = xs[miss_idx]
-            best_d2 = torch.full((xm.shape[0],), float("inf"), device=self.device)
-            best_code = torch.zeros((xm.shape[0],), device=self.device, dtype=torch.int32)
-            best_pt = torch.zeros_like(xm)
-            for c_bit, c_sgn in ((0, 1.0), (1, -1.0)):
-                z = c_sgn * xm + 0.25
-                az, nno = z.abs(), (z < 0).sum(dim=-1) & 1
-                prods = az.unsqueeze(1) * self.abs_c.unsqueeze(0)
-                dot, mp = prods.sum(dim=-1), prods.min(dim=-1).values
-                eff_dot = torch.where(nno.unsqueeze(1) != self.abs_parity.unsqueeze(0), dot - 2.0 * mp, dot)
-                a_win = (self.abs_norm2.unsqueeze(0) - 2.0 * eff_dot).argmin(dim=-1)
-                c_win, sgn = self.abs_c[a_win], torch.where(z >= 0.0, 1.0, -1.0)
-                need_flip = nno != self.abs_parity[a_win]
-                if need_flip.any():
-                    min_j = (az[need_flip] * c_win[need_flip]).argmin(dim=-1)
-                    s_sub = sgn[need_flip].clone()
-                    s_sub[torch.arange(min_j.shape[0], device=self.device), min_j] *= -1.0
-                    sgn[need_flip] = s_sub
-                pt = (sgn * c_win - 0.25) * c_sgn
-                d2 = ((xm - pt) ** 2).sum(dim=-1)
-                better = d2 < best_d2
-                s7 = ((sgn[:, :7] < 0).to(torch.int32) << shifts7).sum(dim=-1)
-                best_d2 = torch.where(better, d2, best_d2)
-                best_code = torch.where(better, a_win.to(torch.int32) | (s7 << 10) | (c_bit << 17), best_code)
-                best_pt = torch.where(better.unsqueeze(-1), pt, best_pt)
-            codes[miss_idx], q_blk[miss_idx] = best_code, best_pt
+            n_miss = int(miss_idx.shape[0])
+            for m0 in range(0, n_miss, ENCODE_MISS_CHUNK_SIZE):
+                chunk_idx = miss_idx[m0 : m0 + ENCODE_MISS_CHUNK_SIZE]
+                xm = xs[chunk_idx]
+                best_d2 = torch.full((xm.shape[0],), float("inf"), device=self.device)
+                best_code = torch.zeros((xm.shape[0],), device=self.device, dtype=torch.int32)
+                best_pt = torch.zeros_like(xm)
+                for c_bit, c_sgn in ((0, 1.0), (1, -1.0)):
+                    z = c_sgn * xm + 0.25
+                    az, nno = z.abs(), (z < 0).sum(dim=-1) & 1
+                    prods = az.unsqueeze(1) * self.abs_c.unsqueeze(0)
+                    dot, mp = prods.sum(dim=-1), prods.min(dim=-1).values
+                    eff_dot = torch.where(nno.unsqueeze(1) != self.abs_parity.unsqueeze(0), dot - 2.0 * mp, dot)
+                    a_win = (self.abs_norm2.unsqueeze(0) - 2.0 * eff_dot).argmin(dim=-1)
+                    c_win, sgn = self.abs_c[a_win], torch.where(z >= 0.0, 1.0, -1.0)
+                    need_flip = nno != self.abs_parity[a_win]
+                    if need_flip.any():
+                        min_j = (az[need_flip] * c_win[need_flip]).argmin(dim=-1)
+                        s_sub = sgn[need_flip].clone()
+                        s_sub[torch.arange(min_j.shape[0], device=self.device), min_j] *= -1.0
+                        sgn[need_flip] = s_sub
+                    pt = (sgn * c_win - 0.25) * c_sgn
+                    d2 = ((xm - pt) ** 2).sum(dim=-1)
+                    better = d2 < best_d2
+                    s7 = ((sgn[:, :7] < 0).to(torch.int32) << shifts7).sum(dim=-1)
+                    best_d2 = torch.where(better, d2, best_d2)
+                    best_code = torch.where(better, a_win.to(torch.int32) | (s7 << 10) | (c_bit << 17), best_code)
+                    best_pt = torch.where(better.unsqueeze(-1), pt, best_pt)
+                codes[chunk_idx], q_blk[chunk_idx] = best_code, best_pt
 
         q_rows, xs_rows = q_blk.reshape(n_rows, dim), xs.reshape(n_rows, dim)
         scales_f16 = (s * ((xs_rows * q_rows).sum(dim=-1) / (q_rows * q_rows).sum(dim=-1).clamp_min(1e-12))).to(torch.float16)
@@ -338,6 +365,7 @@ class H3ProKvE8pBrickCodec:
     def encode(
         self, k: torch.Tensor, v: torch.Tensor, *, pos_3d: Optional[torch.Tensor] = None,
         k_is_post_rope: bool = True, source_seq_len: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None,
+        offload_to_cpu: bool = True,
     ) -> H3ProKvE8pBrick:
         """Compress `[B, H, T, D]` room K, V cache with PRO-KV pre-RoPE mean removal + E8P-18b."""
         if k.ndim != 4 or v.ndim != 4 or k.shape != v.shape or k.shape[-1] != self.head_dim:
@@ -358,6 +386,10 @@ class H3ProKvE8pBrickCodec:
 
         k_packed, k_scales = self._encode_rows(r_post)
         v_packed, v_scales = self._encode_rows(v)
+        if offload_to_cpu and self.device.type != "cpu":
+            k_packed, k_scales = k_packed.cpu(), k_scales.cpu()
+            v_packed, v_scales = v_packed.cpu(), v_scales.cpu()
+            mu_k_f16, pos = mu_k_f16.cpu(), pos.cpu()
         src_s = int(t_len if source_seq_len is None else source_seq_len)
         brick = H3ProKvE8pBrick(
             brick_format=BRICK_FORMAT_PROKV_E8P_V1, k_packed=k_packed, k_scales_f16=k_scales,

@@ -3749,6 +3749,10 @@ def apply_autoshear_logit_bias_only_sdpa(
     }
 
 
+_PROKV_ROOM_BRICK_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_PROKV_ROOM_BRICK_CACHE_MAX: int = 64
+
+
 def apply_dynamic_subject_room_brick_sdpa(
     qb: torch.Tensor,
     kb: torch.Tensor,
@@ -3762,6 +3766,8 @@ def apply_dynamic_subject_room_brick_sdpa(
     brick_compression: str = "bf16",
     compressed_room_brick: Optional[Any] = None,
     room_positions_3d: Optional[torch.Tensor] = None,
+    block_idx: int = -1,
+    brick_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Timestep-gated KA(`balance`) + exact additive `log(w_eff)` auto-shear SDPA kernel.
 
@@ -3850,9 +3856,16 @@ def apply_dynamic_subject_room_brick_sdpa(
             from h3_prokv_e8p_brick import H3ProKvE8pBrickCodec
         codec = H3ProKvE8pBrickCodec(head_dim=head_dim, device=qb.device)
         if compressed_room_brick is None:
-            k_room = kb.index_select(2, ki)
-            v_room = vb.index_select(2, ki)
-            brick = codec.encode(k_room, v_room, pos_3d=room_positions_3d, source_seq_len=s_len)
+            cache_store = brick_cache if brick_cache is not None else _PROKV_ROOM_BRICK_CACHE
+            cache_key = (int(block_idx), int(id(kb)), int(id(vb)), tuple(kb.shape), int(ki.numel()))
+            brick = cache_store.get(cache_key)
+            if brick is None:
+                k_room = kb.index_select(2, ki)
+                v_room = vb.index_select(2, ki)
+                brick = codec.encode(k_room, v_room, pos_3d=room_positions_3d, source_seq_len=s_len)
+                if len(cache_store) >= _PROKV_ROOM_BRICK_CACHE_MAX:
+                    cache_store.pop(next(iter(cache_store)))
+                cache_store[cache_key] = brick
         else:
             brick = compressed_room_brick
         oK = codec.attend_a3_folded(qb, brick, attn_mask=ok_bias, scale=scale)
@@ -5268,7 +5281,9 @@ class MAINodes_H3DynamicRoomBrick:
             st["cache"][ck] = res
             return res
 
-        def make_forward(prev_fn: Any, *, apply_ka_balance: bool):
+        prokv_brick_cache: Dict[Tuple[Any, ...], Any] = {}
+
+        def make_forward(prev_fn: Any, *, apply_ka_balance: bool, block_idx: int = -1):
             def forward(self_attn, x, rope_freqs=None, transformer_options=None):
                 topts = transformer_options if isinstance(transformer_options, dict) else {}
                 is_list_input = isinstance(x, list)
@@ -5311,6 +5326,8 @@ class MAINodes_H3DynamicRoomBrick:
                             timestep_gate=cur_gate,
                             key_patch_weights=kw,
                             brick_compression=comp_mode,
+                            block_idx=block_idx,
+                            brick_cache=prokv_brick_cache,
                         )
                     else:
                         o_chunk, _ = apply_autoshear_logit_bias_only_sdpa(
@@ -5337,7 +5354,7 @@ class MAINodes_H3DynamicRoomBrick:
             prev = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
             if prev is None:
                 prev = types.MethodType(type(attn).forward, attn)
-            m.add_object_patch(key_name, types.MethodType(make_forward(prev, apply_ka_balance=True), attn))
+            m.add_object_patch(key_name, types.MethodType(make_forward(prev, apply_ka_balance=True, block_idx=bi), attn))
 
         for bi in shear_only_blocks:
             attn = h3_blocks[bi].attn
@@ -5345,7 +5362,7 @@ class MAINodes_H3DynamicRoomBrick:
             prev = m.object_patches.get(key_name) if hasattr(m, "object_patches") else None
             if prev is None:
                 prev = types.MethodType(type(attn).forward, attn)
-            m.add_object_patch(key_name, types.MethodType(make_forward(prev, apply_ka_balance=False), attn))
+            m.add_object_patch(key_name, types.MethodType(make_forward(prev, apply_ka_balance=False, block_idx=bi), attn))
 
         total_patched = len(chosen_ka) + len(shear_only_blocks)
         tip = (

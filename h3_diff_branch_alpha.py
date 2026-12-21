@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 
@@ -53,12 +53,48 @@ def _extract_sigma(timestep: Any) -> Optional[float]:
         return None
 
 
-def _pack_for_storage(t: torch.Tensor, offload_to_cpu: bool) -> torch.Tensor:
+def _is_nested_tensor(obj: Any) -> bool:
+    return (not torch.is_tensor(obj)) and hasattr(obj, "unbind") and callable(obj.unbind)
+
+
+def _is_tensor_or_nested(obj: Any) -> bool:
+    return torch.is_tensor(obj) or _is_nested_tensor(obj)
+
+
+def _rebuild_nested(orig_nt: Any, parts: Sequence[torch.Tensor]) -> Any:
+    cls = type(orig_nt)
+    if hasattr(cls, "from_tensors") and callable(cls.from_tensors):
+        return cls.from_tensors(list(parts))
+    return cls(list(parts))
+
+
+def _pack_for_storage(t: Any, offload_to_cpu: bool) -> Any:
+    if _is_nested_tensor(t):
+        return tuple(_pack_for_storage(p, offload_to_cpu) for p in t.unbind())
     out = t.detach()
     if offload_to_cpu:
         dt = out.dtype if out.dtype in (torch.float16, torch.bfloat16) else torch.float16
         return out.to(device="cpu", dtype=dt, non_blocking=False).contiguous()
     return out.clone()
+
+
+def _unpack_to_like(stored: Any, ref: Any) -> Any:
+    if isinstance(stored, tuple) and _is_nested_tensor(ref):
+        ref_parts = list(ref.unbind())
+        if len(stored) != len(ref_parts):
+            return None
+        return _rebuild_nested(ref, [s.to(device=r.device, dtype=r.dtype) for s, r in zip(stored, ref_parts)])
+    if torch.is_tensor(stored) and torch.is_tensor(ref):
+        return stored.to(device=ref.device, dtype=ref.dtype)
+    return None
+
+
+def _shapes_match(a: Any, b: Any) -> bool:
+    if torch.is_tensor(a) and torch.is_tensor(b):
+        return a.shape == b.shape
+    pa = list(a.unbind()) if _is_nested_tensor(a) else (list(a) if isinstance(a, tuple) else None)
+    pb = list(b.unbind()) if _is_nested_tensor(b) else (list(b) if isinstance(b, tuple) else None)
+    return pa is not None and pb is not None and len(pa) == len(pb) and all(x.shape == y.shape for x, y in zip(pa, pb))
 
 
 class H3BaseBranchCache:
@@ -68,10 +104,10 @@ class H3BaseBranchCache:
         self._lock = threading.RLock()
         self.offload_to_cpu: bool = bool(offload_to_cpu)
         self.fork_step: int = int(fork_step)
-        self.v_base: Dict[Tuple[str, int], torch.Tensor] = {}
+        self.v_base: Dict[Tuple[str, int], Any] = {}
         self.sigmas: Dict[int, float] = {}
         self.step_count: int = 0
-        self.x_fork: Optional[torch.Tensor] = None
+        self.x_fork: Optional[Any] = None
         self.x_fork_step: Optional[int] = None
         self.x_fork_sigma: Optional[float] = None
         self.stats: Dict[str, Any] = {
@@ -81,7 +117,7 @@ class H3BaseBranchCache:
             "active_token_count": None, "total_video_tokens": None,
         }
 
-    def store_base(self, branch_kind: str, step_idx: int, v_pred: torch.Tensor, *, sigma: Optional[float] = None) -> None:
+    def store_base(self, branch_kind: str, step_idx: int, v_pred: Any, *, sigma: Optional[float] = None) -> None:
         packed = _pack_for_storage(v_pred, self.offload_to_cpu)
         with self._lock:
             self.v_base[(str(branch_kind), int(step_idx))] = packed
@@ -90,12 +126,21 @@ class H3BaseBranchCache:
             self.step_count = max(self.step_count, int(step_idx) + 1)
             self.stats["recorded_entries"] = len(self.v_base)
 
-    def get_base(self, branch_kind: str, step_idx: int, *, device: torch.device, dtype: torch.dtype) -> Optional[torch.Tensor]:
+    def get_base(
+        self, branch_kind: str, step_idx: int, *, device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None, like: Any = None,
+    ) -> Optional[Any]:
         with self._lock:
             t = self.v_base.get((str(branch_kind), int(step_idx)))
-        return None if t is None else t.to(device=device, dtype=dtype)
+        if t is None:
+            return None
+        if like is not None:
+            return _unpack_to_like(t, like)
+        if isinstance(t, tuple):
+            return tuple(p.to(device=device, dtype=dtype) for p in t)
+        return t.to(device=device, dtype=dtype)
 
-    def store_fork_latent(self, step_idx: int, x_in: torch.Tensor, *, sigma: Optional[float] = None) -> None:
+    def store_fork_latent(self, step_idx: int, x_in: Any, *, sigma: Optional[float] = None) -> None:
         packed = _pack_for_storage(x_in, self.offload_to_cpu)
         with self._lock:
             if self.x_fork is None:
@@ -133,12 +178,18 @@ def _should_compute_step(step_idx: int, *, stride: int, warmup_steps: int, tail_
 
 
 def _apply_active_mask_lock(
-    v_base: torch.Tensor,
-    v_pred: torch.Tensor,
+    v_base: Any,
+    v_pred: Any,
     active_mask: torch.Tensor,
     mask_cache: Dict[Tuple[int, ...], torch.Tensor],
     base_cache: H3BaseBranchCache,
-) -> torch.Tensor:
+) -> Any:
+    if _is_nested_tensor(v_base) and _is_nested_tensor(v_pred):
+        out_parts = [
+            _apply_active_mask_lock(bp, pp, active_mask, mask_cache, base_cache) if bp.ndim in (4, 5) else pp
+            for bp, pp in zip(v_base.unbind(), v_pred.unbind())
+        ]
+        return _rebuild_nested(v_pred, out_parts)
     shape = tuple(v_base.shape)
     if len(shape) == 5:
         _, _, lt, lh, lw = shape
@@ -181,10 +232,10 @@ def _build_record_wrapper(prev_wrapper: Any, cache: H3BaseBranchCache) -> Any:
             step_idx = step_by_branch.get(branch, 0)
             step_by_branch[branch] = step_idx + 1
         x_in = params.get("input")
-        if cache.fork_step >= 0 and step_idx == cache.fork_step and torch.is_tensor(x_in):
+        if cache.fork_step >= 0 and step_idx == cache.fork_step and _is_tensor_or_nested(x_in):
             cache.store_fork_latent(step_idx, x_in, sigma=sigma)
         v_out = _call_underlying(prev_wrapper, apply_model, params)
-        if torch.is_tensor(v_out):
+        if _is_tensor_or_nested(v_out):
             cache.store_base(branch, step_idx, v_out, sigma=sigma)
         return v_out
 
@@ -205,7 +256,7 @@ def _build_replay_wrapper(
 ) -> Any:
     lock = threading.Lock()
     step_by_branch: Dict[str, int] = {}
-    last_delta: Dict[str, torch.Tensor] = {}
+    last_delta: Dict[str, Any] = {}
     mask_cache: Dict[Tuple[int, ...], torch.Tensor] = {}
 
     def _wrapper(apply_model: Any, params: Dict[str, Any]) -> Any:
@@ -221,10 +272,14 @@ def _build_replay_wrapper(
             step_idx, stride=stride, warmup_steps=warmup_steps, tail_steps=tail_steps, total_steps=total_steps,
         )
 
-        if not compute and torch.is_tensor(x_in) and cached_delta_raw is not None:
-            v_base = base_cache.get_base(branch, step_idx, device=x_in.device, dtype=x_in.dtype)
-            if v_base is not None and v_base.shape == cached_delta_raw.shape:
-                v_recon = v_base + cached_delta_raw.to(device=v_base.device, dtype=v_base.dtype)
+        if not compute and _is_tensor_or_nested(x_in) and cached_delta_raw is not None:
+            v_base = base_cache.get_base(branch, step_idx, like=x_in)
+            if v_base is not None and _shapes_match(v_base, cached_delta_raw):
+                if _is_nested_tensor(v_base):
+                    d_nt = _unpack_to_like(cached_delta_raw, v_base)
+                    v_recon = _rebuild_nested(v_base, [b + d for b, d in zip(v_base.unbind(), d_nt.unbind())])
+                else:
+                    v_recon = v_base + cached_delta_raw.to(device=v_base.device, dtype=v_base.dtype)
                 if active_mask is not None:
                     v_recon = _apply_active_mask_lock(v_base, v_recon, active_mask, mask_cache, base_cache)
                 base_cache.bump_stat("replay_skipped_calls", 1)
@@ -235,19 +290,31 @@ def _build_replay_wrapper(
 
         base_cache.bump_stat("replay_computed_calls", 1)
         v_pred = _call_underlying(prev_wrapper, apply_model, params)
-        if not torch.is_tensor(v_pred):
+        if not _is_tensor_or_nested(v_pred):
             return v_pred
 
-        v_base = base_cache.get_base(branch, step_idx, device=v_pred.device, dtype=v_pred.dtype)
-        if v_base is not None and v_base.shape == v_pred.shape:
-            raw_delta = (v_pred - v_base).detach()
-            if cached_delta_raw is not None and cached_delta_raw.shape == raw_delta.shape and delta_ema < 1.0:
-                prev_d = cached_delta_raw.to(device=raw_delta.device, dtype=raw_delta.dtype)
-                new_delta = delta_ema * raw_delta + (1.0 - delta_ema) * prev_d
+        v_base = base_cache.get_base(branch, step_idx, like=v_pred)
+        if v_base is not None and _shapes_match(v_base, v_pred):
+            if _is_nested_tensor(v_pred):
+                raw_parts = [(p - b).detach() for p, b in zip(v_pred.unbind(), v_base.unbind())]
+                if isinstance(cached_delta_raw, tuple) and _shapes_match(cached_delta_raw, v_pred) and delta_ema < 1.0:
+                    new_parts = [
+                        delta_ema * rp + (1.0 - delta_ema) * cp.to(device=rp.device, dtype=rp.dtype)
+                        for rp, cp in zip(raw_parts, cached_delta_raw)
+                    ]
+                else:
+                    new_parts = raw_parts
+                packed_delta = tuple(_pack_for_storage(p, offload_to_cpu) for p in new_parts)
             else:
-                new_delta = raw_delta
+                raw_delta = (v_pred - v_base).detach()
+                if torch.is_tensor(cached_delta_raw) and cached_delta_raw.shape == raw_delta.shape and delta_ema < 1.0:
+                    prev_d = cached_delta_raw.to(device=raw_delta.device, dtype=raw_delta.dtype)
+                    new_delta = delta_ema * raw_delta + (1.0 - delta_ema) * prev_d
+                else:
+                    new_delta = raw_delta
+                packed_delta = _pack_for_storage(new_delta, offload_to_cpu)
             with lock:
-                last_delta[branch] = _pack_for_storage(new_delta, offload_to_cpu)
+                last_delta[branch] = packed_delta
             if active_mask is not None:
                 return _apply_active_mask_lock(v_base, v_pred, active_mask, mask_cache, base_cache)
         return v_pred

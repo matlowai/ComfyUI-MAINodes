@@ -18,14 +18,14 @@ import torch
 import torch.nn.functional as F
 
 from brick_dials.clock import (
-    compute_guard_end_from_segments,
-    compute_guard_sink_blocks,
-    validate_stereo_audio_layout,
-    video_latent_frame_spans,
+    compute_guard_end_from_segments, compute_guard_sink_blocks,
+    validate_stereo_audio_layout, video_latent_frame_spans,
 )
 from brick_dials.schema import CouplerSpec
 
 MAX_PAIRWISE_DENSE_TOKENS: int = 2048
+Q_TILE_BLOCK_SIZE: int = 512
+K_TILE_BLOCK_SIZE: int = 1024
 
 
 def _accum_dtype(t: torch.Tensor) -> torch.dtype:
@@ -33,14 +33,11 @@ def _accum_dtype(t: torch.Tensor) -> torch.dtype:
 
 
 def torch_group_lse_and_output(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    scale: Optional[float] = None,
-    valid_mask: Optional[torch.Tensor] = None,
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *,
+    scale: Optional[float] = None, valid_mask: Optional[torch.Tensor] = None,
+    q_block_size: int = Q_TILE_BLOCK_SIZE, k_block_size: int = K_TILE_BLOCK_SIZE,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact `(O_g, L_g)` in FP32/FP64 using unpadded runtime `d_orig` scaling."""
+    """Query/Key-tiled online logsumexp `(O_g, L_g)` in FP32/FP64 (avoids O(S^2) materialization)."""
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError(f"Expected 4D [B, H, S, D], got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}")
     if k.shape[2] == 0:
@@ -50,32 +47,49 @@ def torch_group_lse_and_output(
         raise ValueError(f"Invalid attention scale: {eff_scale!r}")
 
     acc_dt = _accum_dtype(q)
-    qf, kf, vf = q.to(acc_dt), k.to(acc_dt), v.to(acc_dt)
-    scores = torch.matmul(qf, kf.transpose(-2, -1)) * eff_scale
-    if valid_mask is not None:
-        vm = valid_mask.to(device=scores.device, dtype=torch.bool)
-        if not bool(torch.isfinite(scores.masked_select(vm)).all().item()):
-            raise ValueError("Non-finite score on legal key")
-        scores = scores.masked_fill(~vm, float("-inf"))
-    elif not bool(torch.isfinite(scores).all().item()):
-        raise ValueError("Non-finite attention score")
+    b_sz, n_heads, q_len, _ = q.shape
+    k_len, dv, q_blk, k_blk = int(k.shape[2]), int(v.shape[-1]), max(1, int(q_block_size)), max(1, int(k_block_size))
+    kf, vf = k.to(acc_dt), v.to(acc_dt)
     if not bool(torch.isfinite(vf).all().item()):
         raise ValueError("Non-finite value tensor")
-
-    lse = torch.logsumexp(scores, dim=-1)
-    if bool(torch.isneginf(lse).any().item()):
-        raise ValueError("All-masked query row encountered (zero legal key support)")
-    weights = torch.exp(scores - lse.unsqueeze(-1))
-    out = torch.matmul(weights, vf)
-    return out.to(dtype=v.dtype), lse
+    vm = valid_mask.to(device=q.device, dtype=torch.bool) if valid_mask is not None else None
+    slice_vm_q = vm is not None and vm.ndim >= 2 and int(vm.shape[-2]) == q_len
+    slice_vm_k = vm is not None and vm.ndim >= 1 and int(vm.shape[-1]) == k_len
+    out = torch.empty((b_sz, n_heads, q_len, dv), device=q.device, dtype=v.dtype)
+    lse = torch.empty((b_sz, n_heads, q_len), device=q.device, dtype=acc_dt)
+    for q0 in range(0, q_len, q_blk):
+        q1 = min(q_len, q0 + q_blk)
+        qf_t = q[:, :, q0:q1, :].to(acc_dt)
+        m = torch.full((b_sz, n_heads, q1 - q0), float("-inf"), device=q.device, dtype=acc_dt)
+        l_acc = torch.zeros((b_sz, n_heads, q1 - q0), device=q.device, dtype=acc_dt)
+        o_acc = torch.zeros((b_sz, n_heads, q1 - q0, dv), device=q.device, dtype=acc_dt)
+        for k0 in range(0, k_len, k_blk):
+            k1 = min(k_len, k0 + k_blk)
+            scores = torch.matmul(qf_t, kf[:, :, k0:k1, :].transpose(-2, -1)) * eff_scale
+            if vm is not None:
+                vm_t = vm[..., q0:q1, :] if slice_vm_q else vm
+                vm_t = vm_t[..., k0:k1] if slice_vm_k else vm_t
+                if not bool(torch.isfinite(scores.masked_select(vm_t)).all().item()):
+                    raise ValueError("Non-finite score on legal key")
+                scores = scores.masked_fill(~vm_t, float("-inf"))
+            elif not bool(torch.isfinite(scores).all().item()):
+                raise ValueError("Non-finite attention score")
+            new_m = torch.maximum(m, scores.max(dim=-1).values)
+            safe_m = torch.where(torch.isneginf(new_m), torch.zeros_like(new_m), new_m)
+            alpha = torch.where(torch.isneginf(m), torch.zeros_like(m), torch.exp(m - safe_m))
+            t_exp = torch.where(torch.isneginf(scores), torch.zeros_like(scores), torch.exp(scores - safe_m.unsqueeze(-1)))
+            l_acc = l_acc * alpha + t_exp.sum(dim=-1)
+            o_acc = o_acc * alpha.unsqueeze(-1) + torch.matmul(t_exp, vf[:, :, k0:k1, :])
+            m = new_m
+        if bool(torch.isneginf(m).any().item()) or bool((l_acc <= 0.0).any().item()):
+            raise ValueError("All-masked query row encountered (zero legal key support)")
+        lse[:, :, q0:q1], out[:, :, q0:q1, :] = m + torch.log(l_acc), (o_acc / l_acc.unsqueeze(-1)).to(dtype=v.dtype)
+    return out, lse
 
 
 def _merge_disjoint_lse_groups(
-    group_outs: Sequence[torch.Tensor],
-    group_lses: Sequence[torch.Tensor],
-    group_factors: Sequence[torch.Tensor],
-    *,
-    out_dtype: torch.dtype,
+    group_outs: Sequence[torch.Tensor], group_lses: Sequence[torch.Tensor],
+    group_factors: Sequence[torch.Tensor], *, out_dtype: torch.dtype,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Exact log-domain merge of disjoint key-group `(O_g, L_g)` weighted by `a_g(q) >= 0`."""
     acc_dt = group_lses[0].dtype
@@ -99,16 +113,10 @@ def _merge_disjoint_lse_groups(
 
 
 def torch_beat_coupled_base(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    video_q_mask: torch.Tensor,
-    audio_l_k_mask: Optional[torch.Tensor] = None,
-    audio_r_k_mask: Optional[torch.Tensor] = None,
-    beat_rules: Sequence[CouplerSpec] = (),
-    curve_q_by_rule: Optional[Mapping[str, torch.Tensor]] = None,
-    scale: Optional[float] = None,
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *,
+    video_q_mask: torch.Tensor, audio_l_k_mask: Optional[torch.Tensor] = None,
+    audio_r_k_mask: Optional[torch.Tensor] = None, beat_rules: Sequence[CouplerSpec] = (),
+    curve_q_by_rule: Optional[Mapping[str, torch.Tensor]] = None, scale: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[str, ...]]:
     """Exact 2/3-group LSE `Beat` coupler (`Q_vid -> K_aud_L/R`) with ZERO `S^2` matrix."""
     active = sorted([r for r in beat_rules if r.kind == "beat" and not r.is_neutral()], key=lambda r: r.id)
@@ -175,12 +183,8 @@ def torch_beat_coupled_base(
 
 
 def torch_pairwise_coupled_base(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    rules: Sequence[Tuple[str, float, torch.Tensor]],
-    scale: Optional[float] = None,
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *,
+    rules: Sequence[Tuple[str, float, torch.Tensor]], scale: Optional[float] = None,
     max_pairwise_tokens: int = MAX_PAIRWISE_DENSE_TOKENS,
 ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[str, ...]]:
     """Bounded-memory pairwise coupling (`pair`/`viscosity`), fail-closing unsafe `S^2`."""
@@ -217,13 +221,9 @@ def torch_pairwise_coupled_base(
 
 
 def torch_mix_lse_stems(
-    base_out: torch.Tensor,
-    base_lse: torch.Tensor,
-    stem_outs: Sequence[torch.Tensor],
-    stem_lses: Sequence[torch.Tensor],
-    stem_gates: Sequence[torch.Tensor | float],
-    *,
-    active_stem_mask: Optional[Sequence[bool]] = None,
+    base_out: torch.Tensor, base_lse: torch.Tensor,
+    stem_outs: Sequence[torch.Tensor], stem_lses: Sequence[torch.Tensor],
+    stem_gates: Sequence[torch.Tensor | float], *, active_stem_mask: Optional[Sequence[bool]] = None,
 ) -> Dict[str, Any]:
     """Exact §3.3 RAMP LSE mass-conserving simultaneous stem mixer in PyTorch."""
     if not (len(stem_outs) == len(stem_lses) == len(stem_gates)):
@@ -292,9 +292,7 @@ def torch_mix_lse_stems(
 
 
 def torch_compose_retake(
-    o_upstream: torch.Tensor,
-    o_mix: torch.Tensor,
-    retake_gate: torch.Tensor | float,
+    o_upstream: torch.Tensor, o_mix: torch.Tensor, retake_gate: torch.Tensor | float,
 ) -> torch.Tensor:
     """Exact §5.2 Retake composition `O_final = O_U + R(q) * (O_mix - O_U)`."""
     acc_dt = _accum_dtype(o_upstream)

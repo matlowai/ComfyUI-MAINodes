@@ -74,6 +74,7 @@ def compute_pair_eligibility(
         raise ValueError("mask_b_k must be finite in [0.0, 1.0]")
 
     if direction == "a_reads_b":
+        q_len = ma_q.shape[0]
         f = ma_q[:, None] * mb_k[None, :]
     elif direction == "b_reads_a":
         if mask_b_q is None or mask_a_k is None:
@@ -84,6 +85,7 @@ def compute_pair_eligibility(
             raise ValueError("mask_b_q must be finite in [0.0, 1.0]")
         if np.any(~np.isfinite(ma_k_arr)) or np.any(ma_k_arr < 0.0) or np.any(ma_k_arr > 1.0):
             raise ValueError("mask_a_k must be finite in [0.0, 1.0]")
+        q_len = mb_q_arr.shape[0]
         f = mb_q_arr[:, None] * ma_k_arr[None, :]
     elif direction == "both":
         if mask_b_q is None or mask_a_k is None:
@@ -94,6 +96,15 @@ def compute_pair_eligibility(
             raise ValueError("mask_b_q must be finite in [0.0, 1.0]")
         if np.any(~np.isfinite(ma_k_arr)) or np.any(ma_k_arr < 0.0) or np.any(ma_k_arr > 1.0):
             raise ValueError("mask_a_k must be finite in [0.0, 1.0]")
+        if mb_q_arr.shape[0] != ma_q.shape[0]:
+            raise ValueError(
+                f"direction='both' requires len(mask_b_q) == len(mask_a_q), got {mb_q_arr.shape[0]} vs {ma_q.shape[0]}"
+            )
+        if ma_k_arr.shape[0] != mb_k.shape[0]:
+            raise ValueError(
+                f"direction='both' requires len(mask_a_k) == len(mask_b_k), got {ma_k_arr.shape[0]} vs {mb_k.shape[0]}"
+            )
+        q_len = ma_q.shape[0]
         f_ab = ma_q[:, None] * mb_k[None, :]
         f_ba = mb_q_arr[:, None] * ma_k_arr[None, :]
         f = 1.0 - (1.0 - f_ab) * (1.0 - f_ba)
@@ -101,7 +112,9 @@ def compute_pair_eligibility(
         raise ValueError(f"Unsupported pair direction: {direction!r}")
 
     if curve_q is not None:
-        cq = np.asarray(curve_q, dtype=np.float64).reshape(ma_q.shape[0])
+        cq = np.asarray(curve_q, dtype=np.float64).reshape(-1)
+        if cq.shape[0] != q_len:
+            raise ValueError(f"curve_q length {cq.shape[0]} does not match query length {q_len}")
         if np.any(~np.isfinite(cq)) or np.any(cq < 0.0) or np.any(cq > 1.0):
             raise ValueError("curve_q must be finite in [0.0, 1.0]")
         f = f * cq[:, None]

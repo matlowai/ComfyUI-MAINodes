@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Zero-GPU Real-Contract CPU Pipeline & Memory-Budget Guard Tests (< 2 s on CPU).
+
+Replays exact ComfyUI production contracts without GPU or weights:
+  1. Real `NestedTensor` AV latents (`torch.is_tensor(nt) == False`, no `.detach()`)
+  2. Real CFG `cond_or_uncond = [1]` / `[0]` / `[1, 0]` wrapper calls
+  3. Real 32 kHz stereo ComfyUI `AUDIO` dict & pixel-space `[56, 768, 1344]` / `[73, 768, 1344]` SAM2 `MASK`
+  4. Full chain: `H3AudioReactiveDialMask` -> `H3BrickDial` -> `H3DiffBranchCache` -> `H3ProKvE8pBrickCodec`
+  5. Production `720p` (`H=56, D=128, S=48,032`) CPU memory-budget guards, per-device table cache identity,
+     room brick caching, non-SM120 fallback, and `brick_dials/coupling.py` length validation.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+_FIXTURES_DIR = str(Path(__file__).resolve().parent / "fixtures")
+if _FIXTURES_DIR not in sys.path:
+    sys.path.insert(0, _FIXTURES_DIR)
+
+from brick_dials.coupling import compute_pair_eligibility
+from brick_dials_audio_reactive import MAINodes_H3AudioReactiveDialMask
+from brick_dials_nodes import MAINodes_H3BrickDial
+from brick_dials_ops import (
+    K_TILE_BLOCK_SIZE,
+    Q_TILE_BLOCK_SIZE,
+    torch_group_lse_and_output,
+)
+from h3_diff_branch_alpha import MAINodes_H3DiffBranchCache
+from h3_prokv_e8p_brick import (
+    ENCODE_MISS_CHUNK_SIZE,
+    H3ProKvE8pBrickCodec,
+    _try_triton_sm120_a3_folded_qk,
+)
+from h3_real_contract_fixtures import (
+    DuckNestedTensor,
+    RealContractModelPatcher,
+    make_comfy_audio_32khz,
+    make_nested_av_latent,
+    make_sam2_720p_mask,
+)
+from kvdeck_text_bricks import apply_dynamic_subject_room_brick_sdpa
+
+
+def test_nested_tensor_av_latent_contract() -> None:
+    nt = make_nested_av_latent(lt=4, lh=6, lw=8, prefer_comfy=True)
+    duck = make_nested_av_latent(lt=4, lh=6, lw=8, prefer_comfy=False)
+    for obj in (nt, duck):
+        assert torch.is_tensor(obj) is False
+        assert not hasattr(obj, "detach")
+        parts = obj.unbind()
+        assert len(parts) == 2
+        assert parts[0].ndim == 5 and parts[1].ndim == 3
+
+
+def test_full_cpu_real_contract_pipeline() -> None:
+    # 1. Real 32 kHz stereo ComfyUI AUDIO + 720p pixel-space SAM2 3D MASK (56 frames)
+    audio_32k = make_comfy_audio_32khz(duration_s=2.4, sample_rate=32000, channels=2)
+    sam2_mask_56 = make_sam2_720p_mask(num_frames=56, height=768, width=1344)
+    assert sam2_mask_56.shape == (56, 768, 1344)
+
+    base_rack = json.dumps({
+        "v": 1,
+        "enabled": True,
+        "rows": [{
+            "id": "r_audio_subject",
+            "on": True,
+            "solo": False,
+            "source": {"kind": "brick", "socket": "brick_1"},
+            "strength": 0.75,
+            "eq": [1.0, 1.0, 1.0],
+            "receive": ["video"],
+            "mask": {"kind": "all", "target": [], "contrast": [], "invert": False},
+            "curve": {"kind": "linear", "points": [[0.0, 1.0], [1.0, 1.0]]},
+        }],
+    })
+    audio_node = MAINodes_H3AudioReactiveDialMask()
+    shaped_mask, shaped_rack, curve_json = audio_node.generate(
+        band="bass",
+        curve_mode="envelope",
+        fps=24.0,
+        num_frames=56,
+        row_index=0,
+        spatial_mode="base_mask_multiply",
+        audio=audio_32k,
+        base_mask=sam2_mask_56,
+        rack=base_rack,
+    )
+    assert shaped_mask.shape == (56, 768, 1344)
+    assert float(shaped_mask.max().item()) > 0.0
+    curve_meta = json.loads(curve_json)
+    assert curve_meta["num_frames"] == 56 and len(curve_meta["values"]) == 56
+
+    # 2. Wire into H3BrickDial with text-only brick + RealContractModelPatcher + CFG neg->pos
+    base_model = RealContractModelPatcher(num_blocks=2, heads=4, head_dim=128)
+    dial_node = MAINodes_H3BrickDial()
+    text_brick = {"modality": "text", "name": "subject_brick"}
+    dial_model, plan_json = dial_node.apply(
+        model=base_model,
+        rack=shaped_rack,
+        brick_1=text_brick,
+        spatial_mask=shaped_mask,
+    )
+    plan = json.loads(plan_json)
+    assert plan["schema"] == "mainodes.h3.brick_plan/1"
+    assert dial_model is not base_model
+
+    # 3. Chain H3DiffBranchCache (record_base -> replay_diff_branch) on NestedTensor AV latent
+    diff_node = MAINodes_H3DiffBranchCache()
+    rec_model, base_cache, rec_rcpt = diff_node.apply(
+        model=dial_model,
+        mode="record_base",
+        enabled=True,
+        fork_step=2,
+        offload_to_cpu=True,
+        total_steps_hint=6,
+    )
+    assert json.loads(rec_rcpt)["mode"] == "record_base"
+
+    # Use DuckNestedTensor explicitly (strictly no .detach(), torch.is_tensor == False)
+    x_av = make_nested_av_latent(lt=4, lh=6, lw=8, prefer_comfy=False)
+    assert isinstance(x_av, DuckNestedTensor)
+
+    def base_unet(x: Any, ts: torch.Tensor, **kwargs: Any) -> Any:
+        scale = 0.1 * float(ts.reshape(-1)[0].item())
+        return x * (1.0 + scale)
+
+    base_outputs = []
+    for step in range(6):
+        sigma = 1.0 - 0.15 * step
+        v_neg, v_pos = rec_model.run_cfg_step(base_unet, x_av, sigma, batched=False)
+        base_outputs.append((v_neg, v_pos))
+
+    assert base_cache is not None
+    assert base_cache.x_fork is not None
+    assert isinstance(base_cache.x_fork, tuple) and len(base_cache.x_fork) == 2
+    assert base_cache.x_fork[0].device.type == "cpu"
+    assert base_cache.step_count == 6
+
+    # Replay branch with perturbed UNet + 3D SAM2 active_mask (outside mask must have 0.0 drift vs base!)
+    # Use a clean spatial mask on the right half so left half is strictly 0.0 (locked to base)
+    lock_mask = torch.zeros((16, 48, 64), dtype=torch.float32)
+    lock_mask[:, :, 32:] = 1.0
+
+    rep_model, rep_cache, rep_rcpt = diff_node.apply(
+        model=dial_model,
+        mode="replay_diff_branch",
+        enabled=True,
+        stride=2,
+        warmup_steps=2,
+        tail_steps=1,
+        delta_ema=0.8,
+        offload_to_cpu=True,
+        total_steps_hint=6,
+        base_cache=base_cache,
+        active_mask=lock_mask,
+    )
+    assert json.loads(rep_rcpt)["mode"] == "replay_diff_branch"
+
+    unet_calls = {"n": 0}
+
+    def branch_unet(x: Any, ts: torch.Tensor, **kwargs: Any) -> Any:
+        unet_calls["n"] += 1
+        scale = 0.1 * float(ts.reshape(-1)[0].item())
+        parts = x.unbind()
+        return DuckNestedTensor([parts[0] * (1.0 + scale) + 0.5, parts[1] * (1.0 + scale) - 0.25])
+
+    for step in range(6):
+        sigma = 1.0 - 0.15 * step
+        v_neg_r, v_pos_r = rep_model.run_cfg_step(branch_unet, x_av, sigma, batched=False)
+        for v_r, v_b in ((v_neg_r, base_outputs[step][0]), (v_pos_r, base_outputs[step][1])):
+            assert isinstance(v_r, DuckNestedTensor)
+            vid_r, aud_r = v_r.unbind()
+            vid_b, aud_b = v_b.unbind()
+            assert vid_r.shape == vid_b.shape and aud_r.shape == aud_b.shape
+            # Left half (lw 0..3) is strictly outside lock_mask -> 0.0 drift vs base (FP16 storage tol)
+            outside_err = float((vid_r[..., :4] - vid_b[..., :4]).abs().max().item())
+            assert outside_err <= 2e-3
+            # Right half (lw 4..7) carries the branch delta
+            assert float((vid_r[..., 4:] - vid_b[..., 4:]).abs().max().item()) > 0.1
+
+    assert rep_cache.stats["replay_skipped_calls"] >= 2
+    assert unet_calls["n"] < 12
+
+    # Also verify batched CFG cond_or_uncond=[1, 0] wrapper call works cleanly
+    batched_out = rec_model.run_cfg_step(base_unet, x_av, 0.5, batched=True)
+    assert isinstance(batched_out[0], DuckNestedTensor)
+
+    # 4. H3ProKvE8pBrickCodec CPU fallback + room brick cache reuse
+    codec = H3ProKvE8pBrickCodec(head_dim=128, device="cpu")
+    q = torch.randn((1, 2, 12, 128), dtype=torch.float32)
+    k = torch.randn((1, 2, 24, 128), dtype=torch.float32)
+    v = torch.randn((1, 2, 24, 128), dtype=torch.float32)
+    brick = codec.encode(k, v, source_seq_len=24, offload_to_cpu=True)
+    out_a3 = codec.attend_a3_folded(q, brick)
+    assert out_a3.shape == q.shape and bool(torch.isfinite(out_a3).all().item())
+    # Non-SM120 CPU fallback returns None cleanly
+    assert _try_triton_sm120_a3_folded_qk(q, k, q[..., :64], q[..., :64], k[0, 0, :, :64], k[0, 0, :, :64], 0.1) is None
+
+    # Verify apply_dynamic_subject_room_brick_sdpa caches the encoded room brick per (block_idx, kb_id, vb_id)
+    ki = torch.arange(0, 12, dtype=torch.long)
+    ci = torch.arange(12, 24, dtype=torch.long)
+    local_cache = {}
+    o1, m1 = apply_dynamic_subject_room_brick_sdpa(
+        q, k, v, ki, ci, brick_compression="prokv_e8p", block_idx=3, brick_cache=local_cache
+    )
+    assert len(local_cache) == 1
+    cached_brick_obj = next(iter(local_cache.values()))
+    o2, m2 = apply_dynamic_subject_room_brick_sdpa(
+        q, k, v, ki, ci, brick_compression="prokv_e8p", block_idx=3, brick_cache=local_cache
+    )
+    assert next(iter(local_cache.values())) is cached_brick_obj
+    assert torch.allclose(o1, o2, atol=1e-6)
+    assert m1["prokv_e8p_active"] == 1.0 and m2["prokv_e8p_active"] == 1.0
+
+
+def test_cpu_memory_budget_guards_720p() -> None:
+    """Fail-closed CPU memory-budget guards for production 720p (H=56, D=128, S=48,032)."""
+    b_sz, n_heads, head_dim, seq_len = 1, 56, 128, 48032
+
+    # 1. Tiled LSE memory guard: transient [B, H, Q_tile, K_tile] FP32 must be < 512 MiB (NOT 135 GiB!)
+    assert Q_TILE_BLOCK_SIZE <= 1024
+    assert K_TILE_BLOCK_SIZE <= 2048
+    untiled_bytes = b_sz * n_heads * seq_len * seq_len * 4
+    assert untiled_bytes > 100 * (1024 ** 3)  # Would be > 100 GiB untiled!
+    tiled_bytes = b_sz * n_heads * Q_TILE_BLOCK_SIZE * K_TILE_BLOCK_SIZE * 4
+    assert tiled_bytes < 512 * (1024 ** 2), f"Tiled LSE transient {tiled_bytes / (1024**2):.1f} MiB >= 512 MiB"
+
+    # Numerical parity (< 1e-6 FP32) between tiled online LSE and full reference
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    q = torch.randn((1, 3, 45, 32), generator=gen, dtype=torch.float32)
+    k = torch.randn((1, 3, 70, 32), generator=gen, dtype=torch.float32)
+    v = torch.randn((1, 3, 70, 32), generator=gen, dtype=torch.float32)
+    vm = torch.rand((1, 1, 45, 70), generator=gen) > 0.25
+    vm[..., 0] = True  # guarantee at least 1 legal key per row
+
+    o_tiled, l_tiled = torch_group_lse_and_output(q, k, v, valid_mask=vm, q_block_size=13, k_block_size=19)
+    # Full reference
+    sc = torch.matmul(q, k.transpose(-2, -1)) * (32.0 ** -0.5)
+    sc = sc.masked_fill(~vm, float("-inf"))
+    l_ref = torch.logsumexp(sc, dim=-1)
+    o_ref = torch.matmul(torch.exp(sc - l_ref.unsqueeze(-1)), v)
+    assert float((o_tiled - o_ref).abs().max().item()) < 1e-6
+    assert float((l_tiled - l_ref).abs().max().item()) < 1e-6
+
+    # 2. E8P-18b miss-chunk memory guard: transient [chunk, 1024, 8] FP32 must be <= 512 MiB (NOT 6.9 GiB!)
+    assert ENCODE_MISS_CHUNK_SIZE <= 32768
+    miss_chunk_bytes = ENCODE_MISS_CHUNK_SIZE * 1024 * 8 * 4
+    assert miss_chunk_bytes <= 512 * (1024 ** 2), f"E8P miss chunk {miss_chunk_bytes / (1024**2):.1f} MiB > 512 MiB"
+
+    # Verify meta-device 720p tensor shapes construct cleanly without allocating memory
+    q_meta = torch.empty((b_sz, n_heads, seq_len, head_dim), device="meta", dtype=torch.bfloat16)
+    assert q_meta.shape == (1, 56, 48032, 128)
+
+
+def test_e8p_table_cache_identity() -> None:
+    """Per-device _E8P_TABLE_CACHE avoids 32 MiB abs_hash allocation churn across codec instances."""
+    c1 = H3ProKvE8pBrickCodec(head_dim=128, device="cpu")
+    c2 = H3ProKvE8pBrickCodec(head_dim=128, device="cpu")
+    assert c1.abs_hash is c2.abs_hash
+    assert c1.abs_c is c2.abs_c
+    assert c1.abs_2c is c2.abs_2c
+
+
+def test_coupling_pair_eligibility_validation() -> None:
+    """brick_dials/coupling.py rejects mismatched length-1 broadcast in 'both' & validates curve_q in 'b_reads_a'."""
+    ma_q = np.array([1.0, 0.5, 0.0, 1.0])
+    mb_k = np.array([0.0, 1.0, 0.5])
+
+    # Length-1 mismatch in direction='both' MUST raise ValueError (no silent NumPy broadcast)
+    with pytest.raises(ValueError, match="mask_b_q"):
+        compute_pair_eligibility(ma_q, mb_k, direction="both", mask_b_q=np.array([1.0]), mask_a_k=np.array([1.0, 0.0, 1.0]))
+    with pytest.raises(ValueError, match="mask_a_k"):
+        compute_pair_eligibility(ma_q, mb_k, direction="both", mask_b_q=np.array([0.0, 1.0, 1.0, 0.0]), mask_a_k=np.array([1.0]))
+
+    # In direction='b_reads_a', curve_q must be validated against len(mask_b_q), NOT len(mask_a_q)!
+    mb_q_5 = np.array([0.2, 0.4, 0.6, 0.8, 1.0])
+    ma_k_3 = np.array([1.0, 0.5, 0.0])
+    curve_5 = np.array([1.0, 0.5, 0.5, 0.25, 0.0])
+    f_ba = compute_pair_eligibility(ma_q, mb_k, direction="b_reads_a", mask_b_q=mb_q_5, mask_a_k=ma_k_3, curve_q=curve_5)
+    assert f_ba.shape == (5, 3)
+    assert np.allclose(f_ba, (mb_q_5[:, None] * ma_k_3[None, :]) * curve_5[:, None])
+
+    with pytest.raises(ValueError, match="curve_q"):
+        compute_pair_eligibility(ma_q, mb_k, direction="b_reads_a", mask_b_q=mb_q_5, mask_a_k=ma_k_3, curve_q=np.ones(4))

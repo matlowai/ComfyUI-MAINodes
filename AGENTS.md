@@ -35,6 +35,18 @@ ComfyUI graph with agent tools. People start at [`README.md`](README.md).
 - When Snap can't do a job, change Snap; don't route around it with a side graph.
 - Before adding a third-party node pack, read its code and grep this pack for its node ids (MAINodes already ships some
   nodes that standalone packs also register).
+- **Real-Contract CPU Fixture & Zero-GPU Pipeline Testing Law:** Never rely solely on toy mock `torch.Tensor` unit tests
+  when shipping runtime nodes, kernels, overlays, or pipeline stages. Every feature MUST ship lightweight, zero-GPU,
+  zero-weights **real-contract CPU fixtures** (`tests/fixtures/`, `< 2 s` under `CUDA_VISIBLE_DEVICES="" pytest -W error`)
+  that replay the exact production runtime wrapper & data contracts before any GPU run or push:
+  1. **Exact Container & Wrapper Contracts:** Replay real `NestedTensor` AV latents (`torch.is_tensor(nt) == False`, no
+     `.detach()`), real CFG `cond_or_uncond = [1, 0]` negative+positive calls, real ComfyUI `AUDIO` dicts (`32 kHz`), real
+     pixel-space SAM2/SAM3 `MASK` tensors (`[H, W]` & `[F_pix, H, W]` at `720p`), and real wire/overlay payloads.
+  2. **CPU Memory-Budget & Tiling Guards:** Use `torch.device("meta")` or explicit chunk-size assertions at production
+     `720p` / `262k` shapes (`H=56, D=128, S=17k..48k`) so untiled `O(S^2)` or multi-GiB `--lowvram` transient spikes fail
+     closed on CPU in `< 2 s` before touching a GPU.
+  3. **Non-SM120 Fallback & Hygiene:** Assert clean CPU / non-SM120 fallback and zero hardcoded private/machine-specific
+     weight-mount paths in public tests.
 
 ## Traps that recur
 
