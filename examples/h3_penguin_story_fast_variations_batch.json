@@ -30,14 +30,14 @@
           "slot_index": 0
         }
       ],
-      "title": "Load MiniMax-H3 (Pure W4A8 Default)",
+      "title": "Load MiniMax-H3 Alpha v0.5b (Pure W4A8 Default)",
       "color": "#1f3b4d",
       "bgcolor": "#142633",
       "properties": {
         "Node name for S&R": "MAINodes_H3AlphaV03Loader"
       },
       "widgets_values": [
-        "minimax_h3/minimax_h3_alpha_v04_surgical_9p14gb.safetensors",
+        "minimax_h3/minimax_h3_alpha_v05b_clean_audio.safetensors",
         "balanced_w4a8_early_sigma",
         "bf16",
         true,
@@ -117,14 +117,14 @@
           "slot_index": 0
         }
       ],
-      "title": "Load H3 Video VAE",
+      "title": "Load H3 Video VAE (INT8 ConvRot)",
       "color": "#1f3b4d",
       "bgcolor": "#142633",
       "properties": {
         "Node name for S&R": "VAELoader"
       },
       "widgets_values": [
-        "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+        "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors"
       ]
     },
     {
@@ -185,7 +185,7 @@
         "text": ""
       },
       "widgets_values": [
-        "MODEL LOADER OPTIONS (ZERO CODE CHANGE!)\n- Shipped Default: Node #1 uses MAINodes_H3AlphaV03Loader\n  (Pure W4A8 balanced_w4a8_early_sigma, early_sigma_steps=0).\n  Lockstep Design B (T329) decodes 1-block w_i8 ONCE on Base\n  and reuses it across all 3 variations with 0 stem dequant!\n- Stock INT8 ConvRot: Swap Node #1 with UNETLoader ->\n  minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors.\n- BF16: Works identically with any BF16 H3 checkpoint."
+        "MODEL LOADER OPTIONS (ZERO CODE CHANGE!)\n- Shipped Default: Node #1 uses MAINodes_H3AlphaV03Loader\n  with minimax_h3_alpha_v05b_clean_audio.safetensors (Alpha v0.5b\n  or v0.6b, Pure W4A8 balanced_w4a8_early_sigma). Design B decodes\n  1-block w_i8 ONCE on Base and reuses it across all 3 variations\n  (4,900 reuses, 11.85 GiB peak VRAM for 4 simultaneous AV clips!).\n- Stock INT8 ConvRot / BF16: Swap Node #1 with UNETLoader ->\n  minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors.\n- Video VAE (Node #3): INT8 ConvRot or FP16 both work identically."
       ]
     },
     {
@@ -242,7 +242,7 @@
           "slot_index": 1
         }
       ],
-      "title": "Base Penguin Story & 73f 720p AV Latent",
+      "title": "Base Penguin Story & 73f 864x480 AV Latent",
       "color": "#1d4433",
       "bgcolor": "#122b20",
       "properties": {
@@ -250,8 +250,8 @@
       },
       "widgets_values": [
         "integrated_multimodal_description:\n[Shot 1] Wide 35mm nature cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs and drifting snow mist in the distance. A fluffy grey-and-white emperor penguin chick stands center-frame on crisp snow, tilts its head curiously toward the camera, flaps its stubby wings excitedly, and waddles forward a few playful steps across the sparkling ice before letting out a joyful chirp. Locked tripod camera, crisp feather detail, golden polar sunlight, natural snow shadows.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone",
-        1344,
-        768,
+        864,
+        480,
         73
       ]
     },
@@ -411,8 +411,8 @@
       },
       "widgets_values": [
         0.0,
-        1344,
-        768
+        864,
+        480
       ]
     },
     {
@@ -448,8 +448,8 @@
       },
       "widgets_values": [
         1.0,
-        480,
-        448
+        288,
+        288
       ]
     },
     {
@@ -488,15 +488,15 @@
           "slot_index": 0
         }
       ],
-      "title": "Compose Subject ROI Mask (~20.8% Active)",
+      "title": "Compose Subject ROI Mask (20.0% Active)",
       "color": "#633e12",
       "bgcolor": "#3d270c",
       "properties": {
         "Node name for S&R": "MaskComposite"
       },
       "widgets_values": [
-        432,
-        224,
+        288,
+        128,
         "add"
       ]
     },
@@ -620,7 +620,7 @@
           "slot_index": 0
         }
       ],
-      "title": "Sigmas (Simple · 25 Steps)",
+      "title": "Sigmas (Simple · 20 Steps)",
       "color": "#633e12",
       "bgcolor": "#3d270c",
       "properties": {
@@ -628,7 +628,7 @@
       },
       "widgets_values": [
         "simple",
-        25,
+        20,
         1.0
       ]
     },
@@ -786,14 +786,14 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "Batch-1 vs Batch-4 Speedups, 1-Block VRAM & Exact 0.0 Lock",
+      "title": "Live Measured Speedups, 1-Click 12 GB & 720p Upgrade",
       "color": "#4d3312",
       "bgcolor": "#2a1c0a",
       "properties": {
         "text": ""
       },
       "widgets_values": [
-        "LOCKSTEP SPARSE-ROI SPEEDUPS & VRAM (T246 + T322 + T327 + T329)\n- Batch-1 (Base + 1 Variation @ 10-20% ROI): ~1.76x faster than\n  2x dense renders (~1.08x of a single Base pass!).\n- Batch-4 (Base + 3 Penguin Variations @ ~20.8% ROI): ~3.0x faster\n  than 4x independent dense renders (~1.22x-1.35x of 1 Base pass!).\n- Bounded 1-Block Transient VRAM: Only ~0.97 GiB transient (626 MiB\n  1-block K/V + 368 MiB decoded w_i8), freed after EVERY single block\n  (50x smaller than naive 50-block caching; 0 B leak!).\n- Exact 0.0 Isolation: Background outside ROI mask & 4D stereo\n  audio stay bit-exact 0.0 locked to Base; zero cross-variation bleed.\n- Tip: Replace Node #11 with a SAM2/SAM3 tracked 3D MASK for moving\n  subjects, or raise step_stride=2 for extra post-fork speedup!"
+        "LIVE MEASURED (864x480 x 73f, 20 steps, fork_step=6, 20.0% ROI)\n- Batch-1 (Base alone): 33.66 s | 9.95 GiB peak VRAM\n- Batch-2 (Base + 1 Var): 37.39 s (1.80x) | 10.84 GiB peak VRAM\n- Batch-4 (Base + 3 Vars): 54.08 s vs 134.62 s (2.49x faster!) |\n  11.85 GiB peak VRAM (fits 12-16 GB GPUs out of the box!)\n- Exact 0.0 Lock: outside_roi_ssim 0.9994-0.9995, selectivity\n  37.6-52.4x, outside_bg_max_abs_err=0.0, audio_max_abs_err=0.0.\n- Customize: Edit prompts in Nodes #5-#8, or replace Node #11 with\n  a tracked 3D SAM2/SAM3 MASK for moving subjects.\n- Bump to 720p (24-96 GB GPUs): Set Node #5 & #9 to 1344x768,\n  Node #10 to 480x448, Node #11 to x=432 y=224, Node #13 to 25 steps."
       ]
     },
     {

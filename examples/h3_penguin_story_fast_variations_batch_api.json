@@ -2,7 +2,7 @@
   "1": {
     "class_type": "MAINodes_H3AlphaV03Loader",
     "inputs": {
-      "unet_name": "minimax_h3/minimax_h3_alpha_v04_surgical_9p14gb.safetensors",
+      "unet_name": "minimax_h3/minimax_h3_alpha_v05b_clean_audio.safetensors",
       "runtime_mode": "balanced_w4a8_early_sigma",
       "compute_dtype": "bf16",
       "use_triton_if_available": true,
@@ -13,7 +13,7 @@
       "int8_w8a8_n_strip": "auto"
     },
     "_meta": {
-      "title": "Load MiniMax-H3 (Pure W4A8 Default)"
+      "title": "Load MiniMax-H3 Alpha v0.5b (Pure W4A8 Default)"
     }
   },
   "2": {
@@ -30,10 +30,10 @@
   "3": {
     "class_type": "VAELoader",
     "inputs": {
-      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      "vae_name": "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors"
     },
     "_meta": {
-      "title": "Load H3 Video VAE"
+      "title": "Load H3 Video VAE (INT8 ConvRot)"
     }
   },
   "4": {
@@ -49,8 +49,8 @@
     "class_type": "MiniMaxH3ImageToVideo",
     "inputs": {
       "prompt": "integrated_multimodal_description:\n[Shot 1] Wide 35mm nature cinema shot on a sunlit Antarctic ice shelf with glistening blue glacier cliffs and drifting snow mist in the distance. A fluffy grey-and-white emperor penguin chick stands center-frame on crisp snow, tilts its head curiously toward the camera, flaps its stubby wings excitedly, and waddles forward a few playful steps across the sparkling ice before letting out a joyful chirp. Locked tripod camera, crisp feather detail, golden polar sunlight, natural snow shadows.\noverall_soundscape:\nGentle Antarctic wind breeze over open ice, soft rhythmic crunching footsteps on fresh powdery snow, flapping penguin wings, and a bright cheerful high-pitched penguin chick chirp echoing lightly.\nnon_diegetic_music:\nnone",
-      "width": 1344,
-      "height": 768,
+      "width": 864,
+      "height": 480,
       "length": 73,
       "clip": [
         "2",
@@ -62,7 +62,7 @@
       ]
     },
     "_meta": {
-      "title": "Base Penguin Story & 73f 720p AV Latent"
+      "title": "Base Penguin Story & 73f 864x480 AV Latent"
     }
   },
   "6": {
@@ -108,8 +108,8 @@
     "class_type": "SolidMask",
     "inputs": {
       "value": 0.0,
-      "width": 1344,
-      "height": 768
+      "width": 864,
+      "height": 480
     },
     "_meta": {
       "title": "ROI Canvas (0.0 Frozen Background)"
@@ -119,8 +119,8 @@
     "class_type": "SolidMask",
     "inputs": {
       "value": 1.0,
-      "width": 480,
-      "height": 448
+      "width": 288,
+      "height": 288
     },
     "_meta": {
       "title": "Penguin Subject Patch (1.0 Active ROI)"
@@ -137,12 +137,12 @@
         "10",
         0
       ],
-      "x": 432,
-      "y": 224,
+      "x": 288,
+      "y": 128,
       "operation": "add"
     },
     "_meta": {
-      "title": "Compose Subject ROI Mask (~20.8% Active)"
+      "title": "Compose Subject ROI Mask (20.0% Active)"
     }
   },
   "12": {
@@ -177,7 +177,7 @@
     "class_type": "BasicScheduler",
     "inputs": {
       "scheduler": "simple",
-      "steps": 25,
+      "steps": 20,
       "denoise": 1.0,
       "model": [
         "1",
@@ -185,7 +185,7 @@
       ]
     },
     "_meta": {
-      "title": "Sigmas (Simple · 25 Steps)"
+      "title": "Sigmas (Simple · 20 Steps)"
     }
   },
   "14": {

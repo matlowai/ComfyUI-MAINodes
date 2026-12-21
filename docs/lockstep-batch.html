@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ComfyUI-MAINodes: Lockstep Multi-Variation Batch</title>
+<style>
+  :root { color-scheme: dark; }
+  body { background:#101014; color:#e8e8ea; font:16px/1.55 system-ui, sans-serif;
+         max-width: 980px; margin: 0 auto; padding: 24px 16px 80px; }
+  h1 { font-size: 1.5rem; margin-bottom: .2em; }
+  h2 { font-size: 1.15rem; margin-top: 2.2em; border-bottom: 1px solid #2a2a33; padding-bottom: .3em; }
+  a { color:#8ab4ff; }
+  p.sub { color:#9a9aa5; margin-top: 0; }
+  video, img.sheet { width: 100%; border-radius: 8px; background:#000; display:block; }
+  img.sheet { border: 1px solid #2a2a33; }
+  .cap { color:#9a9aa5; font-size:.92rem; margin: .5em 0 0; }
+  .nav { display:flex; flex-wrap:wrap; gap:.5em; margin-top:.6em; }
+  .repo { display:inline-block; padding:.45em .9em; background:#1c1c24;
+          border:1px solid #33333e; border-radius:8px; text-decoration:none; font-size:.94rem; }
+  .repo:hover { border-color:#5a7bb8; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 1em 0 .4em; font-size: .94rem; }
+  th, td { text-align: left; padding: .48em .75em; border-bottom: 1px solid #2a2a33; white-space: nowrap; }
+  th { color:#9a9aa5; font-weight: 600; }
+  td.num, th.num { text-align: right; }
+  tr.hl { background:#171c26; }
+  ul.tricks { padding-left: 1.2em; margin: .8em 0; }
+  ul.tricks li { margin-bottom: .55em; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em;
+         background:#1c1c24; padding: .12em .35em; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>ComfyUI-MAINodes: Lockstep Sparse-ROI Multi-Variation Batch</h1>
+<p class="sub">Generate <b>1 Base + 3 pixel-locked MiniMax-H3 video+audio variations simultaneously in ONE pass</b>:
+<b>54.08 s</b> (<b>2.49&times; faster</b> than 4 serial renders) in <b>11.85 GiB peak VRAM</b>
+with exact <code>0.0</code> outside-ROI latent drift and exact <code>0.0</code> 32 kHz stereo audio lock.</p>
+
+<div class="nav">
+  <a class="repo" href="index.html">&larr; Motion Lab Demos</a>
+  <a class="repo" href="https://github.com/matlowai/ComfyUI-MAINodes">GitHub Repo</a>
+  <a class="repo" href="https://github.com/matlowai/ComfyUI-MAINodes/blob/main/examples/h3_penguin_story_fast_variations_batch.json">Web UI Workflow</a>
+  <a class="repo" href="https://github.com/matlowai/ComfyUI-MAINodes/blob/main/examples/h3_penguin_story_fast_variations_batch_api.json">API Workflow</a>
+  <a class="repo" href="https://github.com/matlowai/ComfyUI-MAINodes/blob/main/docs/H3_LOCKSTEP_VARIATION_BATCH.md">Full Guide</a>
+  <a class="repo" href="https://github.com/matlowai/KVDeck/blob/main/docs/course/modules/M13_lockstep_sparse_roi_batching.md">KVDeck Course M13</a>
+</div>
+
+<h2 id="showcase">2&times;2 Lockstep Penguin Story Showcase (4 Simultaneous 864&times;480 &times; 73f AV Clips)</h2>
+<video controls loop playsinline preload="metadata"
+  src="https://github.com/matlowai/ComfyUI-MAINodes/raw/main/assets/penguin_lockstep_batch4_2x2.mp4"></video>
+<p class="cap">All four 73-frame (24 fps, 3.04 s + 32 kHz stereo audio) clips generated in a single 54.08 s lockstep pass
+from one seed (<code>242731</code>, 20 steps, <code>fork_step=6</code>, 20.0% centered ROI):
+Base Penguin (top-left), Var 1 Royal Crown &amp; Crimson Scarf (top-right), Var 2 Frost-Crystal Bioluminescent Feathers (bottom-left),
+and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antarctic glacier background and shared 32 kHz soundtrack.</p>
+
+<h2 id="contact-sheet">4&times;4 Frame Contact Sheet (f=00, 24, 48, 72)</h2>
+<img class="sheet" alt="4x4 contact sheet comparing Base, Royal Crown, Frost Crystal, and Explorer Pack at frames 0, 24, 48, and 72"
+  src="https://github.com/matlowai/ComfyUI-MAINodes/raw/main/assets/penguin_lockstep_batch4_contact_sheet.png">
+<p class="cap">Every variation tracks the exact head tilt, wing flap, and waddle cadence of Base across all 73 frames
+(<code>0</code> frozen frames, <code>4f_staircase = 1.0114&times;&ndash;1.0161&times;</code>,
+<code>outside_roi_ssim = 0.99938&ndash;0.99951</code>, inside/outside ROI selectivity <code>37.6&times;&ndash;52.4&times;</code>).</p>
+
+<h2 id="benchmarks">Live Measured Benchmarks (Batch-1 vs Batch-2 vs Batch-4)</h2>
+<div class="table-wrap">
+<table>
+  <tr>
+    <th>Mode</th>
+    <th class="num">Clips</th>
+    <th class="num">Wall Time</th>
+    <th class="num">vs Serial</th>
+    <th class="num">Peak VRAM</th>
+    <th class="num">VRAM Delta</th>
+    <th>Outside-ROI Drift</th>
+  </tr>
+  <tr>
+    <td>Standalone 1-Clip (<code>Base</code>)</td>
+    <td class="num">1</td>
+    <td class="num"><b>33.66 s</b></td>
+    <td class="num">1.00&times;</td>
+    <td class="num"><b>9.95 GiB</b></td>
+    <td class="num">+0.00 GiB</td>
+    <td>Reference</td>
+  </tr>
+  <tr>
+    <td>Lockstep Batch-2 (<code>Base + Var 1</code>)</td>
+    <td class="num">2</td>
+    <td class="num"><b>37.39 s</b></td>
+    <td class="num"><b>1.80&times;</b> (vs 67.31 s)</td>
+    <td class="num"><b>10.84 GiB</b></td>
+    <td class="num">+0.90 GiB</td>
+    <td><code>0.000000</code> latent (<code>SSIM 0.99952</code>)</td>
+  </tr>
+  <tr>
+    <td>Naive 4&times; Serial (<code>4 &times; Base</code>)</td>
+    <td class="num">4</td>
+    <td class="num">134.62 s</td>
+    <td class="num">1.00&times;</td>
+    <td class="num">9.95 GiB</td>
+    <td class="num">+0.00 GiB</td>
+    <td>N/A</td>
+  </tr>
+  <tr class="hl">
+    <td><b>Lockstep Batch-4 (<code>Base + 3 Vars</code>)</b></td>
+    <td class="num"><b>4</b></td>
+    <td class="num"><b>54.08 s</b></td>
+    <td class="num"><b>2.49&times; faster</b></td>
+    <td class="num"><b>11.85 GiB</b></td>
+    <td class="num"><b>+1.90 GiB</b></td>
+    <td><b><code>0.000000</code> latent (<code>SSIM 0.99947</code> mean)</b></td>
+  </tr>
+</table>
+</div>
+<p class="cap">Measured on RTX PRO 6000 Blackwell (450 W) using the shipped ComfyUI nodes:
+<code>MAINodes_H3AlphaV03Loader</code> (<code>minimax_h3_alpha_v05b_clean_audio.safetensors</code>, <code>balanced_w4a8_early_sigma</code>),
+<code>MAINodes_H3VariationPromptStack</code>, <code>MAINodes_H3LockstepVariationBatchSampler</code>,
+stock <code>comfy_kitchen</code> <code>INT8 ConvRot</code> Video VAE, and <code>FP32</code> 32 kHz Audio VAE.</p>
+
+<h2 id="how-it-works">How It Works (3 Orthogonal Tricks, Zero Persistent Bloat)</h2>
+<ul class="tricks">
+  <li><b>1. Active-Token FFN Packing (<code>13.63M</code> FFN tokens saved):</b>
+    After <code>fork_step=6</code>, only active ROI (+1-hop halo) video tokens and variation text tokens are packed
+    into a single dense <code>blocks[i].mlp</code> pass across all <code>K</code> variations (<code>2,100</code> packed calls,
+    <code>0</code> dense variation calls), skipping frozen background and audio tokens completely.</li>
+  <li><b>2. 1-Block Lockstep <code>(K_bg, V_bg)</code> Sparse-ROI Streaming (<code>max_live_kv_blocks = 1</code>):</b>
+    On each DiT block <code>i</code>, Base caches only block <code>i</code>'s <code>(K_base, V_base)</code>.
+    All <code>K</code> variations immediately run isolated per-variation asymmetric Sparse-Query SDPA
+    (<code>Q_act_v &rarr; [K_bg, K_act_v]</code>, exact <code>0.0</code> cross-variation bleed), and block <code>i</code>'s KV is freed
+    before moving to block <code>i+1</code> (<code>700</code> blocks freed, <code>live_kv_blocks_after = 0</code> &mdash; 50&times; smaller than persistent multi-block KV caches).</li>
+  <li><b>3. Design B <code>&Lambda;16</code> 1-Block <code>w_i8</code> Weight Reuse (<code>4,900</code> reuses):</b>
+    On <code>Alpha v0.5b / v0.6b</code> (<code>W4A8</code>), block <code>i</code>'s decoded <code>w_i8</code> weights are reused across
+    all <code>K</code> variations and unconditionally freed at block exit. Works identically on Stock <code>INT8 ConvRot</code> and <code>BF16</code> models with zero graph changes.</li>
+</ul>
+
+<h2 id="limits">Honest Limits &amp; Compatibility</h2>
+<p class="cap">Single-machine Linux Blackwell measurement so far; multi-GPU, Windows, ROCm, and non-Blackwell GPU speed sweeps
+are still pending (pure-PyTorch SDPA / eager RoPE fallbacks are built in with zero hard SM120 dependency).
+All variations share Base's camera framing, motion choreography, and 32 kHz stereo soundtrack (<code>lock_audio_to_base=True</code>),
+and edits stay strictly inside <code>roi_mask</code> (widen the box or wire a tracked 3D SAM2/SAM3 mask for larger props or moving subjects).
+For 24&ndash;96 GB cards, bump the shipped <code>864&times;480</code> (12&ndash;16 GB) workflow to <code>1344&times;768</code> / 25 steps
+using the coordinates in the sticky note and <a href="https://github.com/matlowai/ComfyUI-MAINodes/blob/main/docs/H3_LOCKSTEP_VARIATION_BATCH.md">full guide</a>.</p>
+
+<p style="margin-top:3em">
+  <a href="index.html">Motion Lab Demos</a>
+  &middot; <a href="https://github.com/matlowai/ComfyUI-MAINodes/blob/main/docs/H3_LOCKSTEP_VARIATION_BATCH.md">Full Guide</a>
+  &middot; <a href="https://github.com/matlowai/ComfyUI-MAINodes/blob/main/examples/h3_penguin_story_fast_variations_batch.json">Web UI Workflow</a>
+  &middot; <a href="https://github.com/matlowai/ComfyUI-MAINodes/blob/main/examples/h3_penguin_story_fast_variations_batch_api.json">API Workflow</a>
+  &middot; <a href="https://github.com/matlowai/KVDeck/blob/main/docs/course/modules/M13_lockstep_sparse_roi_batching.md">KVDeck Course M13</a>
+  &middot; <a href="https://github.com/matlowai/ComfyUI-MAINodes">GitHub</a>
+</p>
+</body>
+</html>

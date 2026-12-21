@@ -396,7 +396,7 @@ CPU tests only (`tests/test_h3_cond_strength.py`); no render has used it yet.
 
 ## Experimental `feat/h3-e8-e2m1-loader` Suites (Experimental / Not Fully Tested)
 
-> ⚠️ **EXPERIMENTAL / NOT FULLY TESTED.** The five suites below live on the experimental `feat/h3-e8-e2m1-loader` branch. Each ships with zero-GPU real-contract CPU tests and Web UI + API workflows under [`examples/experimental/`](examples/experimental/), but broad multi-GPU, Windows, ROCm, and diverse production render coverage has **not** been completed.
+> ⚠️ **EXPERIMENTAL / NOT FULLY TESTED.** The six suites below live on the experimental `feat/h3-e8-e2m1-loader` branch. Each ships with zero-GPU real-contract CPU tests and Web UI + API workflows, but broad multi-GPU, Windows, ROCm, and diverse production render coverage has **not** been completed.
 
 ### 1. `E8 ∩ E2M1` & `Alpha v0.3 / v0.4-Surgical` Crystal Loaders + Multi-LoRA Pack (experimental / not fully tested)
 
@@ -437,3 +437,11 @@ CPU tests only (`tests/test_h3_cond_strength.py`); no render has used it yet.
 - **Tested:** Zero-GPU real-contract CPU suites (`tests/test_h3_prokv_e8p_brick.py`, `tests/test_h3_world_memory_bridge.py`, `tests/test_h3_cpu_real_contract_pipeline.py`) and targeted single-machine Blackwell (`SM120`) trials.
 - **Untested:** Wide multi-shot production campaigns, non-Blackwell GPU latency sweeps, Windows/ROCm, and long-horizon `>3` room returns.
 - **Guide & Workflows:** [`docs/KVDECK_TEXT_BRICKS.md`](docs/KVDECK_TEXT_BRICKS.md) · Web UI: [`examples/experimental/h3_world_memory_prokv_retake.json`](examples/experimental/h3_world_memory_prokv_retake.json) · API: [`examples/experimental/h3_world_memory_prokv_retake_api.json`](examples/experimental/h3_world_memory_prokv_retake_api.json).
+
+### 6. Lockstep 1-Block Sparse-ROI Multi-Variation Batch (`1 Base + 1..4 Variations`) (experimental / live Blackwell verified)
+
+`h3_lockstep_variation_batch.py`: `MAINodes_H3VariationPromptStack` (`H3 Variation Prompt Stack (1-4)`) and `MAINodes_H3LockstepVariationBatchSampler` (`H3 Lockstep Sparse-ROI Variation Batch Sampler`). Combines Phase-1 prefix-fork (`fork_step=6`), Phase-2 Active-Token FFN Packing (`T246`), Phase-3 1-block transient `(K_bg, V_bg)` Sparse-ROI Attention (`T322`/`T327`, `max_live_kv_blocks=1`, `0.0` cross-variation bleed), and Design B 1-block `Λ16` `w_i8` weight reuse (`T329`) with exact `0.0` outside-ROI background and `32 kHz` stereo audio lock.
+
+- **Tested:** Zero-GPU real-contract CPU suite (`tests/test_h3_lockstep_variation_batch.py`) and live Blackwell (`SM120`) Linux `Batch-1` (`33.66 s / 9.95 GiB`), `Batch-2` (`37.39 s [1.80×] / 10.84 GiB`), and `Batch-4` (`54.08 s vs 134.62 s [2.49×] / 11.85 GiB`, `outside_roi_ssim 0.99938–0.99951`, `selectivity 37.6–52.4×`, `outside_bg_max_abs_err=0.0`, `audio_max_abs_err=0.0`, `0` frozen frames, `0` audio clips) Penguin Story runs on `Alpha v0.5b` (`minimax_h3_alpha_v05b_clean_audio.safetensors`).
+- **Untested:** Multi-GPU, Windows, ROCm, non-Blackwell GPU speed sweeps, `use_spark_kv_compress=True` visual quality sweeps, `step_stride >= 2` visual sweeps, and `cfg > 1.0` with negative conditioning on live GPU renders.
+- **Guide & Workflows:** [`docs/H3_LOCKSTEP_VARIATION_BATCH.md`](docs/H3_LOCKSTEP_VARIATION_BATCH.md) · Web UI: [`examples/h3_penguin_story_fast_variations_batch.json`](examples/h3_penguin_story_fast_variations_batch.json) · API: [`examples/h3_penguin_story_fast_variations_batch_api.json`](examples/h3_penguin_story_fast_variations_batch_api.json).
