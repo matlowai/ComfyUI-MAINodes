@@ -869,7 +869,11 @@ def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> 
         "max_envelope_fraction",
     ]
     assert it["optional"]["seam_mode"][1]["default"] == "smart_scout_feather"
-    assert it["optional"]["roi_feather_cells"][1]["default"] == 5.0
+    assert it["optional"]["roi_feather_cells"][1]["default"] == 4.0
+    assert it["required"]["dense_fallback_threshold"][1]["default"] == 0.78
+    assert it["optional"]["scout_sensitivity"][1]["default"] == 0.45
+    assert it["optional"]["scout_margin_cells"][1]["default"] == 1
+    assert it["optional"]["max_envelope_fraction"][1]["default"] == 0.55
 
 
 @pytest.mark.parametrize("n_steps", [4, 6])
@@ -1370,3 +1374,123 @@ def test_seam_free_end_to_end_velocity_blend_zero_late_mutation_and_modes() -> N
     # In legacy binary mode, wizard hat outside box is scissor-clipped to 0.0!
     diff_leg = (v_leg["samples"].unbind()[0] - b_leg["samples"].unbind()[0]).abs()
     assert float(diff_leg[:, :, :, 6:10, 14:18].max().item()) == 0.0
+
+
+def test_smart_scout_morphological_opening_snaps_1cell_bridge_preserves_solid_appendage() -> None:
+    """2D 3x3 morphological opening before 3D geodesic reconstruction MUST:
+    1) Snap a thin 1-cell noise tendril bridging the subject ROI to a distant snow-ridge speck
+       so the distant speck is NOT absorbed (`alpha == 0.0` on the distant speck);
+    2) Preserve a solid 3x3+ protruding wizard hat & flipper 100% intact in `core_5d`."""
+    t_len, h_lat, w_lat = 2, 24, 36
+    user_roi = torch.zeros((1, 1, t_len, h_lat, w_lat), dtype=torch.float32)
+    user_roi[:, :, :, 9:16, 16:23] = 1.0  # 7x7 penguin torso box
+
+    dv = torch.zeros((1, 4, t_len, h_lat, w_lat), dtype=torch.float32)
+    dv[:, :, :, 9:16, 16:23] = 2.0        # Inside torso
+    # Solid 3x3+ protruding wizard hat directly above torso
+    dv[:, :, :, 5:9, 18:21] = 4.5         # 4x3 solid wizard hat
+    # Solid 3x3+ protruding right flipper
+    dv[:, :, :, 11:14, 23:27] = 4.5       # 3x4 solid flipper
+    # Thin 1-cell horizontal noise tendril on the left bridging torso (x=16) -> distant 3x3 speck (x=5..7)
+    dv[:, :, :, 12, 8:16] = 5.0           # 1-cell-high hairline bridge!
+    dv[:, :, :, 11:14, 5:8] = 6.0         # Distant 3x3 snow-ridge speck!
+
+    core_5d, alpha_5d, info = lockstep.build_scouted_seam_free_alpha_5d(
+        user_roi,
+        dv,
+        scout_sensitivity=0.45,
+        margin_cells=1,
+        feather_cells=4.0,
+        max_envelope_fraction=0.55,
+    )
+
+    # 1. Solid 3x3+ wizard hat and right flipper MUST be 100% preserved in core!
+    assert bool((core_5d[0, 0, :, 5:9, 18:21] == 1.0).all().item()), "Solid 4x3 wizard hat was clipped!"
+    assert bool((core_5d[0, 0, :, 11:14, 23:27] == 1.0).all().item()), "Solid 3x4 flipper was clipped!"
+
+    # 2. 1-cell hairline bridge snapped -> distant 3x3 snow-ridge speck MUST NOT be absorbed!
+    assert float(core_5d[0, 0, :, 11:14, 5:8].max().item()) == 0.0, "Distant speck leaked through 1-cell bridge!"
+    assert float(alpha_5d[0, 0, :, 11:14, 5:8].max().item()) == 0.0, "Distant speck got nonzero alpha!"
+    assert info["scout_rejected_disconnected_cells"] >= t_len * 9
+
+
+def test_feathered_seam_modes_no_halo_double_padding_and_78_dense_fallback() -> None:
+    """Verify the 3-part sparse-speed polish end-to-end:
+    1) Clean defaults on `MAINodes_H3LockstepVariationBatchSampler`:
+       `dense_fallback_threshold=0.78`, `roi_feather_cells=4.0`, `scout_margin_cells=1`,
+       `scout_sensitivity=0.45`, `max_envelope_fraction=0.55`.
+    2) When `roi_feather_cells >= 2.0` (`smart_scout_feather` or `smooth_feather_only`) with `halo_hops=1`,
+       `effective_halo_hops == 0` so `halo_active_token_frac == active_token_frac` (zero double-padding!),
+       whereas `hard_box_legacy` preserves `effective_halo_hops == 1` (`halo_active_token_frac > active_token_frac`).
+    3) Even with ~65-75% active tokens (above legacy 0.60, below new 0.78), `smart_scout_feather` stays in
+       sparse packed FFN + sparse-Q attention (`dense_fallback_triggered == False`, `ffn_packed_calls > 0`,
+       `sparse_roi_calls > 0`)!"""
+    inp = lockstep.MAINodes_H3LockstepVariationBatchSampler.INPUT_TYPES()
+    assert inp["required"]["dense_fallback_threshold"][1]["default"] == pytest.approx(0.78)
+    assert inp["optional"]["roi_feather_cells"][1]["default"] == pytest.approx(4.0)
+    assert inp["optional"]["scout_sensitivity"][1]["default"] == pytest.approx(0.45)
+    assert inp["optional"]["scout_margin_cells"][1]["default"] == 1
+    assert inp["optional"]["max_envelope_fraction"][1]["default"] == pytest.approx(0.55)
+
+    lt, lh, lw = 2, 24, 32  # Patch grid: 2 x 12 x 16 = 384 video tokens
+    # Large ROI whose feathered support lands cleanly in 0.64..0.75 of patch tokens
+    # (would have tripped legacy 0.60 dense fallback AND double-padded to >0.80 with halo_hops=1!)
+    roi_mask = torch.zeros((lh, lw), dtype=torch.float32)
+    roi_mask[6:18, 8:24] = 1.0  # 12x16 core = 25% of cells; with feather=4.0 -> ~68-74% of patch tokens
+
+    dm = _ContractMiniMaxH3Model(num_layers=2, hidden_size=32, heads=4, head_dim=8, ffn_hidden_size=64, seed=919)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=lt, lh=lh, lw=lw, aud_len=8, seed=919, prefer_comfy=False)
+    sigmas = _shifted_sigmas(4, shift=12.0)  # fork at step 1 -> 1 scout step + 2 sealed sparse steps
+    pos_base = _make_cond(5, 32, seed=11, scale=1.0)
+    pos_var = _make_cond(6, 32, seed=22, scale=2.5)
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+
+    # 1. `smart_scout_feather` with default `halo_hops=1`, `roi_feather_cells=4.0`, `dense_fallback_threshold=0.78`
+    _b, _v1, _, _, _, tel_smart_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        seam_mode="smart_scout_feather",
+        max_envelope_fraction=0.72,
+    )
+    tel_smart = json.loads(tel_smart_s)
+    assert tel_smart["halo_hops"] == 1
+    assert tel_smart["effective_halo_hops"] == 0, "Feathered smart_scout_feather must NOT double-pad halo_hops!"
+    assert tel_smart["halo_active_token_frac"] == pytest.approx(tel_smart["active_token_frac"], abs=1e-6)
+    assert 0.60 < tel_smart["halo_active_token_frac"] <= 0.78, (
+        f"Expected active token frac in (0.60, 0.78], got {tel_smart['halo_active_token_frac']}"
+    )
+    assert tel_smart["dense_fallback_threshold"] == pytest.approx(0.78)
+    assert tel_smart["dense_fallback_triggered"] is False
+    assert tel_smart["ffn_packed_calls"] > 0
+    assert tel_smart["sparse_roi_calls"] > 0
+    assert tel_smart["outside_bg_max_abs_err"] == 0.0
+    assert tel_smart["audio_max_abs_err"] == 0.0
+
+    # 2. `hard_box_legacy` with `halo_hops=1` MUST preserve `effective_halo_hops == 1` (halo > core)
+    _b2, _v2, _, _, _, tel_leg_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        seam_mode="hard_box_legacy",
+    )
+    tel_leg = json.loads(tel_leg_s)
+    assert tel_leg["halo_hops"] == 1
+    assert tel_leg["effective_halo_hops"] == 1
+    assert tel_leg["halo_active_token_frac"] > tel_leg["active_token_frac"]

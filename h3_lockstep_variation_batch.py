@@ -65,10 +65,11 @@ FORK_SCHEDULE_MODES: Tuple[str, ...] = ("step_index", "sigma_auto", "step_fracti
 SAMPLER_STEP_MODES: Tuple[str, ...] = ("euler_flow_match", "heun_2nd_order", "lcm_ancestral")
 SEAM_MODES: Tuple[str, ...] = ("smart_scout_feather", "smooth_feather_only", "hard_box_legacy")
 DEFAULT_SEAM_MODE: str = "smart_scout_feather"
-DEFAULT_ROI_FEATHER_CELLS: float = 5.0
-DEFAULT_SCOUT_SENSITIVITY: float = 0.50
-DEFAULT_SCOUT_MARGIN_CELLS: int = 2
-DEFAULT_MAX_ENVELOPE_FRACTION: float = 0.60
+DEFAULT_DENSE_FALLBACK_THRESHOLD: float = 0.78
+DEFAULT_ROI_FEATHER_CELLS: float = 4.0
+DEFAULT_SCOUT_SENSITIVITY: float = 0.45
+DEFAULT_SCOUT_MARGIN_CELLS: int = 1
+DEFAULT_MAX_ENVELOPE_FRACTION: float = 0.55
 
 
 # =============================================================================
@@ -490,7 +491,30 @@ def build_scouted_seam_free_alpha_5d(
 
     hot_thw = (score_thw >= thr) if max_excess > 1e-5 else torch.zeros_like(user_roi_thw)
     hot_outside = hot_thw & outside_user
-    cand_thw = user_roi_thw | hot_thw
+    cand_raw = user_roi_thw | hot_thw
+    if h_lat >= 3 and w_lat >= 3 and bool(hot_outside.any().item()):
+        # Gentle 2D spatial 3x3 morphological opening (erode-1 then dilate-1) snaps 1-cell
+        # hairline noise bridges before 3D geodesic reconstruction so distant background specks
+        # cannot bridge into the subject component while solid appendages pass through intact.
+        cand_eroded = ~(
+            F.max_pool2d(
+                (~cand_raw).to(dtype=torch.float32).unsqueeze(1),
+                kernel_size=3,
+                stride=1,
+                padding=1,
+            ).squeeze(1) > 0.5
+        )
+        cand_opened = (
+            F.max_pool2d(
+                cand_eroded.to(dtype=torch.float32).unsqueeze(1),
+                kernel_size=3,
+                stride=1,
+                padding=1,
+            ).squeeze(1) > 0.5
+        )
+        cand_thw = user_roi_thw | (cand_opened & cand_raw)
+    else:
+        cand_thw = cand_raw
 
     # 4. Exact 3D topological connectivity anchored strictly to user_roi_thw (separates connected vs disconnected!)
     full_reached = user_roi_thw.clone()
@@ -993,7 +1017,7 @@ class H3LockstepBlockEngine:
         self,
         dm: nn.Module,
         *,
-        dense_fallback_threshold: float = DEFAULT_FFN_PACK_DENSE_THRESHOLD,
+        dense_fallback_threshold: float = DEFAULT_DENSE_FALLBACK_THRESHOLD,
         reuse_lambda16_w_i8: bool = True,
         use_spark_kv_compress: bool = False,
     ) -> None:
@@ -1866,7 +1890,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 "fork_step": ("INT", {"default": 6, "min": 0, "max": 200, "tooltip": "Phase-1 DiffBranch prefix-fork step (steps < fork_step run Base ONCE)."}),
                 "step_stride": ("INT", {"default": 1, "min": 1, "max": 6, "tooltip": "Post-fork step stride (1 = every step lockstep; 2 = Base-anchored Δv reuse on alternate steps)."}),
                 "halo_hops": ("INT", {"default": 1, "min": 0, "max": 2, "tooltip": "Spatial 3x3 dilation hops for sparse attention/FFN halo (final velocity lock crops strictly back to un-dilated ROI!)."}),
-                "dense_fallback_threshold": ("FLOAT", {"default": 0.60, "min": 0.05, "max": 1.0, "step": 0.05, "tooltip": "Fallback cleanly to dense block forward when active ROI+halo token fraction exceeds this threshold."}),
+                "dense_fallback_threshold": ("FLOAT", {"default": DEFAULT_DENSE_FALLBACK_THRESHOLD, "min": 0.05, "max": 1.0, "step": 0.02, "tooltip": "Fallback cleanly to dense block forward when active ROI+halo token fraction exceeds this threshold (default 0.78; sparse packed FFN + sparse-Q attention stays faster than dense up to ~75% active tokens)."}),
                 "reuse_lambda16_w_i8": ("BOOLEAN", {"default": True, "tooltip": "Design B (T329): decode 1-block Λ16 w_i8 ONCE on Base and reuse across all variations before discarding."}),
                 "use_spark_kv_compress": ("BOOLEAN", {"default": False, "tooltip": "Optional Spark-25% coarse-pooled top-K background KV compression for asymmetric Sparse-Query SDPA."}),
                 "lock_audio_to_base": ("BOOLEAN", {"default": True, "tooltip": "Guarantee exact 0.0 4D stereo (B,32,2,T_a) audio lock to Base across all variations."}),
@@ -1886,7 +1910,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 "fork_sigma": ("FLOAT", {"default": 0.88, "min": 0.05, "max": 0.999, "step": 0.01, "tooltip": "Target noise sigma for fork_schedule_mode='sigma_auto' (0.88 lands ~step 2 on 8-step Pika and ~step 5-6 on 20-step Base H3)."}),
                 "fork_fraction": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 0.85, "step": 0.05, "tooltip": "Fraction of total steps run as shared Base prefix for fork_schedule_mode='step_fraction'."}),
                 "sampler_step_mode": (["euler_flow_match", "heun_2nd_order", "lcm_ancestral"], {"default": "euler_flow_match", "tooltip": "Flow-matching / low-step ODE step integrator: euler_flow_match (default), heun_2nd_order (2nd-order predictor-corrector for low-step schedules), or lcm_ancestral (x0-re-noising for LCM/distilled schedules)."}),
-                "roi_feather_cells": ("FLOAT", {"default": DEFAULT_ROI_FEATHER_CELLS, "min": 0.0, "max": 16.0, "step": 0.5, "tooltip": "Continuous C1 raised-cosine Euclidean Distance Transform (EDT) feather width in latent cells (default 5.0 ≈ 80 px at 720p). Velocity-space blending v_blend = α*v_var + (1-α)*v_base eliminates hard VAE cut lines while keeping α==0 bit-exact 0.000000."}),
+                "roi_feather_cells": ("FLOAT", {"default": DEFAULT_ROI_FEATHER_CELLS, "min": 0.0, "max": 16.0, "step": 0.5, "tooltip": "Continuous C1 raised-cosine Euclidean Distance Transform (EDT) feather width in latent cells (default 4.0 ≈ 64 px at 720p). Velocity-space blending v_blend = α*v_var + (1-α)*v_base eliminates hard VAE cut lines while keeping α==0 bit-exact 0.000000."}),
                 "elastic_auto_grow": ("BOOLEAN", {"default": False, "tooltip": "[Deprecated compatibility alias] Mid-trajectory reactive growth is removed; setting True cleanly routes to seam_mode='smart_scout_feather' (pre-divergence step-fork_step scout sealed before fork_step+1)."}),
                 "elastic_max_active_frac": ("FLOAT", {"default": 0.45, "min": 0.15, "max": 0.80, "step": 0.05, "tooltip": "[Deprecated compatibility alias] Legacy active-fraction cap honored when elastic_auto_grow=True; prefer max_envelope_fraction."}),
                 "elastic_edge_threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.90, "step": 0.05, "tooltip": "[Deprecated compatibility alias] Retained for saved-workflow widget order stability; prefer scout_sensitivity."}),
@@ -1913,7 +1937,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
         fork_step: int = 6,
         step_stride: int = 1,
         halo_hops: int = 1,
-        dense_fallback_threshold: float = DEFAULT_FFN_PACK_DENSE_THRESHOLD,
+        dense_fallback_threshold: float = DEFAULT_DENSE_FALLBACK_THRESHOLD,
         reuse_lambda16_w_i8: bool = True,
         use_spark_kv_compress: bool = False,
         lock_audio_to_base: bool = True,
@@ -2071,6 +2095,11 @@ class MAINodes_H3LockstepVariationBatchSampler:
         roi_fracs: List[float] = []
         halo_fracs: List[float] = []
 
+        # When C1 feathering is >= 2.0 latent cells (smart_scout_feather / smooth_feather_only),
+        # the feather band already acts as a smooth multi-token attention/FFN halo around the core,
+        # so suppress outer halo dilation past the α > 0.0 feather rim (zero double-padding!).
+        effective_halo_hops = 0 if (eff_seam_mode != "hard_box_legacy" and eff_feather_cells >= 2.0) else int(halo_hops)
+
         for spec in var_specs:
             m_src = spec["roi_mask"] if spec["roi_mask"] is not None else default_mask
             # 1. Exact latent-resolution mask `[1, 1, orig_t, orig_h, orig_w]` for bit-exact velocity lock
@@ -2085,7 +2114,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
             # 2. Patch-grid mask + optional spatial halo hops for sparse attention/FFN
             m_for_patch = m_lat_5d[0, 0] if eff_feather_cells > 0.0 else m_src
             roi_thw, halo_thw, roi_idx, halo_idx = compute_active_video_token_indices(
-                m_for_patch, orig_t, h_patch, w_patch, halo_hops=int(halo_hops), threshold=0.0, device=load_device
+                m_for_patch, orig_t, h_patch, w_patch, halo_hops=effective_halo_hops, threshold=0.0, device=load_device
             )
             halo_vid_idx_list.append(halo_idx)
             roi_fracs.append(float(roi_idx.numel()) / float(max(1, n_vid_patch)))
@@ -2278,7 +2307,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                             orig_t,
                             h_patch,
                             w_patch,
-                            halo_hops=int(halo_hops),
+                            halo_hops=effective_halo_hops,
                             threshold=0.0,
                             device=load_device,
                         )
@@ -2514,6 +2543,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
             "active_token_frac": round(mean_roi_frac, 6),
             "halo_active_token_frac": round(max_halo_frac, 6),
             "halo_hops": int(halo_hops),
+            "effective_halo_hops": int(effective_halo_hops),
             "dense_fallback_threshold": float(dense_fallback_threshold),
             "dense_fallback_triggered": bool(max_halo_frac > float(dense_fallback_threshold)),
             "ffn_packed_calls": int(engine.telemetry["ffn_packed_calls"]),
@@ -2564,6 +2594,7 @@ NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
 __all__ = [
     "CATEGORY_LOCKSTEP",
     "DEFAULT_AUTO_MASK_BOX",
+    "DEFAULT_DENSE_FALLBACK_THRESHOLD",
     "DEFAULT_MAX_ENVELOPE_FRACTION",
     "DEFAULT_ROI_FEATHER_CELLS",
     "DEFAULT_SCOUT_MARGIN_CELLS",
