@@ -1,7 +1,7 @@
 {
   "id": "00000000-0000-0000-0000-000000000000",
   "revision": 0,
-  "last_node_id": 25,
+  "last_node_id": 26,
   "last_link_id": 43,
   "nodes": [
     {
@@ -769,7 +769,7 @@
           "slot_index": 1
         }
       ],
-      "title": "H3ClownKeyframe (geiru >= 1.1.49, keystone front)",
+      "title": "H3ClownKeyframe (geiru >= 1.1.49 — update Clown if error!)",
       "properties": {
         "Node name for S&R": "H3ClownKeyframe"
       },
@@ -777,7 +777,9 @@
         true,
         "keystone front",
         1,
-        ""
+        "",
+        0,
+        4
       ]
     },
     {
@@ -1345,8 +1347,8 @@
       "id": 25,
       "type": "PreviewImage",
       "pos": [
-        3520,
-        430
+        3980,
+        260
       ],
       "size": [
         240,
@@ -1368,6 +1370,30 @@
         "Node name for S&R": "PreviewImage"
       },
       "widgets_values": []
+    },
+    {
+      "id": 26,
+      "type": "Note",
+      "pos": [
+        2620,
+        -160
+      ],
+      "size": [
+        360,
+        150
+      ],
+      "flags": {},
+      "order": 25,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Clown / Geiru Update Note",
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "CLOWN / GEIRU DEPENDENCY (>= 1.1.49):\nH3ClownLateLock was merged into H3ClownKeyframe.\nIf ComfyUI shows a missing node or widget mismatch error on H3ClownKeyframe, UPDATE geiru_context_suite (Clown) to >= 1.1.49!"
+      ]
     }
   ],
   "links": [

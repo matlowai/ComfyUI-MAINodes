@@ -1002,7 +1002,7 @@
     {
       "id": 23,
       "type": "H3ClownKeyframe",
-      "title": "Shot 3 · H3ClownKeyframe (keystone front · Grafts lat_post)",
+      "title": "Shot 3 · H3ClownKeyframe (geiru >= 1.1.49 — update Clown if error!)",
       "pos": [2860, 145],
       "size": [360, 210],
       "flags": {},
@@ -1044,7 +1044,9 @@
         true,
         "keystone front",
         1,
-        ""
+        "",
+        0,
+        4
       ],
       "widgets_values_named": {
         "enabled": true,
@@ -1508,7 +1510,7 @@
         "text": ""
       },
       "widgets_values": [
-        "ARC 3 P06 · 3-SHOT PRIOR-SCENE WORLD-MEMORY LOOP\n\n1. SHOT 1 (Room A Establish + Prop Mutation + Exit): Stock INT8 ConvRot (20.97 GB) + stock comfy_kitchen Video VAE (Rule #9). Compile T0 World/Cast + T1 Alchemy Sanctum -> attach MAINodes_H3XAttnSalienceTap -> PlatoRead r=512 (native BF16) -> Save canonical snap_world JSON (v1).\n2. SHOT 2 (Room B Detour): Compile T1 Clown Gift-Wrap Room -> SceneBank yoinks Room A to CPU RAM -> generate completely different Room B with zero Room-A bleed.\n3. SHOT 3 (Return to Mutated Room A): MAINodes_H3RetconShear excises the picked-up golden chalice and selects post-pickup exit latent lat_post -> H3ClownKeyframe (placement='keystone front') MUST wire BEFORE MAINodes_H3DynamicRoomBrick(preset='wide_lock_free_subject') so clown_keyframe_slots are active (avoiding silent passthrough!) -> Step-4 Holonomy OOD Guard (AUROC 0.9987) -> Append v2 to snap_world JSON.\n4. SHOT 3b (Optional Intra-Clip Director Retake): Fail-closed SHA-256 verify -> MAINodes_H3SurgicalRetake.\n\nSAFETY: Native BF16 ONLY on PlatoRead/PlatoKey/Holonomy (FP16 overflows H3 Block-30 kappa=2,107, max|x|=164,155 > 65,504)."
+        "ARC 3 P06 · 3-SHOT PRIOR-SCENE WORLD-MEMORY LOOP\n\n0. CLOWN / GEIRU DEPENDENCY (>= 1.1.49): H3ClownLateLock was merged into H3ClownKeyframe. If ComfyUI shows a missing node or widget mismatch error on H3ClownKeyframe, UPDATE geiru_context_suite (Clown) to >= 1.1.49!\n1. SHOT 1 (Room A Establish + Prop Mutation + Exit): Stock INT8 ConvRot (20.97 GB) + stock comfy_kitchen Video VAE (Rule #9). Compile T0 World/Cast + T1 Alchemy Sanctum -> attach MAINodes_H3XAttnSalienceTap -> PlatoRead r=512 (native BF16) -> Save canonical snap_world JSON (v1).\n2. SHOT 2 (Room B Detour): Compile T1 Clown Gift-Wrap Room -> SceneBank yoinks Room A to CPU RAM -> generate completely different Room B with zero Room-A bleed.\n3. SHOT 3 (Return to Mutated Room A): MAINodes_H3RetconShear excises the picked-up golden chalice and selects post-pickup exit latent lat_post -> H3ClownKeyframe (placement='keystone front') MUST wire BEFORE MAINodes_H3DynamicRoomBrick(preset='wide_lock_free_subject') so clown_keyframe_slots are active (avoiding silent passthrough!) -> Step-4 Holonomy OOD Guard (AUROC 0.9987) -> Append v2 to snap_world JSON.\n4. SHOT 3b (Optional Intra-Clip Director Retake): Fail-closed SHA-256 verify -> MAINodes_H3SurgicalRetake.\n\nSAFETY: Native BF16 ONLY on PlatoRead/PlatoKey/Holonomy (FP16 overflows H3 Block-30 kappa=2,107, max|x|=164,155 > 65,504)."
       ]
     }
   ],
