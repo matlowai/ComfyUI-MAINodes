@@ -166,6 +166,10 @@ class BrickDialRuntimeContext:
         backend_label: str = "dense_lse_pre_out_proj",
     ) -> Tuple[Optional[torch.Tensor], bool]:
         """Single-owner pre-`out_proj` attention execution returning `(out_or_None, bypassed)`."""
+        if str(branch).lower() != "positive":
+            self.receipt.record_bypass(block_idx=block_idx)
+            return None, True
+
         eid = self._active_eval_id if eval_id is None else int(eval_id)
         hs = (0, int(q.shape[1])) if head_slice is None else (int(head_slice[0]), int(head_slice[1]))
         slot = (eid, int(block_idx), hs)
@@ -173,10 +177,6 @@ class BrickDialRuntimeContext:
             self.receipt.record_duplicate_hit()
             raise RuntimeError(f"Duplicate Brick Dials application on eval={eid}, block={block_idx}, heads={hs}")
         self._seen_slots.add(slot)
-
-        if str(branch).lower() != "positive":
-            self.receipt.record_bypass(block_idx=block_idx)
-            return None, True
 
         rows_b = self.active_rows_for_block(block_idx)
         couplers_b = self.active_couplers_for_block(block_idx)

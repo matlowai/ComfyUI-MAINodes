@@ -3759,6 +3759,9 @@ def apply_dynamic_subject_room_brick_sdpa(
     balance: float = DEFAULT_DYN_ROOM_BALANCE,
     timestep_gate: float = 1.0,
     key_patch_weights: Optional[torch.Tensor] = None,
+    brick_compression: str = "bf16",
+    compressed_room_brick: Optional[Any] = None,
+    room_positions_3d: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Timestep-gated KA(`balance`) + exact additive `log(w_eff)` auto-shear SDPA kernel.
 
@@ -3773,6 +3776,9 @@ def apply_dynamic_subject_room_brick_sdpa(
     b_sz, n_heads, _t_len, head_dim = qb.shape
     s_len = int(kb.shape[2])
     scale = float(head_dim) ** -0.5
+    comp_mode = str(brick_compression or "bf16").strip().lower()
+    if comp_mode not in ("bf16", "prokv_e8p"):
+        raise ValueError(f"Unsupported brick_compression: {brick_compression!r} (expected 'bf16' or 'prokv_e8p')")
     gate = float(max(0.0, min(1.0, timestep_gate)))
     b_eff = 1.0 + gate * (float(balance) - 1.0)
 
@@ -3836,9 +3842,30 @@ def apply_dynamic_subject_room_brick_sdpa(
     pC = full[..., head_dim + 1 : head_dim + 2].float()
     del full, v2
 
-    oK = F.scaled_dot_product_attention(
-        qb, kb.index_select(2, ki), vb.index_select(2, ki), attn_mask=ok_bias, scale=scale
-    )
+    prokv_metrics: Dict[str, float] = {}
+    if comp_mode == "prokv_e8p":
+        try:
+            from .h3_prokv_e8p_brick import H3ProKvE8pBrickCodec
+        except ImportError:
+            from h3_prokv_e8p_brick import H3ProKvE8pBrickCodec
+        codec = H3ProKvE8pBrickCodec(head_dim=head_dim, device=qb.device)
+        if compressed_room_brick is None:
+            k_room = kb.index_select(2, ki)
+            v_room = vb.index_select(2, ki)
+            brick = codec.encode(k_room, v_room, pos_3d=room_positions_3d, source_seq_len=s_len)
+        else:
+            brick = compressed_room_brick
+        oK = codec.attend_a3_folded(qb, brick, attn_mask=ok_bias, scale=scale)
+        prokv_metrics = {
+            "prokv_e8p_active": 1.0,
+            "prokv_e8p_compression_vs_bf16": float(brick.metadata.get("compression_ratio_vs_bf16", 0.0)),
+            "prokv_e8p_compression_vs_fp32": float(brick.metadata.get("compression_ratio_vs_fp32", 0.0)),
+            "prokv_e8p_anchor_compression_vs_bf16": float(brick.metadata.get("anchor_compression_ratio_vs_bf16", 0.0)),
+        }
+    else:
+        oK = F.scaled_dot_product_attention(
+            qb, kb.index_select(2, ki), vb.index_select(2, ki), attn_mask=ok_bias, scale=scale
+        )
     oC = F.scaled_dot_product_attention(
         qb, kb.index_select(2, ci), vb.index_select(2, ci), scale=scale
     )
@@ -3848,7 +3875,7 @@ def apply_dynamic_subject_room_brick_sdpa(
     delta = new_pK - pK
     out_final = (out.float() + delta * (oK.float() - oC.float())).to(out.dtype)
 
-    return out_final, {
+    metrics = {
         "identity_shortcut": 0.0,
         "timestep_gate": gate,
         "effective_balance": round(float(b_eff), 6),
@@ -3859,6 +3886,9 @@ def apply_dynamic_subject_room_brick_sdpa(
         "mean_pK_before": round(float(pK.mean().item()), 6),
         "mean_pK_after": round(float(new_pK.mean().item()), 6),
     }
+    if prokv_metrics:
+        metrics.update(prokv_metrics)
+    return out_final, metrics
 
 
 # =============================================================================
@@ -4973,6 +5003,7 @@ class MAINodes_H3DynamicRoomBrick:
                     "FLOAT",
                     {"default": DEFAULT_DYN_ROOM_RAMP_IN_FRAC, "min": 0.0, "max": 0.50, "step": 0.01},
                 ),
+                "brick_compression": (["bf16", "prokv_e8p"], {"default": "bf16"}),
             },
         }
 
@@ -5006,7 +5037,11 @@ class MAINodes_H3DynamicRoomBrick:
         anchor_lat_idx: int = -1,
         temporal_radius: int = 1,
         ramp_in_frac: float = DEFAULT_DYN_ROOM_RAMP_IN_FRAC,
+        brick_compression: str = "bf16",
     ) -> Tuple[Any, torch.Tensor, str]:
+        comp_mode = str(brick_compression or "bf16").strip().lower()
+        if comp_mode not in ("bf16", "prokv_e8p"):
+            raise ValueError(f"Unsupported brick_compression: {brick_compression!r} (expected 'bf16' or 'prokv_e8p')")
         eff = resolve_dynamic_room_brick_preset(
             preset,
             balance=balance,
@@ -5275,6 +5310,7 @@ class MAINodes_H3DynamicRoomBrick:
                             balance=eff_balance,
                             timestep_gate=cur_gate,
                             key_patch_weights=kw,
+                            brick_compression=comp_mode,
                         )
                     else:
                         o_chunk, _ = apply_autoshear_logit_bias_only_sdpa(
@@ -5318,13 +5354,14 @@ class MAINodes_H3DynamicRoomBrick:
             if has_back
             else " | placement=front-only (recommended)"
         )
+        comp_suffix = "" if comp_mode == "bf16" else f" | brick_compression={comp_mode}"
         report = (
             f"H3 Dynamic Room Brick [preset={eff_preset}] patched {total_patched}/{len(h3_blocks)} blocks "
             f"(KA({eff_balance:.1f}) on {len(chosen_ka)} blocks={chosen_ka}, "
             f"shear-only on {len(shear_only_blocks)} blocks) | "
             f"gate=[{gate_cfg.start_frac:.2f}..{gate_cfg.end_frac:.2f}, ramp={gate_cfg.ramp_in_frac:.2f}, "
             f"taper={gate_cfg.taper_out_frac:.2f}] | "
-            f"{weight_desc}{tip}"
+            f"{weight_desc}{comp_suffix}{tip}"
         )
         return (m, preview_img, report)
 

@@ -22,7 +22,7 @@
       "folder": "geiru_context_suite",
       "license": "GPL-3.0",
       "unlocks": "long-clip protection: keystone frames, late lock, context noise and Anti-Burn on clips 2+",
-      "nodes": ["H3ClownChain", "H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock", "H3ClownContextNoise", "H3ClownProtectionLora"],
+      "nodes": ["H3ClownChain", "H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownContextNoise", "H3ClownProtectionLora"],
       "safety": {
         "network_at_import": false,
         "pickles": false,

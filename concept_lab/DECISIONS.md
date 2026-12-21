@@ -121,7 +121,7 @@ wrong.
 ## DEC-CL-0008 · ACCEPTED · 2026-08-15 · Two-root workspace, neither root in the repo
 
 **Decision.** Manifests default under the ComfyUI output directory
-(`output/h3_concept`), tensors default to `/mnt/weights/ai/concept-space/tensors`
+(`output/h3_concept`), tensors default to `<weights-root>/ai/concept-space/tensors`
 on a box that has it, falling back to `<index root>/tensors`. Both are
 overridable per call and by `H3_CONCEPT_INDEX_DIR` / `H3_CONCEPT_TENSOR_DIR`.
 

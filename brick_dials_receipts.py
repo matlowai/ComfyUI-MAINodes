@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import threading
 import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -284,20 +285,41 @@ class BrickDialReceipt:
     ) -> None:
         if count <= 0:
             return
+        nat_f = float(natural_sum)
+        asg_f = float(assigned_sum)
+        min_f = float(min_assigned)
+        max_f = float(max_assigned)
+        for name, val in (
+            ("natural_sum", nat_f),
+            ("assigned_sum", asg_f),
+            ("min_assigned", min_f),
+            ("max_assigned", max_f),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"record_share_observation: {name} must be finite, got {val!r}")
+        pr_f: Optional[float] = None
+        if post_retake_sum is not None:
+            pr_f = float(post_retake_sum)
+            if not math.isfinite(pr_f):
+                raise ValueError(f"record_share_observation: post_retake_sum must be finite, got {pr_f!r}")
+        err_f: Optional[float] = None
+        if max_abs_sum_error is not None:
+            err_f = float(max_abs_sum_error)
+            if not math.isfinite(err_f):
+                raise ValueError(f"record_share_observation: max_abs_sum_error must be finite, got {err_f!r}")
         with self._lock:
             key = (str(stream), _band_for_block(int(block_idx)), str(group_id))
             b = self._buckets.setdefault(key, _ShareBucket())
             b.count += int(count)
-            b.natural_sum += float(natural_sum)
-            b.assigned_sum += float(assigned_sum)
-            b.min_assigned = min(b.min_assigned, float(min_assigned))
-            b.max_assigned = max(b.max_assigned, float(max_assigned))
-            if post_retake_sum is not None:
-                b.post_retake_sum += float(post_retake_sum)
+            b.natural_sum += nat_f
+            b.assigned_sum += asg_f
+            b.min_assigned = min(b.min_assigned, min_f)
+            b.max_assigned = max(b.max_assigned, max_f)
+            if pr_f is not None:
+                b.post_retake_sum += pr_f
                 b.post_retake_count += int(count)
-            if max_abs_sum_error is not None:
-                err = float(max_abs_sum_error)
-                self.max_abs_sum_error = err if self.max_abs_sum_error is None else max(self.max_abs_sum_error, err)
+            if err_f is not None:
+                self.max_abs_sum_error = err_f if self.max_abs_sum_error is None else max(self.max_abs_sum_error, err_f)
             if self.status in ("pending", "running"):
                 self.status = "observed"
 

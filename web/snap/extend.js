@@ -114,10 +114,9 @@ export async function start(take, id, { clips = 1, antiburn = 0, prompt, by = "p
       Object.assign(g, {
         [`pr${k}`]: { class_type: "H3ClownProtectionLora", inputs: { model: ["rp", 0], latent, lora_name: ab, strength: pr.antiburn, enabled: true, first_shot: 1, shot_number: [`sh${k}`, 0] } },
         [`cn${k}`]: { class_type: "H3ClownContextNoise", inputs: { latent: [`pr${k}`, 1], model: [`pr${k}`, 0], enabled: true, strength: pr.context_noise, fade: "linear", skip_first: true } },
-        [`ky${k}`]: { class_type: "H3ClownKeyframe", inputs: { latent: [`cn${k}`, 0], enabled: true, placement: pr.placement, source_clip: 1, keyframe: ["tailav", 0], shot_number: [`sh${k}`, 0], model: [`cn${k}`, 1] } },
-        [`ll${k}`]: { class_type: "H3ClownLateLock", inputs: { model: [`ky${k}`, 1], latent: [`ky${k}`, 0], swap_step: pr.late_lock_step, slots: "capstone slot (back)" } },
+        [`ky${k}`]: { class_type: "H3ClownKeyframe", inputs: { latent: [`cn${k}`, 0], enabled: true, placement: pr.placement, source_clip: 1, keyframe: ["tailav", 0], shot_number: [`sh${k}`, 0], model: [`cn${k}`, 1], front_late_lock: 0, back_late_lock: pr.late_lock_step } },
       });
-      model = [`ll${k}`, 0]; latent = [`ll${k}`, 1];
+      model = [`ky${k}`, 1]; latent = [`ky${k}`, 0];
     } else if (anchor) {
       g[`ky${k}`] = { class_type: "H3ClownKeyframe", inputs: { latent, enabled: true, placement: m.anchor.placement, source_clip: 1, keyframe: ["ancv", 0], shot_number: [`sh${k}`, 0], model } };
       model = [`ky${k}`, 1]; latent = [`ky${k}`, 0];

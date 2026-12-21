@@ -76,16 +76,24 @@ def compute_pair_eligibility(
     if direction == "a_reads_b":
         f = ma_q[:, None] * mb_k[None, :]
     elif direction == "b_reads_a":
-        mb_q_arr = ma_q if mask_b_q is None else np.asarray(mask_b_q, dtype=np.float64).reshape(-1)
-        ma_k_arr = mb_k if mask_a_k is None else np.asarray(mask_a_k, dtype=np.float64).reshape(-1)
         if mask_b_q is None or mask_a_k is None:
             raise ValueError("direction='b_reads_a' requires explicit mask_b_q and mask_a_k")
+        mb_q_arr = np.asarray(mask_b_q, dtype=np.float64).reshape(-1)
+        ma_k_arr = np.asarray(mask_a_k, dtype=np.float64).reshape(-1)
+        if np.any(~np.isfinite(mb_q_arr)) or np.any(mb_q_arr < 0.0) or np.any(mb_q_arr > 1.0):
+            raise ValueError("mask_b_q must be finite in [0.0, 1.0]")
+        if np.any(~np.isfinite(ma_k_arr)) or np.any(ma_k_arr < 0.0) or np.any(ma_k_arr > 1.0):
+            raise ValueError("mask_a_k must be finite in [0.0, 1.0]")
         f = mb_q_arr[:, None] * ma_k_arr[None, :]
     elif direction == "both":
-        mb_q_arr = np.asarray(mask_a_q if mask_b_q is None else mask_b_q, dtype=np.float64).reshape(-1)
-        ma_k_arr = np.asarray(mask_b_k if mask_a_k is None else mask_a_k, dtype=np.float64).reshape(-1)
         if mask_b_q is None or mask_a_k is None:
             raise ValueError("direction='both' requires explicit mask_b_q and mask_a_k")
+        mb_q_arr = np.asarray(mask_b_q, dtype=np.float64).reshape(-1)
+        ma_k_arr = np.asarray(mask_a_k, dtype=np.float64).reshape(-1)
+        if np.any(~np.isfinite(mb_q_arr)) or np.any(mb_q_arr < 0.0) or np.any(mb_q_arr > 1.0):
+            raise ValueError("mask_b_q must be finite in [0.0, 1.0]")
+        if np.any(~np.isfinite(ma_k_arr)) or np.any(ma_k_arr < 0.0) or np.any(ma_k_arr > 1.0):
+            raise ValueError("mask_a_k must be finite in [0.0, 1.0]")
         f_ab = ma_q[:, None] * mb_k[None, :]
         f_ba = mb_q_arr[:, None] * ma_k_arr[None, :]
         f = 1.0 - (1.0 - f_ab) * (1.0 - f_ba)

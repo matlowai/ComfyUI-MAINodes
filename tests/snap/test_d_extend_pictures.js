@@ -10,7 +10,7 @@ const port = process.argv[2] || CFG.port, out = path.join(CFG.out, "ui"), R = {}
 const base = process.argv[3] || CFG.base;
 const FILES = ["diffusion_models/h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors", "loras/pika_h3_flex_fl2va_v1_bf16.safetensors", "loras/h3_antiburn_universal_v1.safetensors",
   "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "vae/minimax_h3_video_vae_fp16.safetensors", "vae/minimax_h3_audio_vae_fp32.safetensors"];
-const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock", "H3ClownContextNoise", "H3ClownProtectionLora"];
+const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownContextNoise", "H3ClownProtectionLora"];
 (async () => {
   const made = FILES.map((f) => path.join(base, "models", f)).filter((f) => !fs.existsSync(f)); // placeholders made here are parked at the end (moved, never deleted)
   for (const f of made) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, ""); }

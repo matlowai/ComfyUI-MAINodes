@@ -100,8 +100,16 @@ def _validate_text_only_brick(socket_name: str, brick_obj: Any) -> None:
             raise ValueError(f"{socket_name}: bricks containing visual references are rejected in v1 text-only stems")
         return
     modality = str(getattr(brick_obj, "modality", getattr(brick_obj, "kind", "text"))).strip().lower()
-    if modality in _DISALLOWED_BRICK_MODALITIES or getattr(brick_obj, "has_visual_refs", False):
-        raise ValueError(f"{socket_name}: visual/multimodal brick ({modality!r}) is forbidden in v1 text-only stems")
+    if modality in _DISALLOWED_BRICK_MODALITIES:
+        raise ValueError(
+            f"{socket_name}: visual/multimodal brick ({modality!r}) is forbidden in v1 text-only stems"
+        )
+    if (
+        getattr(brick_obj, "has_visual_refs", False)
+        or getattr(brick_obj, "ref_images", None)
+        or getattr(brick_obj, "image_embeds", None) is not None
+    ):
+        raise ValueError(f"{socket_name}: bricks containing visual references are rejected in v1 text-only stems")
 
 
 def _unpack_couplers_input(couplers: Any) -> Tuple[bool, Tuple[CouplerSpec, ...]]:

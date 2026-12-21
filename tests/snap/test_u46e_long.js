@@ -12,7 +12,7 @@ const port = process.argv[2] || CFG.port, out = path.join(CFG.out, "ui"), R = {}
 const base = process.argv[3] || CFG.base;
 const FILES = ["diffusion_models/h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors", "loras/pika_h3_flex_fl2va_v1_bf16.safetensors", "loras/h3_antiburn_universal_v1.safetensors",
   "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "vae/minimax_h3_video_vae_fp16.safetensors", "vae/minimax_h3_audio_vae_fp32.safetensors"];
-const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock", "H3ClownContextNoise", "H3ClownProtectionLora"];
+const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownContextNoise", "H3ClownProtectionLora"];
 (async () => {
   const made = FILES.map((f) => path.join(base, "models", f)).filter((f) => !fs.existsSync(f));
   for (const f of made) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, ""); }
@@ -54,7 +54,7 @@ const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock
     R.long_graph = {
       clips: [1, 2, 3, 4, 5, 6].map((k) => ({ k, hold_audio: g6[`cx${k}`].inputs.hold_audio, protection: g6[`cx${k}`].inputs.degradation_protection, keystone: g6[`ky${k}`]?.inputs ?? null, guided: g6[`gd${k}`].inputs.model, latent: g6[`s${k}`].inputs.latent_image })),
       encodes: count(g6, "VAEEncode"), anchor: g6.anc?.inputs, anchorEncode: g6.ancv?.inputs.pixels, seams: count(g6, "H3SeamNormalize"),
-      scale: g6.srcs?.inputs, fromScaled: ["tail", "keep0", "held0", "anc"].map((n) => JSON.stringify(g6[n]?.inputs.image)), strongParts: types(g6).filter((t) => /Clown(LateLock|ContextNoise|ProtectionLora)|LoraLoaderModelOnly/.test(t)).length, parent: held[0].extra_data.snap_parent };
+      scale: g6.srcs?.inputs, fromScaled: ["tail", "keep0", "held0", "anc"].map((n) => JSON.stringify(g6[n]?.inputs.image)), strongParts: types(g6).filter((t) => /Clown(ContextNoise|ProtectionLora)|LoraLoaderModelOnly/.test(t)).length + Object.values(g6).filter((n) => n.class_type === "H3ClownKeyframe" && ((n.inputs?.front_late_lock ?? 0) > 0 || (n.inputs?.back_late_lock ?? 0) > 0)).length, parent: held[0].extra_data.snap_parent };
     R.long1_graph = { encodes: count(g1, "VAEEncode"), keystones: count(g1, "H3ClownKeyframe"), anchor: !!g1.anc, hold: g1.cx1.inputs.hold_audio };
     R.auto_methods = held.slice(2, 4).map((x) => x.extra_data.snap_parent.method);
     // the viewer: the pick follows the length and says why, until the person picks

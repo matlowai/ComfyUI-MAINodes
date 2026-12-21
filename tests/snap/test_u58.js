@@ -124,7 +124,7 @@ const PORT = process.argv[2] ?? CFG.port, BASE = `http://127.0.0.1:${PORT}`;
   for (const slot of ["extend", "region"]) R.methods[slot] = (await call("list_methods", { slot })).methods?.map((m) => [m.id, m.wired, m.install_state]);
   // with the packs' node types registered (as on :8193), readiness moves on to the weights
   R.methods.installed = await page.evaluate(async () => {
-    const fake = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock", "H3ClownContextNoise", "H3ClownProtectionLora", "H3ClownChain", "MVEx_MaskCleanup", "MVEx_SubjectCrop", "MVEx_MaskToLatentSpace", "MVEx_SubjectUncrop"].filter((t) => !LiteGraph.registered_node_types[t]);
+    const fake = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownContextNoise", "H3ClownProtectionLora", "H3ClownChain", "MVEx_MaskCleanup", "MVEx_SubjectCrop", "MVEx_MaskToLatentSpace", "MVEx_SubjectUncrop"].filter((t) => !LiteGraph.registered_node_types[t]);
     for (const t of fake) LiteGraph.registered_node_types[t] = class {};
     const S = await import("/extensions/ComfyUI-MAINodes/snap/slots.js"), r = ["extend", "region"].flatMap((s) => S.list(s).map((m) => [m.id, m.install_state]));
     for (const t of fake) delete LiteGraph.registered_node_types[t];

@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import importlib
 import json
+import os
 from pathlib import Path
 import weakref
 
@@ -18,16 +19,10 @@ from safetensors.torch import save_file
 import nodes_h3_world_memory_bridge as wm
 
 
-REAL_PLATOREAD_R512_PATH = Path(
-    "/mnt/weights/ai/kvlink/microvoxel_edit_20261211_2201/biome/loop/lab/relink/"
-    "consolidation_20261215/paper_track_20261216/"
-    "day_box0_gpu0_t219x_platoread_svd_shrink_sm120/"
-    "platoread_stage1b_b30_h3_svd_r512.safetensors"
-)
-REAL_PLATOKEY_V4_PATH = Path(
-    "/mnt/weights/ai/kvlink/hf_staging_20261217/platokey-qwen4-35b-to-h3/"
-    "platokey_vl_v4_riemannian_qwen4_to_h3.safetensors"
-)
+_REAL_PLATOREAD_R512_ENV = os.environ.get("MAINODES_REAL_PLATOREAD_R512_PATH", "").strip()
+_REAL_PLATOKEY_V4_ENV = os.environ.get("MAINODES_REAL_PLATOKEY_V4_PATH", "").strip()
+REAL_PLATOREAD_R512_PATH: Path | None = Path(_REAL_PLATOREAD_R512_ENV) if _REAL_PLATOREAD_R512_ENV else None
+REAL_PLATOKEY_V4_PATH: Path | None = Path(_REAL_PLATOKEY_V4_ENV) if _REAL_PLATOKEY_V4_ENV else None
 
 
 # =============================================================================
@@ -264,10 +259,11 @@ def test_end_to_end_arc3_chain_platoread_to_platokey_to_holonomy(tmp_path: Path)
 # =============================================================================
 
 @pytest.mark.skipif(
-    not REAL_PLATOREAD_R512_PATH.is_file(),
-    reason="Real PlatoRead r=512 safetensors not mounted on this host",
+    REAL_PLATOREAD_R512_PATH is None or not REAL_PLATOREAD_R512_PATH.is_file(),
+    reason="Set MAINODES_REAL_PLATOREAD_R512_PATH to run real PlatoRead r=512 header schema test",
 )
 def test_real_on_disk_platoread_r512_header_schema():
+    assert REAL_PLATOREAD_R512_PATH is not None
     info = wm.inspect_platoread_r512_checkpoint(
         REAL_PLATOREAD_R512_PATH, expected_dims=wm.PLATOREAD_PROD_DIMS
     )
@@ -281,10 +277,11 @@ def test_real_on_disk_platoread_r512_header_schema():
 
 
 @pytest.mark.skipif(
-    not REAL_PLATOKEY_V4_PATH.is_file(),
-    reason="Real PlatoKey-VL v4 safetensors not mounted on this host",
+    REAL_PLATOKEY_V4_PATH is None or not REAL_PLATOKEY_V4_PATH.is_file(),
+    reason="Set MAINODES_REAL_PLATOKEY_V4_PATH to run real PlatoKey-VL v4 header schema test",
 )
 def test_real_on_disk_platokey_vl_v4_header_schema():
+    assert REAL_PLATOKEY_V4_PATH is not None
     info = wm.inspect_platokey_vl_v4_checkpoint(
         REAL_PLATOKEY_V4_PATH,
         expected_dims={

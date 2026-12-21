@@ -446,7 +446,7 @@
       "title": "Strong (Geiru)",
       "face": "keeps the look, may reset the action",
       "does": "Standard's carry plus Geiru's protection: a keystone from the take's end, Late Lock, context noise and Anti-Burn on every new clip",
-      "packs": ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock", "H3ClownContextNoise", "H3ClownProtectionLora", "H3SeamNormalize", "LTXVConcatAVLatent"],
+      "packs": ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownContextNoise", "H3ClownProtectionLora", "H3SeamNormalize", "LTXVConcatAVLatent"],
       "needs": [
         { "folder": "diffusion_models", "match": "minimax_h3_fl2va" },
         { "folder": "text_encoders", "match": "minimax_h3" },

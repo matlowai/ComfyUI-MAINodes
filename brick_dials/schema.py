@@ -91,6 +91,12 @@ def _check_exact_keys(obj: Mapping[str, Any], allowed: frozenset[str], path: str
         raise ValueError(f"{path}: missing required key(s): {missing}")
 
 
+def _wrap_str_or_seq(val: Any, path: str) -> Tuple[Any, ...]:
+    if isinstance(val, str): return (val,)
+    if isinstance(val, (list, tuple)): return tuple(val)
+    raise ValueError(f"{path}: expected string or list of strings, got {type(val).__name__}")
+
+
 @dataclass(frozen=True)
 class BandEQ:
     """Three-band H3 block EQ: B00-14 (layout), B15-29 (motion), B30-49 (look)."""
@@ -252,10 +258,9 @@ class PhraseMaskSpec:
 
     @classmethod
     def from_raw(cls, raw: Any, path: str = "mask") -> "PhraseMaskSpec":
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"{path}: expected object")
+        if not isinstance(raw, Mapping): raise ValueError(f"{path}: expected object")
         _check_exact_keys(raw, frozenset({"kind", "target", "contrast", "invert"}), path)
-        return cls(str(raw["kind"]), tuple(raw["target"]), tuple(raw["contrast"]), raw["invert"])
+        return cls(str(raw["kind"]), _wrap_str_or_seq(raw["target"], f"{path}.target"), _wrap_str_or_seq(raw["contrast"], f"{path}.contrast"), raw["invert"])
 
 
 @dataclass(frozen=True)
@@ -402,10 +407,8 @@ class CouplerSpec:
         kind = raw["kind"]
         _check_exact_keys(raw, _COUPLER_COMMON_KEYS | _COUPLER_EXTRA_KEYS[kind], path)
         common = dict(id=raw["id"], on=raw["on"], kind=kind, gain=raw["gain"], blocks=tuple(raw["blocks"]), curve=TemporalCurve.from_raw(raw["curve"], f"{path}.curve"))
-        if kind == "beat":
-            return cls(**common, channels=tuple(raw["channels"]))
-        if kind == "pair":
-            return cls(**common, subject_a=tuple(raw["subject_a"]), subject_b=tuple(raw["subject_b"]), direction=raw["direction"])
+        if kind == "beat": return cls(**common, channels=_wrap_str_or_seq(raw["channels"], f"{path}.channels"))
+        if kind == "pair": return cls(**common, subject_a=_wrap_str_or_seq(raw["subject_a"], f"{path}.subject_a"), subject_b=_wrap_str_or_seq(raw["subject_b"], f"{path}.subject_b"), direction=raw["direction"])
         return cls(**common, radius_frames=raw["radius_frames"])
 
 

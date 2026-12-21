@@ -13,7 +13,7 @@ const port = process.argv[2] || CFG.port, out = path.join(CFG.out, "ui"), R = {}
 const base = process.argv[3] || CFG.base;
 const FILES = ["diffusion_models/h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors", "loras/pika_h3_flex_fl2va_v1_bf16.safetensors", "loras/h3_antiburn_universal_v1.safetensors",
   "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "vae/minimax_h3_video_vae_fp16.safetensors", "vae/minimax_h3_audio_vae_fp32.safetensors"];
-const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock", "H3ClownContextNoise", "H3ClownProtectionLora"];
+const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownContextNoise", "H3ClownProtectionLora"];
 (async () => {
   const made = FILES.map((f) => path.join(base, "models", f)).filter((f) => !fs.existsSync(f));
   for (const f of made) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, ""); }
@@ -46,10 +46,10 @@ const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock
     const [g1, g2, g3] = held.map((x) => x.prompt), types = (g) => Object.values(g).map((n) => n.class_type), count = (g, t) => types(g).filter((x) => x === t).length;
     R.graphs = held.length;
     R.std_graph = { encodes: count(g1, "VAEEncode"), seams: count(g1, "H3SeamNormalize"), samplers: count(g1, "SamplerCustomAdvanced"), lora: count(g1, "LoraLoaderModelOnly"), tail: g1.tail.inputs,
-      prev: [g1.cx1.inputs.previous_shot, g1.cx2.inputs.previous_shot], protection: g1.cx1.inputs.degradation_protection, geiru: types(g1).filter((t) => /Clown(Keyframe|LateLock)/.test(t)).length,
+      prev: [g1.cx1.inputs.previous_shot, g1.cx2.inputs.previous_shot], protection: g1.cx1.inputs.degradation_protection, geiru: types(g1).filter((t) => /ClownKeyframe/.test(t)).length,
       prompt: g1.c1.inputs.prompt, parent: held[0].extra_data.snap_parent, keep0: g1.keep0.inputs.length, last: g1.kp2.inputs };
     R.burn_graph = { lora: g2.abm?.inputs, guided: g2.gd1.inputs.model };
-    R.strong_graph = { protection: g3.cx1.inputs.degradation_protection, keyframe: g3.ky1?.inputs.keyframe, lateLock: g3.ll1?.inputs.swap_step, ab: g3.pr1?.inputs.strength, guided: g3.gd1.inputs.model };
+    R.strong_graph = { protection: g3.cx1.inputs.degradation_protection, keyframe: g3.ky1?.inputs.keyframe, lateLock: g3.ky1?.inputs.back_late_lock, frontLateLock: g3.ky1?.inputs.front_late_lock, ab: g3.pr1?.inputs.strength, guided: g3.gd1.inputs.model };
     // the viewer: the Make it longer row says the length it makes
     await page.evaluate(() => document.querySelector(".snap-takes")?.scrollIntoView());
     await page.click(`.snap-take[data-take="${R.take}"]`); await page.waitForTimeout(900);
@@ -83,7 +83,7 @@ const GEIRU = ["H3ClownContextExperimental", "H3ClownKeyframe", "H3ClownLateLock
     "continuation prompt says no cut and keeps the soundscape": /continues without a cut: A lighthouse keeper climbs the stairs\./.test(s.prompt) && /Sounds continue without a fresh start: boots on iron steps/.test(s.prompt),
     "lands as a version of the take": s.parent.take === R.take && s.parent.method === "extend/chain" && s.parent.options.clips === 2,
     "Anti-Burn only above 0, at its strength": R.burn_graph.lora?.strength_model === 0.3 && /antiburn/.test(R.burn_graph.lora.lora_name) && JSON.stringify(R.burn_graph.guided) === '["abm",0]',
-    "Strong: keystone from the take's end, late lock 3, Anti-Burn 0.5, protection on": R.strong_graph.protection === true && JSON.stringify(R.strong_graph.keyframe) === '["tailav",0]' && R.strong_graph.lateLock === 3 && R.strong_graph.ab === 0.5 && JSON.stringify(R.strong_graph.guided) === '["ll1",0]',
+    "Strong: keystone from the take's end, late lock 3, Anti-Burn 0.5, protection on": R.strong_graph.protection === true && JSON.stringify(R.strong_graph.keyframe) === '["tailav",0]' && R.strong_graph.lateLock === 3 && R.strong_graph.frontLateLock === 0 && R.strong_graph.ab === 0.5 && JSON.stringify(R.strong_graph.guided) === '["ky1",1]',
     "viewer button says the length it makes": R.viewer.button === "Make it 8.7 s (+4.3 s)" && R.viewer.disabled === false && R.viewer3.button === "Make it 17.2 s (+12.8 s)" && R.viewer.burnHidden === false,
     "Strong in the viewer: its face, no Anti-Burn slider": R.viewer.options.includes("Strong (Geiru) · keeps the look, may reset the action") && R.viewerStrong.burnHidden === true,
     "methods sheet shows the faces, Strong's credit as its tooltip": R.sheet.length === 3 && R.sheet[2][1] === "keeps the look, may reset the action" && /Powered by Geiru/.test(R.sheet[2][2]),
