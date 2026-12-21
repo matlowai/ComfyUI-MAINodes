@@ -853,7 +853,7 @@ def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> 
     # Verify INPUT_TYPES tail-append contract (required unchanged, optional tail strictly appended after cfg)
     it = lockstep.MAINodes_H3LockstepVariationBatchSampler.INPUT_TYPES()
     opt_keys = list(it["optional"].keys())
-    assert opt_keys[-13:] == [
+    assert opt_keys[-14:] == [
         "cfg",
         "fork_schedule_mode",
         "fork_sigma",
@@ -867,13 +867,15 @@ def test_resolve_lockstep_fork_step_across_4_8_20_50_and_shifted_schedules() -> 
         "scout_sensitivity",
         "scout_margin_cells",
         "max_envelope_fraction",
+        "rewind_max_count",
     ]
-    assert it["optional"]["seam_mode"][1]["default"] == "smart_scout_feather"
+    assert it["optional"]["seam_mode"][1]["default"] == "differential_rewind_feather"
     assert it["optional"]["roi_feather_cells"][1]["default"] == 4.0
     assert it["required"]["dense_fallback_threshold"][1]["default"] == 0.78
     assert it["optional"]["scout_sensitivity"][1]["default"] == 0.45
     assert it["optional"]["scout_margin_cells"][1]["default"] == 1
-    assert it["optional"]["max_envelope_fraction"][1]["default"] == 0.55
+    assert it["optional"]["max_envelope_fraction"][1]["default"] == 0.62
+    assert it["optional"]["rewind_max_count"][1]["default"] == 1
 
 
 @pytest.mark.parametrize("n_steps", [4, 6])
@@ -1430,7 +1432,8 @@ def test_feathered_seam_modes_no_halo_double_padding_and_78_dense_fallback() -> 
     assert inp["optional"]["roi_feather_cells"][1]["default"] == pytest.approx(4.0)
     assert inp["optional"]["scout_sensitivity"][1]["default"] == pytest.approx(0.45)
     assert inp["optional"]["scout_margin_cells"][1]["default"] == 1
-    assert inp["optional"]["max_envelope_fraction"][1]["default"] == pytest.approx(0.55)
+    assert inp["optional"]["max_envelope_fraction"][1]["default"] == pytest.approx(0.62)
+    assert inp["optional"]["rewind_max_count"][1]["default"] == 1
 
     lt, lh, lw = 2, 24, 32  # Patch grid: 2 x 12 x 16 = 384 video tokens
     # Large ROI whose feathered support lands cleanly in 0.64..0.75 of patch tokens
@@ -1494,3 +1497,484 @@ def test_feathered_seam_modes_no_halo_double_padding_and_78_dense_fallback() -> 
     assert tel_leg["halo_hops"] == 1
     assert tel_leg["effective_halo_hops"] == 1
     assert tel_leg["halo_active_token_frac"] > tel_leg["active_token_frac"]
+
+
+# =============================================================================
+# 5. First-Principles Differential-Rewind & Zero-Ghosting Real-Contract CPU Fixtures
+# =============================================================================
+
+class _ControlledDifferentialH3Model(_ContractMiniMaxH3Model):
+    """Real-contract H3 DiT fixture with deterministic per-sigma / per-region injection:
+    - Keeps video background snow cleanly matched between Base and Variation (`v_var == v_base` on snow);
+    - Injects strong variant divergence strictly inside `roi_core_hw` on all steps;
+    - Optionally reveals a late-emerging protruding limb (`late_limb_mask_thw`) ONLY when
+      `sigma < reveal_below_sigma` (invisible to the `k=1` Tier-1 scout!) so Tier-2 `k_check`
+      must detect the rim leak and trigger a clean rewind to `x_fork`;
+    - Optionally injects a late-frame Base moving flipper (`base_flipper_thw`) at `sigma < reveal_below_sigma`."""
+
+    def __init__(
+        self,
+        *,
+        roi_core_hw: torch.Tensor,
+        late_limb_thw: Optional[torch.Tensor] = None,
+        base_flipper_thw: Optional[torch.Tensor] = None,
+        reveal_below_sigma: float = 0.90,
+        var_ctx_len: int = 7,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._roi_core_hw = roi_core_hw.to(dtype=torch.float32)
+        self._late_limb_thw = late_limb_thw.to(dtype=torch.float32) if late_limb_thw is not None else None
+        self._base_flipper_thw = base_flipper_thw.to(dtype=torch.float32) if base_flipper_thw is not None else None
+        self._reveal_below_sigma = float(reveal_below_sigma)
+        self._var_ctx_len = int(var_ctx_len)
+        self._cur_ctx_len = 0
+        self._cur_sigma = 1.0
+
+    def _embed_and_pack(self, video_x, audio_x, context, layout, payload, transformer_options):
+        self._cur_ctx_len = int(context.shape[1])
+        # Use identical text tokens for Base & Var inside attention so snow tokens stay quiet,
+        # and drive localized spatial semantic divergence cleanly via `final_layer`!
+        ctx_clean = torch.zeros_like(context)
+        return super()._embed_and_pack(video_x, audio_x, ctx_clean, layout, payload, transformer_options)
+
+    def _time_embedding(self, unique_t, device, dtype):
+        # Recover video sigma = 1 - t_v (smallest sigma corresponds to largest t_v in unique_t)
+        self._cur_sigma = max(0.0, 1.0 - float(min(unique_t)))
+        return super()._time_embedding(unique_t, device, dtype)
+
+    def forward_final_with_injection(self, orig_final, h, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids):
+        out = orig_final(h, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids)
+        sigma_val = float(sigma.item()) if torch.is_tensor(sigma) else float(sigma)
+        v_rows = out[0].clone()
+        hp = int(self._roi_core_hw.shape[0]) // int(self.patch_size[1])
+        wp = int(self._roi_core_hw.shape[1]) // int(self.patch_size[2])
+        lt = int(v_rows.shape[0]) // max(1, hp * wp)
+        roi_p = F.max_pool2d(self._roi_core_hw.view(1, 1, *self._roi_core_hw.shape), 2, 2).view(1, hp, wp)
+        # Identify variation vs base by video segment start offset (var has text_len == var_ctx_len)
+        is_var = (int(video_seg[0]) >= self._var_ctx_len + 16)
+        if is_var:
+            inj_p = roi_p.expand(lt, hp, wp).clone()
+            if self._late_limb_thw is not None and sigma_val < self._reveal_below_sigma:
+                limb_p = F.max_pool2d(
+                    self._late_limb_thw.unsqueeze(1), 2, 2
+                ).squeeze(1)  # [T, hp, wp]
+                inj_p = torch.maximum(inj_p, limb_p)
+            v_rows = v_rows + 8.0 * inj_p.reshape(-1, 1).to(device=v_rows.device, dtype=v_rows.dtype)
+        else:
+            if self._base_flipper_thw is not None and sigma_val < self._reveal_below_sigma:
+                flip_p = F.max_pool2d(
+                    self._base_flipper_thw.unsqueeze(1), 2, 2
+                ).squeeze(1)
+                v_rows = v_rows + 12.0 * flip_p.reshape(-1, 1).to(device=v_rows.device, dtype=v_rows.dtype)
+        out[0] = v_rows
+        return out
+
+
+def _attach_controlled_final_hook(dm: _ControlledDifferentialH3Model) -> None:
+    orig_final = dm.final_layer.forward
+
+    def _wrapped(h, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids):
+        return dm.forward_final_with_injection(orig_final, h, t_emb, video_seg, audio_seg, sigma, sample_sigmas, grids)
+
+    dm.final_layer.forward = _wrapped  # type: ignore[method-assign]
+
+
+def test_extract_base_motion_silhouette_late_flipper_and_rejects_disconnected_flicker() -> None:
+    """`extract_base_motion_silhouette_thw` MUST:
+    1) Capture a moving dark flipper appearing ONLY at late frame `t=4` (`f=58`) connected to `user_roi`;
+    2) Keep static snow frames (`t=0..3` at the flipper location) clean (`False`);
+    3) Reject a disconnected far-field background flicker AND a 1-cell hairline noise bridge;
+    4) Swallow the captured flipper into `α = 1.0` (core) when unioned into `build_scouted_seam_free_alpha_5d`."""
+    t_len, h_lat, w_lat = 5, 24, 32
+    user_roi = torch.zeros((1, 1, t_len, h_lat, w_lat), dtype=torch.float32)
+    user_roi[:, :, :, 9:16, 12:19] = 1.0  # Penguin torso box
+
+    # Static crisp white snow (+1.0) across all frames
+    x0_hat_base = torch.ones((1, 4, t_len, h_lat, w_lat), dtype=torch.float32)
+    # Gentle torso motion inside user_roi across frames
+    x0_hat_base[:, :, 2:5, 10:15, 13:18] = 0.2
+    # Late-frame dark flipper sweeping out ONLY at t=4 (f=58), touching right edge of user_roi!
+    x0_hat_base[:, :, 4, 11:15, 19:24] = -3.0
+    # Disconnected far-field background flicker (top-left corner) at t=4
+    x0_hat_base[:, :, 4, 0:4, 0:4] = -4.0
+    # 1-cell hairline noise bridge connecting torso left edge (x=12) to distant 3x3 speck (x=4..7)
+    x0_hat_base[:, :, 4, 12, 7:12] = -3.0
+    x0_hat_base[:, :, 4, 11:14, 4:7] = -4.0
+
+    m_mot = lockstep.extract_base_motion_silhouette_thw(x0_hat_base, user_roi, sensitivity=0.45)
+    assert tuple(m_mot.shape) == (t_len, h_lat, w_lat)
+    assert m_mot.dtype == torch.bool
+
+    # 1. Late-frame moving flipper MUST be 100% captured!
+    assert bool(m_mot[4, 11:15, 19:24].all().item()), "Late-frame moving flipper missed by base motion extractor!"
+    # 2. Static snow frames before the wing sweep stay clean
+    assert not bool(m_mot[0:3, 11:15, 19:24].any().item()), "Static snow frames falsely flagged as moving!"
+    # 3. Disconnected background flicker & 1-cell hairline-bridged distant speck MUST be rejected!
+    assert not bool(m_mot[:, 0:4, 0:4].any().item()), "Disconnected background flicker leaked into M_base_motion!"
+    assert not bool(m_mot[:, 11:14, 4:7].any().item()), "Distant speck leaked across 1-cell hairline bridge!"
+
+    # 4. Unioning M_base_motion into Tier-1 scout puts the late-frame flipper strictly inside α = 1.0 (core)!
+    dv_zero_flipper = torch.zeros((1, 4, t_len, h_lat, w_lat), dtype=torch.float32)
+    dv_zero_flipper[:, :, :, 9:16, 12:19] = 2.0  # k=1 scout only sees torso, NOT flipper!
+    core_5d, alpha_5d, _ = lockstep.build_scouted_seam_free_alpha_5d(
+        user_roi,
+        dv_zero_flipper,
+        x0_hat_base_5d=x0_hat_base,
+        base_motion_mask_thw=m_mot,
+        scout_sensitivity=0.45,
+        margin_cells=1,
+        feather_cells=4.0,
+        max_envelope_fraction=0.62,
+    )
+    assert bool((core_5d[0, 0, 4, 11:15, 19:24] == 1.0).all().item()), "Flipper must be inside α=1.0 core!"
+    assert bool((alpha_5d[0, 0, 4, 11:15, 19:24] == 1.0).all().item())
+    assert float(alpha_5d[0, 0, :, 0:4, 0:4].abs().max().item()) == 0.0
+
+
+def test_differential_rewind_catches_late_emerging_limb_clean_rewind_measure_only_and_zero_feather() -> None:
+    """Real-contract end-to-end CPU fixture verifying `seam_mode='differential_rewind_feather'`:
+    1) A limb invisible at `k=1` that emerges at `k=2` triggers `rewind_recommended=True`,
+       `rewind_triggered=True`, `rewind_count=1`, expands `α=1.0`, restores `x_fork` cleanly,
+       replays from `k=fork_step`, preserves `outside_bg_max_abs_err==0.0`, `audio_max_abs_err==0.0`,
+       `ffn_packed_calls > 0`, `dense_fallback_triggered=False`, and `late_step_mask_mutations==0`;
+    2) With `rewind_max_count=0`, the exact same leaking shot logs `rewind_recommended=True`,
+       `rewind_triggered=False`, `rewind_rim_leak_cells >= 4`, `seam_motion_diff_ratio > 0`,
+       and ZERO extra steps;
+    3) With `roi_feather_cells=0.0` & `halo_hops=1`, `effective_halo_hops == 1` is preserved and
+       a rim leak in the 2-cell outer border STILL triggers clean rewind!"""
+    lt, lh, lw = 3, 24, 32
+    roi_mask = torch.zeros((lh, lw), dtype=torch.float32)
+    roi_mask[9:15, 12:18] = 1.0  # 6x6 torso box
+
+    # Protruding limb touching right side of torso (invisible at k=1, emerges at k=2 inside feather / outer border!)
+    late_limb_thw = torch.zeros((lt, lh, lw), dtype=torch.float32)
+    late_limb_thw[1:3, 10:14, 18:22] = 1.0  # 4x4 limb protruding into x=18..21
+
+    # Also test a Base late-frame moving flipper on the left side at t=2 (invisible at k=1, emerges at k=2!)
+    base_flipper_thw = torch.zeros((lt, lh, lw), dtype=torch.float32)
+    base_flipper_thw[2, 10:14, 8:12] = 1.0  # 4x4 flipper sweeping left at t=2
+
+    sigmas = torch.linspace(1.0, 0.0, steps=7, dtype=torch.float32)  # 6 steps: fork=1 -> k_check=3 (audit at step 2!)
+    sigma_k1 = float(sigmas[1].item())  # 0.8333 -> reveal_below_sigma = 0.80 hides limb at k=1, reveals at k=2 (0.6667)!
+
+    dm = _ControlledDifferentialH3Model(
+        roi_core_hw=roi_mask,
+        late_limb_thw=late_limb_thw,
+        base_flipper_thw=base_flipper_thw,
+        reveal_below_sigma=sigma_k1 - 0.03,
+        var_ctx_len=7,
+        num_layers=2,
+        hidden_size=32,
+        heads=4,
+        head_dim=8,
+        ffn_hidden_size=64,
+        seed=951,
+    )
+    _attach_controlled_final_hook(dm)
+    mp = _ContractModelPatcher(dm)
+    # Use small initial latent so x0_hat_base is crisp and structured
+    nt = make_nested_av_latent(lt=lt, lh=lh, lw=lw, aud_len=8, seed=951, prefer_comfy=False)
+    pos_base = _make_cond(5, 32, seed=10, scale=1.0)
+    pos_var = _make_cond(7, 32, seed=20, scale=1.0)
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+
+    # --- Case 1: Auto-Rewind (`rewind_max_count=1`, `roi_feather_cells=3.0`) ---
+    dm.blocks[0].mlp.fc1.seen_row_counts.clear()
+    b_rw, v_rw, _, _, _, tel_rw_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=3.0,
+        seam_mode="differential_rewind_feather",
+        scout_sensitivity=0.45,
+        scout_margin_cells=0,
+        max_envelope_fraction=0.62,
+        rewind_max_count=1,
+    )
+    tel_rw = json.loads(tel_rw_s)
+    assert tel_rw["seam_mode"] == "differential_rewind_feather"
+    assert tel_rw["rewind_check_step"] == 3
+    assert tel_rw["rewind_recommended"] is True
+    assert tel_rw["rewind_triggered"] is True
+    assert tel_rw["rewind_count"] == 1
+    assert tel_rw["rewind_rim_leak_cells"] >= 4
+    assert tel_rw["seam_motion_diff_ratio"] > 0.0
+    assert tel_rw["rewind_added_cells"] > 0
+    assert tel_rw["rewind_replay_steps"] == 2
+    assert tel_rw["lockstep_steps"] == 5 + 2  # 5 post-fork steps + 2 replayed steps
+    assert tel_rw["late_step_mask_mutations"] == 0
+    assert tel_rw["mask_sealed_at_step"] == 1
+    assert tel_rw["effective_halo_hops"] == 0
+    assert tel_rw["dense_fallback_triggered"] is False
+    assert tel_rw["ffn_packed_calls"] > 0
+    assert tel_rw["sparse_roi_calls"] > 0
+    assert tel_rw["outside_bg_max_abs_err"] == 0.0
+    assert tel_rw["audio_max_abs_err"] == 0.0
+    assert tel_rw["max_live_kv_blocks"] == 1
+    assert tel_rw["live_kv_blocks_after"] == 0
+    assert tel_rw["blocks_restored"] is True
+
+    # Verify SpyLinear packed row counts across all 5 final-pass steps are IDENTICAL (zero late mutation!)
+    s_full_base = 5 + 16 + lt * (lh // 2) * (lw // 2)
+    s_full_var = 7 + 16 + lt * (lh // 2) * (lw // 2)
+    packed_rows = [r for r in dm.blocks[0].mlp.fc1.seen_row_counts if r not in (s_full_base, s_full_var)]
+    # Pass 1 had 1 sparse step (k=2), Pass 2 had 5 sparse steps (k=1..5) with larger expanded mask!
+    assert len(packed_rows) == 1 + 5, f"Expected 1 pre-rewind + 5 post-rewind packed calls, got {packed_rows}"
+    assert packed_rows[1] > packed_rows[0], f"Rewound active token count should expand: {packed_rows}"
+    assert len(set(packed_rows[1:])) == 1, f"Post-rewind active token count mutated! {packed_rows[1:]}"
+
+    # Verify emerged limb diverged cleanly while outer background stayed bit-exact 0.000000!
+    zb_v, zb_a = b_rw["samples"].unbind()
+    zv_v, zv_a = v_rw["samples"].unbind()
+    diff_rw = (zv_v - zb_v).abs()
+    assert float(diff_rw[:, :, 1:3, 10:14, 18:22].mean().item()) > 0.1
+    assert float(diff_rw[:, :, :, 0:3, 0:3].max().item()) == 0.0
+    assert float(diff_rw[:, :, :, -3:, -3:].max().item()) == 0.0
+    assert float((zv_a - zb_a).abs().max().item()) == 0.0
+
+    # --- Case 2: Measure-only fast mode (`rewind_max_count=0`) ---
+    _, _, _, _, _, tel_m0_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=3.0,
+        seam_mode="differential_rewind_feather",
+        scout_sensitivity=0.45,
+        scout_margin_cells=0,
+        max_envelope_fraction=0.62,
+        rewind_max_count=0,
+    )
+    tel_m0 = json.loads(tel_m0_s)
+    assert tel_m0["rewind_max_count"] == 0
+    assert tel_m0["rewind_recommended"] is True
+    assert tel_m0["rewind_triggered"] is False
+    assert tel_m0["rewind_count"] == 0
+    assert tel_m0["rewind_replay_steps"] == 0
+    assert tel_m0["rewind_rim_leak_cells"] >= 4
+    assert tel_m0["seam_motion_diff_ratio"] > 0.0
+    assert tel_m0["lockstep_steps"] == 5
+
+    # --- Case 3: Zero-feather A/B mode (`roi_feather_cells=0.0`, `halo_hops=1`) ---
+    _, _, _, _, _, tel_zf_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=0.0,
+        seam_mode="differential_rewind_feather",
+        scout_sensitivity=0.45,
+        scout_margin_cells=0,
+        max_envelope_fraction=0.62,
+        rewind_max_count=1,
+    )
+    tel_zf = json.loads(tel_zf_s)
+    assert tel_zf["roi_feather_cells"] == 0.0
+    assert tel_zf["effective_halo_hops"] == 1, "Zero-feather mode must preserve halo_hops=1!"
+    assert tel_zf["rewind_recommended"] is True
+    assert tel_zf["rewind_triggered"] is True
+    assert tel_zf["rewind_count"] == 1
+    assert tel_zf["outside_bg_max_abs_err"] == 0.0
+    assert tel_zf["audio_max_abs_err"] == 0.0
+
+    # --- Case 4: `lcm_ancestral` rewind determinism & exact locks ---
+    b_lcm_a, v_lcm_a, _, _, _, tel_lcm_a_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        sampler_step_mode="lcm_ancestral",
+        roi_feather_cells=3.0,
+        seam_mode="differential_rewind_feather",
+        scout_sensitivity=0.45,
+        scout_margin_cells=0,
+        max_envelope_fraction=0.62,
+        rewind_max_count=1,
+    )
+    b_lcm_b, v_lcm_b, _, _, _, _ = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        sampler_step_mode="lcm_ancestral",
+        roi_feather_cells=3.0,
+        seam_mode="differential_rewind_feather",
+        scout_sensitivity=0.45,
+        scout_margin_cells=0,
+        max_envelope_fraction=0.62,
+        rewind_max_count=1,
+    )
+    tel_lcm = json.loads(tel_lcm_a_s)
+    assert tel_lcm["rewind_triggered"] is True
+    assert tel_lcm["rewind_count"] == 1
+    assert tel_lcm["outside_bg_max_abs_err"] == 0.0
+    assert tel_lcm["audio_max_abs_err"] == 0.0
+    assert float((v_lcm_a["samples"].unbind()[0] - v_lcm_b["samples"].unbind()[0]).abs().max().item()) == 0.0
+    assert float((b_lcm_a["samples"].unbind()[0] - b_lcm_b["samples"].unbind()[0]).abs().max().item()) == 0.0
+
+
+def test_differential_rewind_zero_cost_no_rewind_on_clean_low_motion_shot() -> None:
+    """When NO rim leak occurs at `k_check` (clean contained low-motion shot):
+    `rewind_recommended == False`, `rewind_triggered == False`, `rewind_replay_steps == 0`,
+    and exact forward pass count equals `smart_scout_feather` baseline (0 extra forward passes!)."""
+    lt, lh, lw = 3, 24, 32
+    roi_mask = torch.zeros((lh, lw), dtype=torch.float32)
+    roi_mask[9:15, 12:18] = 1.0
+
+    sigmas = torch.linspace(1.0, 0.0, steps=7, dtype=torch.float32)  # 6 steps -> fork=1, k_check=3
+    dm = _ControlledDifferentialH3Model(
+        roi_core_hw=roi_mask,
+        late_limb_thw=None,
+        base_flipper_thw=None,
+        var_ctx_len=7,
+        num_layers=2,
+        hidden_size=32,
+        heads=4,
+        head_dim=8,
+        ffn_hidden_size=64,
+        seed=962,
+    )
+    _attach_controlled_final_hook(dm)
+    mp = _ContractModelPatcher(dm)
+    nt = make_nested_av_latent(lt=lt, lh=lh, lw=lw, aud_len=8, seed=962, prefer_comfy=False)
+    pos_base = _make_cond(5, 32, seed=10, scale=1.0)
+    pos_var = _make_cond(7, 32, seed=20, scale=1.0)
+
+    sampler = lockstep.MAINodes_H3LockstepVariationBatchSampler()
+
+    # Baseline `smart_scout_feather` call count
+    dm.blocks[0].mlp.fc1.seen_row_counts.clear()
+    _, _, _, _, _, tel_base_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=3.0,
+        seam_mode="smart_scout_feather",
+        scout_margin_cells=1,
+    )
+    base_fc1_calls = len(dm.blocks[0].mlp.fc1.seen_row_counts)
+
+    # `differential_rewind_feather` on the SAME clean low-motion shot -> ZERO extra forward passes!
+    dm.blocks[0].mlp.fc1.seen_row_counts.clear()
+    _, _, _, _, _, tel_dr_s = sampler.sample_batch(
+        model=mp,
+        positive_base=pos_base,
+        latent_image={"samples": nt},
+        sigmas=sigmas,
+        seed=42,
+        fork_step=1,
+        halo_hops=1,
+        roi_mask=roi_mask,
+        positive_var_1=pos_var,
+        fork_schedule_mode="step_index",
+        roi_feather_cells=3.0,
+        seam_mode="differential_rewind_feather",
+        scout_margin_cells=1,
+        rewind_max_count=1,
+    )
+    dr_fc1_calls = len(dm.blocks[0].mlp.fc1.seen_row_counts)
+    tel_dr = json.loads(tel_dr_s)
+    tel_base = json.loads(tel_base_s)
+
+    assert tel_dr["rewind_check_step"] == 3
+    assert tel_dr["rewind_recommended"] is False
+    assert tel_dr["rewind_triggered"] is False
+    assert tel_dr["rewind_count"] == 0
+    assert tel_dr["rewind_rim_leak_cells"] == 0
+    assert tel_dr["seam_motion_diff_ratio"] == 0.0
+    assert tel_dr["rewind_replay_steps"] == 0
+    assert tel_dr["lockstep_steps"] == tel_base["lockstep_steps"] == 5
+    assert dr_fc1_calls == base_fc1_calls, f"Expected 0 extra forward passes: {dr_fc1_calls} != {base_fc1_calls}"
+    assert tel_dr["outside_bg_max_abs_err"] == 0.0
+    assert tel_dr["audio_max_abs_err"] == 0.0
+
+
+def test_agreement_aware_anti_ghosting_velocity_blend() -> None:
+    """Verify `_apply_variation_velocity_lock(..., anti_ghost_feather=True)`:
+    1) Where `v_var` and `v_base` AGREE (static snow) at `α = 0.5`, keeps exact `C¹` cosine `α = 0.5`;
+    2) Where `v_var` and `v_base` STRONGLY DISAGREE at `α = 0.5`, smoothly sharpens `α_eff` away from
+       50/50 double-exposure toward `1.0` (continuous, NOT a binary 1.0 cliff!);
+    3) Where `v_var` and `v_base` STRONGLY DISAGREE at `α = 0.10 < 0.15`, softly pulls `α_eff` toward `0.0`;
+    4) Everywhere `α == 0.0`, preserves bit-exact `0.000000` even under massive `Δv`."""
+    v_base = torch.zeros((1, 4, 2, 10, 10), dtype=torch.float32)
+    v_var = torch.zeros((1, 4, 2, 10, 10), dtype=torch.float32)
+    alpha = torch.zeros((1, 1, 2, 10, 10), dtype=torch.float32)
+
+    # Core (α = 1.0): Δv norm = 4.0 (each channel = 2.0 -> ||Δv||_2 = 4.0)
+    alpha[:, :, :, 3:7, 3:7] = 1.0
+    v_var[:, :, :, 3:7, 3:7] = 2.0
+
+    # Feather cell (3, 7) with α = 0.50 and AGREEING snow (||Δv||_2 = 0.4 <= 0.25 * 4.0)
+    alpha[:, :, :, 3, 7] = 0.50
+    v_var[:, :, :, 3, 7] = 0.2
+
+    # Feather cell (4, 7) with α = 0.50 and STRONGLY DISAGREEING stray limb (||Δv||_2 = 4.0)
+    alpha[:, :, :, 4, 7] = 0.50
+    v_var[:, :, :, 4, 7] = 2.0
+
+    # Feather cell (5, 7) with α = 0.10 (< 0.15) and STRONGLY DISAGREEING edge (||Δv||_2 = 4.0)
+    alpha[:, :, :, 5, 7] = 0.10
+    v_var[:, :, :, 5, 7] = 2.0
+
+    # Outer background (0, 0) with α = 0.0 and MASSIVE Δv = 20.0
+    alpha[:, :, :, 0, 0] = 0.0
+    v_var[:, :, :, 0, 0] = 10.0
+
+    v_plain, _ = lockstep._apply_variation_velocity_lock(v_base, v_var, alpha, anti_ghost_feather=False)
+    v_anti, _ = lockstep._apply_variation_velocity_lock(v_base, v_var, alpha, anti_ghost_feather=True)
+
+    # 1. Agreeing snow at α = 0.50 -> exact C1 cosine match (`v_anti == v_plain == 0.50 * 0.2 = 0.10`)
+    assert float((v_anti[:, :, :, 3, 7] - v_plain[:, :, :, 3, 7]).abs().max().item()) == 0.0
+    assert float(v_anti[0, 0, 0, 3, 7].item()) == pytest.approx(0.10, abs=1e-6)
+
+    # 2. Strongly disagreeing limb at α = 0.50 -> sharpened away from 0.50 toward 1.0, smoothly (no binary 1.0 cliff!)
+    eff_alpha_mid = float(v_anti[0, 0, 0, 4, 7].item()) / 2.0
+    assert 0.65 < eff_alpha_mid < 0.85, f"Expected smooth sharpening away from 0.5, got α_eff={eff_alpha_mid}"
+
+    # 3. Strongly disagreeing edge at α = 0.10 -> softly pulled toward 0.0 (no binary 0.0 cliff!)
+    eff_alpha_low = float(v_anti[0, 0, 0, 5, 7].item()) / 2.0
+    assert 0.005 < eff_alpha_low < 0.06, f"Expected soft pull toward 0.0, got α_eff={eff_alpha_low}"
+
+    # 4. Core α = 1.0 stays exact 1.0, outer background α = 0.0 stays bit-exact 0.000000!
+    assert float((v_anti[:, :, :, 3:7, 3:7] - v_var[:, :, :, 3:7, 3:7]).abs().max().item()) == 0.0
+    assert float((v_anti[:, :, :, 0, 0] - v_base[:, :, :, 0, 0]).abs().max().item()) == 0.0

@@ -63,13 +63,21 @@ SPARK_BLOCK_SIZE: int = 128
 SPARK_KEEP_FRAC: float = 0.25
 FORK_SCHEDULE_MODES: Tuple[str, ...] = ("step_index", "sigma_auto", "step_fraction")
 SAMPLER_STEP_MODES: Tuple[str, ...] = ("euler_flow_match", "heun_2nd_order", "lcm_ancestral")
-SEAM_MODES: Tuple[str, ...] = ("smart_scout_feather", "smooth_feather_only", "hard_box_legacy")
-DEFAULT_SEAM_MODE: str = "smart_scout_feather"
+SEAM_MODES: Tuple[str, ...] = (
+    "differential_rewind_feather",
+    "smart_scout_feather",
+    "smooth_feather_only",
+    "hard_box_legacy",
+)
+DEFAULT_SEAM_MODE: str = "differential_rewind_feather"
 DEFAULT_DENSE_FALLBACK_THRESHOLD: float = 0.78
 DEFAULT_ROI_FEATHER_CELLS: float = 4.0
 DEFAULT_SCOUT_SENSITIVITY: float = 0.45
 DEFAULT_SCOUT_MARGIN_CELLS: int = 1
-DEFAULT_MAX_ENVELOPE_FRACTION: float = 0.55
+DEFAULT_MAX_ENVELOPE_FRACTION: float = 0.62
+DEFAULT_REWIND_MAX_COUNT: int = 1
+REWIND_LEAK_CELLS_THRESHOLD: int = 4
+REWIND_ENERGY_RATIO_THRESHOLD: float = 0.08
 
 
 # =============================================================================
@@ -397,12 +405,463 @@ def _smooth_spatial_3x3_zero_preserving(field_thw: torch.Tensor) -> torch.Tensor
     return torch.where(field_thw <= 1e-6, field_thw, blurred)
 
 
+def _morph_open_3x3_preserving_roi(cand_raw: torch.Tensor, anchor_roi_thw: torch.Tensor) -> torch.Tensor:
+    """2D 3x3 spatial morphological opening snapping 1-cell noise tendrils while preserving `anchor_roi_thw`."""
+    h_lat, w_lat = int(cand_raw.shape[1]), int(cand_raw.shape[2])
+    if h_lat < 3 or w_lat < 3:
+        return cand_raw
+    cand_eroded = ~(
+        F.max_pool2d(
+            (~cand_raw).to(dtype=torch.float32).unsqueeze(1),
+            kernel_size=3,
+            stride=1,
+            padding=1,
+        ).squeeze(1) > 0.5
+    )
+    cand_opened = (
+        F.max_pool2d(
+            cand_eroded.to(dtype=torch.float32).unsqueeze(1),
+            kernel_size=3,
+            stride=1,
+            padding=1,
+        ).squeeze(1) > 0.5
+    )
+    return anchor_roi_thw | (cand_opened & cand_raw)
+
+
+def _geodesic_reconstruct_3d(anchor_thw: torch.Tensor, cand_thw: torch.Tensor) -> torch.Tensor:
+    """Exact 3D 26-connected geodesic reconstruction of `cand_thw` anchored strictly to `anchor_thw`."""
+    t_len, h_lat, w_lat = int(anchor_thw.shape[0]), int(anchor_thw.shape[1]), int(anchor_thw.shape[2])
+    reached = anchor_thw.clone()
+    if not bool((cand_thw & (~reached)).any().item()):
+        return reached
+    max_iters = t_len + h_lat + w_lat
+    for _ in range(max_iters):
+        dil_f = F.max_pool3d(
+            reached.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat),
+            kernel_size=3,
+            stride=1,
+            padding=1,
+        ).view(t_len, h_lat, w_lat) > 0.5
+        nxt = reached | (dil_f & cand_thw)
+        if bool(torch.equal(nxt, reached)):
+            break
+        reached = nxt
+    return reached
+
+
+def _compute_base_motion_field_and_mask_thw(
+    x0_hat_base_5d: torch.Tensor,
+    user_roi_5d: torch.Tensor,
+    *,
+    sensitivity: float = DEFAULT_SCOUT_SENSITIVITY,
+) -> Tuple[torch.Tensor, torch.Tensor, float]:
+    """Compute background-subtracted 3D base motion energy `[T, H, W]`, ROI-connected silhouette mask,
+    and reference energy scale from `x0_hat_base_5d` (`[B, C, T_lat, H_lat, W_lat]`)."""
+    device = x0_hat_base_5d.device
+    user_roi_thw = (
+        (user_roi_5d[0, 0] > 0.0) if int(user_roi_5d.ndim) == 5 else (user_roi_5d > 0.0)
+    ).to(device=device)
+    t_len, h_lat, w_lat = int(user_roi_thw.shape[0]), int(user_roi_thw.shape[1]), int(user_roi_thw.shape[2])
+    zeros_f = torch.zeros((t_len, h_lat, w_lat), device=device, dtype=torch.float32)
+    zeros_b = torch.zeros((t_len, h_lat, w_lat), device=device, dtype=torch.bool)
+    if t_len < 2 or h_lat == 0 or w_lat == 0 or not bool(user_roi_thw.any().item()):
+        return zeros_f, zeros_b, 1.0
+
+    x0_f = x0_hat_base_5d.detach().to(device=device, dtype=torch.float32)
+    if t_len >= 3:
+        ref_t = x0_f.median(dim=2, keepdim=True).values
+    else:
+        ref_t = x0_f.mean(dim=2, keepdim=True)
+    dev_med = (x0_f - ref_t).norm(dim=1).mean(dim=0)  # [T, H, W]
+
+    flux_diff = (x0_f[:, :, 1:] - x0_f[:, :, :-1]).norm(dim=1).mean(dim=0)  # [T-1, H, W]
+    flux_thw = torch.empty((t_len, h_lat, w_lat), device=device, dtype=torch.float32)
+    flux_thw[0] = flux_diff[0]
+    flux_thw[-1] = flux_diff[-1]
+    if t_len > 2:
+        flux_thw[1:-1] = 0.5 * (flux_diff[:-1] + flux_diff[1:])
+
+    motion_raw = dev_med + 0.25 * flux_thw
+    motion_smooth = _smooth_spatial_3x3_zero_preserving(motion_raw)
+
+    outside_user = ~user_roi_thw
+    if bool(outside_user.any().item()):
+        out_vals = motion_smooth[outside_user]
+        bg_floor = float(torch.quantile(out_vals, 0.50).item())
+        motion_excess = (motion_smooth - bg_floor).clamp(min=0.0)
+        bg_p75_excess = float(torch.quantile(motion_excess[outside_user], 0.75).item())
+    else:
+        motion_excess = motion_smooth.clamp(min=0.0)
+        bg_p75_excess = 0.0
+
+    max_excess = float(motion_excess.amax().item())
+    if max_excess <= 1e-5:
+        return motion_excess, zeros_b, 1.0
+
+    in_p90 = float(torch.quantile(motion_excess[user_roi_thw], 0.90).item())
+    ref_scale = max(in_p90, 0.35 * max_excess)
+    sens = max(0.0, min(1.0, float(sensitivity)))
+    rel_thr = 0.50 - 0.38 * sens  # sens=0.45 -> ~0.329
+    noise_gate = 4.0 * bg_p75_excess
+    thr = max(rel_thr * ref_scale, noise_gate, 1e-4)
+
+    hot_thw = motion_excess >= thr
+    if not bool(hot_thw.any().item()):
+        return motion_excess, zeros_b, max(ref_scale, 1e-5)
+
+    cand_raw = user_roi_thw | hot_thw
+    if bool((hot_thw & outside_user).any().item()):
+        cand_thw = _morph_open_3x3_preserving_roi(cand_raw, user_roi_thw)
+    else:
+        cand_thw = cand_raw
+    reached = _geodesic_reconstruct_3d(user_roi_thw, cand_thw)
+    m_base_motion_thw = reached & hot_thw
+    return motion_excess, m_base_motion_thw, max(ref_scale, 1e-5)
+
+
+def extract_base_motion_silhouette_thw(
+    x0_hat_base_5d: torch.Tensor,
+    user_roi_5d: torch.Tensor,
+    *,
+    sensitivity: float = DEFAULT_SCOUT_SENSITIVITY,
+) -> torch.Tensor:
+    """Base Moving-Foreground 3D Silhouette Extractor (`M_base_motion_thw`).
+
+    Extracts the exact 3D `(T_lat, H_lat, W_lat)` boolean footprint of every moving Base
+    foreground limb connected to `user_roi_5d` from `x0_hat_base_5d` (`x_base - sigma * v_base`):
+      1. Temporal deviation from the temporal median across `T_lat`: `||x0_hat - median_t(x0_hat)||_2`.
+      2. Frame-to-frame temporal flux `||x0_hat[t+1] - x0_hat[t]||_2` so fast late-frame limb
+         sweeps light up unmistakably.
+      3. Gentle 3x3 zero-preserving binomial smoothing + background-floor & noise-tail subtraction.
+      4. 3x3 spatial morphological opening (snapping 1-cell noise tendrils) + 3D 26-connected
+         geodesic reconstruction anchored strictly to `user_roi_5d` (rejects disconnected background
+         flickers while capturing every moving appendage connected to the subject!).
+    """
+    _, m_base_motion_thw, _ = _compute_base_motion_field_and_mask_thw(
+        x0_hat_base_5d, user_roi_5d, sensitivity=sensitivity
+    )
+    return m_base_motion_thw
+
+
+def _admit_wavefront_under_budget(
+    cur_mask: torch.Tensor,
+    cand_new: torch.Tensor,
+    score_thw: torch.Tensor,
+    *,
+    eff_feather: float,
+    disk_kernel: Optional[torch.Tensor],
+    core_cap_cells: int,
+    support_cap_cells: int,
+) -> Tuple[torch.Tensor, bool]:
+    """Admit as many highest-score cells from `cand_new` as fit inside `(core_cap_cells, support_cap_cells)`."""
+    t_len, h_lat, w_lat = int(cur_mask.shape[0]), int(cur_mask.shape[1]), int(cur_mask.shape[2])
+    n_new = int(cand_new.sum().item())
+    if n_new == 0:
+        return cur_mask, False
+    cur_cells = int(cur_mask.sum().item())
+    if (cur_cells + n_new) <= core_cap_cells:
+        proposed = cur_mask | cand_new
+        prop_supp = int(_feather_support_bool_thw(proposed, eff_feather, disk_kernel).sum().item())
+        if prop_supp <= support_cap_cells:
+            return proposed, False
+
+    cand_idx = torch.nonzero(cand_new.reshape(-1), as_tuple=False).reshape(-1)
+    cand_scores = score_thw.reshape(-1).index_select(0, cand_idx)
+    order = torch.argsort(cand_scores, descending=True)
+    sorted_idx = cand_idx.index_select(0, order)
+    hi = min(n_new, max(0, core_cap_cells - cur_cells))
+    if hi <= 0:
+        return cur_mask, True
+    lo = 0
+    best_mask = cur_mask
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        trial = cur_mask.clone().reshape(-1)
+        trial[sorted_idx[:mid]] = True
+        trial_3d = trial.reshape(t_len, h_lat, w_lat)
+        if int(_feather_support_bool_thw(trial_3d, eff_feather, disk_kernel).sum().item()) <= support_cap_cells:
+            lo = mid
+            best_mask = trial_3d
+        else:
+            hi = mid - 1
+    return best_mask, True
+
+
+def audit_differential_rim_leaks(
+    *,
+    user_roi_5d: torch.Tensor,
+    cur_core_5d: torch.Tensor,
+    cur_alpha_5d: torch.Tensor,
+    x0_hat_base_5d: torch.Tensor,
+    x0_hat_var_5d: torch.Tensor,
+    v_base_5d: torch.Tensor,
+    v_var_5d: torch.Tensor,
+    sensitivity: float = DEFAULT_SCOUT_SENSITIVITY,
+    leak_cells_threshold: int = REWIND_LEAK_CELLS_THRESHOLD,
+    energy_ratio_threshold: float = REWIND_ENERGY_RATIO_THRESHOLD,
+) -> Dict[str, Any]:
+    """Zero-extra-forward-pass Tier-2 Crystallized Differential & Base-Motion Rim Audit (`k = k_check`).
+
+    Inspects the rim violation zone (`α < 0.95`: feather band + 2-cell dilated outer border, plus
+    any ROI-connected moving Base limb extending anywhere outside `α >= 0.95`):
+      1. Extracts `M_base_motion_check` from full-frame `x0_hat_base_5d`.
+      2. Computes normalized crystallized variant differential `D_check` from `||x0_var - x0_base||_2`
+         and `||v_var - v_base||_2`.
+      3. Applies 3x3 opening + 3D 26-connected geodesic reconstruction anchored to `user_roi_5d`.
+      4. Measures `rewind_rim_leak_cells`, `seam_motion_diff_ratio`, and `rewind_recommended`.
+    """
+    device = cur_alpha_5d.device
+    user_roi_thw = (user_roi_5d[0, 0] > 0.0).to(device=device)
+    cur_core_thw = (cur_core_5d[0, 0] > 0.0).to(device=device)
+    alpha_thw = cur_alpha_5d[0, 0].to(device=device, dtype=torch.float32)
+    t_len, h_lat, w_lat = int(alpha_thw.shape[0]), int(alpha_thw.shape[1]), int(alpha_thw.shape[2])
+
+    core_thw = (alpha_thw >= 0.95) | cur_core_thw
+    active_supp_thw = alpha_thw > 0.0
+    if h_lat >= 3 and w_lat >= 3 and bool(active_supp_thw.any().item()):
+        outer_border_2 = (
+            F.max_pool2d(active_supp_thw.to(dtype=torch.float32).unsqueeze(1), kernel_size=5, stride=1, padding=2).squeeze(1) > 0.5
+        ) & (~active_supp_thw)
+    else:
+        outer_border_2 = torch.zeros_like(active_supp_thw)
+    feather_band_thw = active_supp_thw & (~core_thw)
+    rim_zone_thw = feather_band_thw | outer_border_2
+
+    if not bool(core_thw.any().item()) or not bool((~core_thw).any().item()):
+        zeros_b = torch.zeros((t_len, h_lat, w_lat), device=device, dtype=torch.bool)
+        zeros_f = torch.zeros((t_len, h_lat, w_lat), device=device, dtype=torch.float32)
+        return {
+            "base_motion_mask_thw": zeros_b,
+            "hot_d_check_thw": zeros_b,
+            "connected_hot_thw": zeros_b,
+            "leak_mask_thw": zeros_b,
+            "combined_score_thw": zeros_f,
+            "rim_leak_cells": 0,
+            "seam_motion_diff_ratio": 0.0,
+            "rewind_recommended": False,
+        }
+
+    # 1. Full-frame crystallized Base moving-foreground silhouette
+    mot_excess, m_base_motion_thw, mot_ref = _compute_base_motion_field_and_mask_thw(
+        x0_hat_base_5d, user_roi_5d, sensitivity=sensitivity
+    )
+    mot_norm = torch.where(
+        m_base_motion_thw,
+        (mot_excess / max(mot_ref, 1e-5)).clamp(0.0, 4.0),
+        torch.zeros_like(mot_excess),
+    )
+
+    # 2. Crystallized variant differential D_check = normalized ||x0_var - x0_base||_2 + ||v_var - v_base||_2
+    x0_b = x0_hat_base_5d.detach().to(device=device, dtype=torch.float32)
+    x0_v = x0_hat_var_5d.detach().to(device=device, dtype=torch.float32)
+    v_b = v_base_5d.detach().to(device=device, dtype=torch.float32)
+    v_v = v_var_5d.detach().to(device=device, dtype=torch.float32)
+
+    dx0_s = _smooth_spatial_3x3_zero_preserving((x0_v - x0_b).norm(dim=1).mean(dim=0))
+    dv_s = _smooth_spatial_3x3_zero_preserving((v_v - v_b).norm(dim=1).mean(dim=0))
+
+    p90_dx0 = float(torch.quantile(dx0_s[core_thw], 0.90).item())
+    p90_dv = float(torch.quantile(dv_s[core_thw], 0.90).item())
+    d_norm_parts: List[torch.Tensor] = []
+    if p90_dx0 > 1e-5:
+        d_norm_parts.append((dx0_s / p90_dx0).clamp(0.0, 4.0))
+    if p90_dv > 1e-5:
+        d_norm_parts.append((dv_s / p90_dv).clamp(0.0, 4.0))
+    if d_norm_parts:
+        d_check_norm = sum(d_norm_parts) / float(len(d_norm_parts))
+    else:
+        # Handle edge case where core diff is near 0 but an outside limb emerged cleanly
+        dx0_max = float(dx0_s.amax().item())
+        dv_max = float(dv_s.amax().item())
+        if max(dx0_max, dv_max) > 1e-4:
+            d_check_norm = torch.maximum(
+                dx0_s / max(dx0_max, 1e-5),
+                dv_s / max(dv_max, 1e-5),
+            )
+        else:
+            d_check_norm = torch.zeros((t_len, h_lat, w_lat), device=device, dtype=torch.float32)
+
+    sens = max(0.0, min(1.0, float(sensitivity)))
+    d_thr = 0.55 - 0.35 * sens  # sens=0.45 -> ~0.3925 of core p90 differential
+    hot_d_check_thw = (d_check_norm >= d_thr) & (active_supp_thw | outer_border_2)
+
+    # 3. 3x3 spatial opening + 3D 26-connected geodesic reconstruction anchored to user_roi_thw
+    combined_hot = m_base_motion_thw | hot_d_check_thw
+    cand_raw = core_thw | combined_hot
+    cand_opened = (
+        _morph_open_3x3_preserving_roi(cand_raw, core_thw)
+        if bool((combined_hot & (~core_thw)).any().item())
+        else cand_raw
+    )
+    reached = _geodesic_reconstruct_3d(user_roi_thw, cand_opened)
+    connected_hot_thw = reached & combined_hot
+    leak_mask_thw = connected_hot_thw & (~core_thw)
+
+    # 4. Rim leak cell count & crystallized rim-band vs core energy ratio
+    rim_leak_cells = int(leak_mask_thw.sum().item())
+    e_comb = torch.maximum(mot_norm, d_check_norm)
+    core_energy_sum = float(e_comb[core_thw].sum().item())
+    core_denom = max(core_energy_sum, 0.25 * float(core_thw.sum().item()), 1e-6)
+    rim_leak_energy = float(e_comb[leak_mask_thw].sum().item()) if rim_leak_cells > 0 else 0.0
+    seam_ratio = rim_leak_energy / core_denom
+
+    rewind_rec = (rim_leak_cells >= int(leak_cells_threshold)) or (
+        rim_leak_cells >= 2 and seam_ratio >= float(energy_ratio_threshold)
+    )
+    return {
+        "base_motion_mask_thw": m_base_motion_thw,
+        "hot_d_check_thw": hot_d_check_thw,
+        "connected_hot_thw": connected_hot_thw,
+        "leak_mask_thw": leak_mask_thw,
+        "combined_score_thw": e_comb,
+        "rim_leak_cells": rim_leak_cells,
+        "seam_motion_diff_ratio": round(float(seam_ratio), 6),
+        "rewind_recommended": bool(rewind_rec),
+    }
+
+
+def build_rewound_seam_free_alpha_5d(
+    *,
+    cur_core_5d: torch.Tensor,
+    leak_mask_thw: torch.Tensor,
+    score_thw: torch.Tensor,
+    margin_cells: int = DEFAULT_SCOUT_MARGIN_CELLS,
+    harmonization_margin_cells: int = 2,
+    feather_cells: float = DEFAULT_ROI_FEATHER_CELLS,
+    max_envelope_fraction: float = DEFAULT_MAX_ENVELOPE_FRACTION,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Build the expanded union core + smooth `C¹` raised-cosine EDT alpha for a clean `x_fork` rewind.
+
+    Guarantees:
+      - `M_core_new >= M_core_old` (strictly monotonic; never shrinks existing core).
+      - Admits `leak_mask_thw` + temporal continuity + `(margin_cells + harmonization_margin_cells)`
+        static harmonization margin strictly capped under `max_envelope_fraction`.
+      - Computes exact `C¹` raised-cosine EDT feather strictly OUTSIDE `M_core_new` (on static background!).
+    """
+    device = cur_core_5d.device
+    cur_core_thw = (cur_core_5d[0, 0] > 0.0).to(device=device)
+    t_len, h_lat, w_lat = int(cur_core_thw.shape[0]), int(cur_core_thw.shape[1]), int(cur_core_thw.shape[2])
+    total_cells = max(1, t_len * h_lat * w_lat)
+    eff_feather = max(0.0, float(feather_cells))
+    eff_margin = max(0, int(margin_cells)) + max(0, int(harmonization_margin_cells))
+    cap_frac = max(0.0, min(1.0, float(max_envelope_fraction)))
+
+    disk_kernel = _make_euclidean_disk_kernel(eff_feather, device)
+    cur_supp = _feather_support_bool_thw(cur_core_thw, eff_feather, disk_kernel)
+    support_cap_cells = max(int(cur_supp.sum().item()), int(math.floor(cap_frac * float(total_cells))))
+    core_cap_cells = max(int(cur_core_thw.sum().item()), int(math.floor(cap_frac * float(total_cells))))
+
+    reached = cur_core_thw.clone()
+    cap_hit = False
+
+    # 1. Geodesic wavefront admission of leak cells under support budget
+    target_union = cur_core_thw | leak_mask_thw.to(device=device)
+    if bool((target_union & (~reached)).any().item()):
+        max_iters = t_len + h_lat + w_lat
+        for _ in range(max_iters):
+            dil_f = F.max_pool3d(
+                reached.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat),
+                kernel_size=3,
+                stride=1,
+                padding=1,
+            ).view(t_len, h_lat, w_lat) > 0.5
+            wave = dil_f & target_union & (~reached)
+            if not bool(wave.any().item()):
+                # Include any remaining connected leak cells directly if reached via user_roi
+                rem = target_union & (~reached)
+                if not bool(rem.any().item()):
+                    break
+                wave = rem
+            reached, hit = _admit_wavefront_under_budget(
+                reached,
+                wave,
+                score_thw,
+                eff_feather=eff_feather,
+                disk_kernel=disk_kernel,
+                core_cap_cells=core_cap_cells,
+                support_cap_cells=support_cap_cells,
+            )
+            if hit:
+                cap_hit = True
+                break
+
+    newly_admitted = reached & (~cur_core_thw)
+
+    # 2. Temporal continuity (1D temporal closing + ±1 frame union on newly admitted cells)
+    if t_len >= 2 and not cap_hit and bool(newly_admitted.any().item()):
+        r_f = reached.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat)
+        t_dil = F.max_pool3d(r_f, kernel_size=(3, 1, 1), stride=1, padding=(1, 0, 0)) > 0.5
+        t_closed = (
+            ~(F.max_pool3d((~t_dil).to(dtype=torch.float32), kernel_size=(3, 1, 1), stride=1, padding=(1, 0, 0)) > 0.5)
+        ).view(t_len, h_lat, w_lat)
+        n_dil = F.max_pool3d(
+            newly_admitted.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat),
+            kernel_size=(3, 1, 1),
+            stride=1,
+            padding=(1, 0, 0),
+        ).view(t_len, h_lat, w_lat) > 0.5
+        temp_add = (t_closed | n_dil) & (~reached)
+        if bool(temp_add.any().item()):
+            reached, hit = _admit_wavefront_under_budget(
+                reached,
+                temp_add,
+                score_thw,
+                eff_feather=eff_feather,
+                disk_kernel=disk_kernel,
+                core_cap_cells=core_cap_cells,
+                support_cap_cells=support_cap_cells,
+            )
+            if hit:
+                cap_hit = True
+
+    # 3. Static harmonization margin (`scout_margin_cells + 2` hops around newly expanded leak zone)
+    if eff_margin > 0 and not cap_hit and bool((reached & (~cur_core_thw)).any().item()):
+        frontier = reached & (~cur_core_thw)
+        for _ in range(eff_margin):
+            f_2d = frontier.to(dtype=torch.float32).unsqueeze(1)
+            m_dil = F.max_pool2d(f_2d, kernel_size=3, stride=1, padding=1).squeeze(1) > 0.5
+            active_t = frontier.any(dim=(1, 2)).view(t_len, 1, 1)
+            m_add = m_dil & active_t & (~reached)
+            if not bool(m_add.any().item()):
+                break
+            proposed = reached | m_add
+            if (
+                int(proposed.sum().item()) <= core_cap_cells
+                and int(_feather_support_bool_thw(proposed, eff_feather, disk_kernel).sum().item()) <= support_cap_cells
+            ):
+                reached = proposed
+                frontier = frontier | m_add
+            else:
+                reached, hit = _admit_wavefront_under_budget(
+                    reached,
+                    m_add,
+                    score_thw,
+                    eff_feather=eff_feather,
+                    disk_kernel=disk_kernel,
+                    core_cap_cells=core_cap_cells,
+                    support_cap_cells=support_cap_cells,
+                )
+                break
+
+    core_new_5d = reached.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat).contiguous()
+    alpha_new_5d = compute_feathered_roi_mask_5d(core_new_5d, eff_feather)
+    added_cells = int((reached & (~cur_core_thw)).sum().item())
+    return core_new_5d, alpha_new_5d, {
+        "rewind_added_cells": added_cells,
+        "core_fraction": round(float((core_new_5d > 0.0).float().mean().item()), 6),
+        "active_support_fraction": round(float((alpha_new_5d > 0.0).float().mean().item()), 6),
+        "max_alpha_grad": compute_alpha_max_grad(alpha_new_5d),
+    }
+
+
 def build_scouted_seam_free_alpha_5d(
     user_roi_5d: torch.Tensor,
     dv_fork_5d: torch.Tensor,
     *,
     v_base_5d: Optional[torch.Tensor] = None,
     x0_hat_base_5d: Optional[torch.Tensor] = None,
+    base_motion_mask_thw: Optional[torch.Tensor] = None,
     scout_sensitivity: float = DEFAULT_SCOUT_SENSITIVITY,
     margin_cells: int = DEFAULT_SCOUT_MARGIN_CELLS,
     feather_cells: float = DEFAULT_ROI_FEATHER_CELLS,
@@ -490,47 +949,27 @@ def build_scouted_seam_free_alpha_5d(
             score_thw = dv_excess + (0.25 * ref_scale) * fg_norm * (dv_excess >= 0.40 * thr).to(dtype=torch.float32)
 
     hot_thw = (score_thw >= thr) if max_excess > 1e-5 else torch.zeros_like(user_roi_thw)
+    if base_motion_mask_thw is not None:
+        bm_thw = base_motion_mask_thw.to(device=device, dtype=torch.bool)
+        if bool(bm_thw.any().item()):
+            hot_thw = hot_thw | bm_thw
+            boost_val = max(float(ref_scale), float(thr), 1.0)
+            score_thw = torch.where(bm_thw, torch.maximum(score_thw, torch.full_like(score_thw, boost_val)), score_thw)
     hot_outside = hot_thw & outside_user
     cand_raw = user_roi_thw | hot_thw
     if h_lat >= 3 and w_lat >= 3 and bool(hot_outside.any().item()):
         # Gentle 2D spatial 3x3 morphological opening (erode-1 then dilate-1) snaps 1-cell
         # hairline noise bridges before 3D geodesic reconstruction so distant background specks
         # cannot bridge into the subject component while solid appendages pass through intact.
-        cand_eroded = ~(
-            F.max_pool2d(
-                (~cand_raw).to(dtype=torch.float32).unsqueeze(1),
-                kernel_size=3,
-                stride=1,
-                padding=1,
-            ).squeeze(1) > 0.5
-        )
-        cand_opened = (
-            F.max_pool2d(
-                cand_eroded.to(dtype=torch.float32).unsqueeze(1),
-                kernel_size=3,
-                stride=1,
-                padding=1,
-            ).squeeze(1) > 0.5
-        )
-        cand_thw = user_roi_thw | (cand_opened & cand_raw)
+        cand_thw = _morph_open_3x3_preserving_roi(cand_raw, user_roi_thw)
+        if base_motion_mask_thw is not None:
+            # base_motion_mask_thw is ALREADY morphologically opened & 3D ROI-connected!
+            cand_thw = cand_thw | base_motion_mask_thw.to(device=device, dtype=torch.bool)
     else:
         cand_thw = cand_raw
 
     # 4. Exact 3D topological connectivity anchored strictly to user_roi_thw (separates connected vs disconnected!)
-    full_reached = user_roi_thw.clone()
-    if bool(hot_outside.any().item()):
-        max_iters = t_len + h_lat + w_lat
-        for _ in range(max_iters):
-            dil_f = F.max_pool3d(
-                full_reached.to(dtype=torch.float32).view(1, 1, t_len, h_lat, w_lat),
-                kernel_size=3,
-                stride=1,
-                padding=1,
-            ).view(t_len, h_lat, w_lat) > 0.5
-            nxt = full_reached | (dil_f & cand_thw)
-            if bool(torch.equal(nxt, full_reached)):
-                break
-            full_reached = nxt
+    full_reached = _geodesic_reconstruct_3d(user_roi_thw, cand_thw) if bool(hot_outside.any().item()) else user_roi_thw.clone()
 
     scout_rejected_disconnected = hot_outside & (~full_reached)
     rejected_disconnected_cells = int(scout_rejected_disconnected.sum().item())
@@ -1741,6 +2180,54 @@ def _eval_base_single_step(
     )
 
 
+def _compute_agreement_aware_alpha(
+    m_f: torch.Tensor,
+    delta_f: torch.Tensor,
+) -> torch.Tensor:
+    """Agreement-Aware Anti-Ghosting Feather Modulation inside `0 < α < 1`.
+
+    - Where `v_var` and `v_base` agree (`||Δv||_2 <= 0.25 * core_ref`, static background snow):
+      keeps the exact silky `C¹` raised-cosine `α_eff == α`.
+    - Where `v_var` and `v_base` strongly disagree inside the feather band (stray moving limb edge):
+      smoothly sharpens `α_eff` away from 50/50 double-exposure via a `C¹`-continuous curve
+      centered at `c = 0.25` (pushing `α >= 0.35` smoothly toward `1.0` and pulling `α < 0.15`
+      softly toward `0.0` — never a binary cliff!).
+    - Preserves exact `0.000000` everywhere `α == 0.0` and exact `1.0` everywhere `α >= 1.0`.
+    """
+    feather_mask = (m_f > 0.0) & (m_f < 1.0)
+    if not bool(feather_mask.any().item()):
+        return m_f
+    d_vel = delta_f.norm(dim=1, keepdim=True)  # [B, 1, T, H, W]
+    if int(d_vel.shape[0]) > 1:
+        d_vel = d_vel.mean(dim=0, keepdim=True)
+    core_mask = m_f >= 0.95
+    if not bool(core_mask.any().item()):
+        return m_f
+    core_vals = d_vel[core_mask]
+    core_med = float(torch.median(core_vals).item())
+    core_mean = float(core_vals.mean().item())
+    core_ref = max(core_med, 0.25 * core_mean)
+    if core_ref <= 1e-6:
+        return m_f
+
+    rel_d = d_vel / core_ref
+    # Smoothstep disagreement weight: 0.0 when rel_d <= 0.25 (agreeing snow), 1.0 when rel_d >= 1.0
+    u_dis = ((rel_d - 0.25) / 0.75).clamp(0.0, 1.0)
+    w_dis = u_dis * u_dis * (3.0 - 2.0 * u_dis)
+
+    # C1-continuous anti-ghosting curve S(α) anchored at c = 0.25, p = 2.5 (S'(0)=0, S'(c-)=S'(c+)=2.5, S'(1)=0)
+    c = 0.25
+    a_clamped = m_f.clamp(0.0, 1.0)
+    t_lo = (a_clamped / c).clamp(0.0, 1.0)
+    s_lo = c * torch.pow(t_lo, 2.5)
+    t_hi = ((1.0 - a_clamped) / (1.0 - c)).clamp(0.0, 1.0)
+    s_hi = 1.0 - (1.0 - c) * torch.pow(t_hi, 2.5)
+    s_alpha = torch.where(a_clamped <= c, s_lo, s_hi)
+
+    a_eff = a_clamped + w_dis * (s_alpha - a_clamped)
+    return torch.where(m_f == 0.0, torch.zeros_like(m_f), torch.where(m_f >= 1.0, m_f, a_eff))
+
+
 def _apply_variation_velocity_lock(
     v_base: Any,
     v_var: Any,
@@ -1748,21 +2235,29 @@ def _apply_variation_velocity_lock(
     *,
     strength: float = 1.0,
     lock_audio_to_base: bool = True,
+    anti_ghost_feather: bool = False,
 ) -> Tuple[Any, torch.Tensor]:
     """Apply ODE-smooth `C¹` velocity blending `v_blend = α * v_var + (1 - α) * v_base` on video
-    (bit-exact `v_base` where `α == 0.0`) and optional bit-exact `0.0` 4D stereo audio lock."""
+    (bit-exact `v_base` where `α == 0.0`) and optional bit-exact `0.0` 4D stereo audio lock.
+
+    When `anti_ghost_feather=True` (`seam_mode == 'differential_rewind_feather'`), applies
+    agreement-aware anti-ghosting modulation inside `0 < α < 1` so agreeing background snow keeps
+    exact `C¹` cosine `α` while strongly disagreeing stray limb edges commit cleanly away from 0.5.
+    """
     vb_vid, vb_aud, _ = _split_av_parts(v_base)
     vv_vid, vv_aud, _ = _split_av_parts(v_var)
     m_f = roi_mask_5d.to(device=vb_vid.device, dtype=torch.float32)
     vb_f = vb_vid.to(dtype=torch.float32)
     vv_f = vv_vid.to(dtype=torch.float32)
-    delta_vid = (vv_f - vb_f).to(dtype=vb_vid.dtype)
+    delta_f = vv_f - vb_f
+    delta_vid = delta_f.to(dtype=vb_vid.dtype)
+    m_eff = _compute_agreement_aware_alpha(m_f, delta_f) if anti_ghost_feather else m_f
     st = float(strength)
     if st == 1.0:
-        blend = (m_f * vv_f + (1.0 - m_f) * vb_f).to(dtype=vb_vid.dtype)
+        blend = (m_eff * vv_f + (1.0 - m_eff) * vb_f).to(dtype=vb_vid.dtype)
         v_eff_vid = torch.where(m_f == 0.0, vb_vid, torch.where(m_f >= 1.0, vv_vid, blend))
     else:
-        blend = (vb_f + (st * m_f) * (vv_f - vb_f)).to(dtype=vb_vid.dtype)
+        blend = (vb_f + (st * m_eff) * delta_f).to(dtype=vb_vid.dtype)
         v_eff_vid = torch.where(m_f == 0.0, vb_vid, blend)
     if vb_aud is not None:
         v_eff_aud = vb_aud.clone() if lock_audio_to_base else vv_aud
@@ -1914,10 +2409,11 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 "elastic_auto_grow": ("BOOLEAN", {"default": False, "tooltip": "[Deprecated compatibility alias] Mid-trajectory reactive growth is removed; setting True cleanly routes to seam_mode='smart_scout_feather' (pre-divergence step-fork_step scout sealed before fork_step+1)."}),
                 "elastic_max_active_frac": ("FLOAT", {"default": 0.45, "min": 0.15, "max": 0.80, "step": 0.05, "tooltip": "[Deprecated compatibility alias] Legacy active-fraction cap honored when elastic_auto_grow=True; prefer max_envelope_fraction."}),
                 "elastic_edge_threshold": ("FLOAT", {"default": 0.30, "min": 0.05, "max": 0.90, "step": 0.05, "tooltip": "[Deprecated compatibility alias] Retained for saved-workflow widget order stability; prefer scout_sensitivity."}),
-                "seam_mode": (list(SEAM_MODES), {"default": DEFAULT_SEAM_MODE, "tooltip": "Seam-free lockstep solver: smart_scout_feather (default: 1-step pre-divergence velocity scout at fork_step + 3D ROI-connected geodesic envelope + C1 raised-cosine EDT velocity blend, sealed before fork_step+1), smooth_feather_only (user ROI + C1 EDT velocity blend, no scout), or hard_box_legacy (exact legacy binary ROI ablation)."}),
-                "scout_sensitivity": ("FLOAT", {"default": DEFAULT_SCOUT_SENSITIVITY, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Sensitivity of step-fork_step Δv scout in smart_scout_feather (higher captures subtler protruding limbs/hats/aura; disconnected far-field background shifts are always rejected by 3D ROI-connected geodesic filtering)."}),
+                "seam_mode": (list(SEAM_MODES), {"default": DEFAULT_SEAM_MODE, "tooltip": "Seam-free lockstep solver: differential_rewind_feather (default: Tier-1 fork scout + base moving-foreground 3D silhouette + Tier-2 k_check crystallized differential rim audit & clean x_fork rewind + agreement-aware anti-ghosting C1 EDT velocity blend), smart_scout_feather (fast 1-step fork scout + C1 EDT velocity blend, no rewind), smooth_feather_only (user ROI + C1 EDT velocity blend), or hard_box_legacy (exact legacy binary ROI ablation)."}),
+                "scout_sensitivity": ("FLOAT", {"default": DEFAULT_SCOUT_SENSITIVITY, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Sensitivity of step-fork_step Δv scout & base-motion silhouette (higher captures subtler protruding limbs/hats/aura; disconnected far-field background shifts are always rejected by 3D ROI-connected geodesic filtering)."}),
                 "scout_margin_cells": ("INT", {"default": DEFAULT_SCOUT_MARGIN_CELLS, "min": 0, "max": 8, "tooltip": "Spatial safety margin (latent cells) added around the ROI-connected scouted core before applying the C1 raised-cosine EDT feather."}),
-                "max_envelope_fraction": ("FLOAT", {"default": DEFAULT_MAX_ENVELOPE_FRACTION, "min": 0.15, "max": 0.95, "step": 0.05, "tooltip": "Safety cap on total 3D active support fraction (core + feather) in smart_scout_feather so scout expansion never silently degrades into full-frame dense batching."}),
+                "max_envelope_fraction": ("FLOAT", {"default": DEFAULT_MAX_ENVELOPE_FRACTION, "min": 0.15, "max": 0.95, "step": 0.01, "tooltip": "Safety cap on total 3D active support fraction (core + feather) in differential_rewind_feather / smart_scout_feather so expansion never silently degrades into full-frame dense batching (default 0.62, staying well under dense_fallback_threshold=0.78)."}),
+                "rewind_max_count": ("INT", {"default": DEFAULT_REWIND_MAX_COUNT, "min": 0, "max": 2, "step": 1, "tooltip": "Maximum clean x_fork rewind replays in seam_mode='differential_rewind_feather' (default 1: audits crystallized base motion & variant differential at k_check with zero extra pass and rewinds cleanly to x_fork if a moving limb/appendage leaks into α < 0.95; 0 = measure-only fast mode with full telemetry & rewind_recommended flag)."}),
             },
         }
 
@@ -1963,6 +2459,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
         scout_sensitivity: float = DEFAULT_SCOUT_SENSITIVITY,
         scout_margin_cells: int = DEFAULT_SCOUT_MARGIN_CELLS,
         max_envelope_fraction: float = DEFAULT_MAX_ENVELOPE_FRACTION,
+        rewind_max_count: int = DEFAULT_REWIND_MAX_COUNT,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], str]:
         t_start = time.perf_counter()
 
@@ -2039,6 +2536,9 @@ class MAINodes_H3LockstepVariationBatchSampler:
         eff_scout_sensitivity = max(0.0, min(1.0, float(scout_sensitivity)))
         eff_scout_margin = max(0, int(scout_margin_cells))
         eff_feather_cells = 0.0 if eff_seam_mode == "hard_box_legacy" else max(0.0, float(roi_feather_cells))
+        eff_rewind_max_count = max(0, min(2, int(rewind_max_count)))
+        is_diff_rewind_mode = (eff_seam_mode == "differential_rewind_feather")
+        is_scout_mode = eff_seam_mode in ("differential_rewind_feather", "smart_scout_feather")
 
         noise_cpu = _generate_deterministic_noise(raw_samples, seed=int(seed))
         sigmas_f32 = sigmas.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
@@ -2122,6 +2622,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
 
         mean_roi_frac = (sum(roi_fracs) / len(roi_fracs)) if roi_fracs else 0.0
         max_halo_frac = max(halo_fracs) if halo_fracs else 0.0
+        user_roi_masks_5d: List[torch.Tensor] = [m.clone() for m in roi_core_masks_5d]
         initial_core_frac = (
             sum(float((m > 0.0).float().mean().item()) for m in roi_core_masks_5d) / len(roi_core_masks_5d)
             if roi_core_masks_5d
@@ -2130,15 +2631,37 @@ class MAINodes_H3LockstepVariationBatchSampler:
         scout_added_cells_total = 0
         scout_rejected_disconnected_total = 0
         scout_cap_trimmed_total = 0
+        base_motion_cells_k_fork = 0
         scout_step_ran = False
-        mask_sealed = (eff_seam_mode != "smart_scout_feather")
+        mask_sealed = not is_scout_mode
         mask_sealed_at_step: Optional[int] = (eff_fork if (n_vars > 0 and mask_sealed) else None)
         late_step_mask_mutations = 0
         full_scout_vid_idx: Optional[torch.Tensor] = (
             torch.arange(n_vid_patch, device=load_device, dtype=torch.long)
-            if (eff_seam_mode == "smart_scout_feather" and n_vars > 0)
+            if (is_scout_mode and n_vars > 0)
             else None
         )
+
+        # Tier-2 Crystallized Differential Audit checkpoint `k_check`
+        rewind_check_step: Optional[int] = None
+        audit_step_idx: Optional[int] = None
+        if is_diff_rewind_mode and n_vars > 0 and (total_steps - eff_fork) >= 3:
+            k_cand = min(total_steps - 2, eff_fork + 2)
+            if k_cand <= (eff_fork + 1):
+                k_cand = min(total_steps - 1, eff_fork + 2)
+            if (eff_fork + 1) < k_cand < total_steps:
+                rewind_check_step = int(k_cand)
+                audit_step_idx = int(k_cand - 1)
+
+        rewind_triggered = False
+        rewind_recommended = False
+        rewind_count = 0
+        rewind_rim_leak_cells = 0
+        rewind_added_cells_total = 0
+        rewind_replay_steps = 0
+        seam_motion_diff_ratio = 0.0
+        audit_passes_run = 0
+        x_fork_base: Optional[Any] = None
 
         # Extract & preprocess text embeddings ONCE for Base + K variations (+ optional negative)
         audio_t = int(aud0_cpu.shape[-1]) if has_audio else 0
@@ -2193,7 +2716,8 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 assert d_cached is not None
                 m_f = roi_masks_5d[vi].to(device=vb_vid.device, dtype=torch.float32)
                 d_f = d_cached.to(device=vb_vid.device, dtype=torch.float32)
-                blend = (vb_f + (float(var_specs[vi]["strength"]) * m_f) * d_f).to(dtype=vb_vid.dtype)
+                m_eff = _compute_agreement_aware_alpha(m_f, d_f) if is_diff_rewind_mode else m_f
+                blend = (vb_f + (float(var_specs[vi]["strength"]) * m_eff) * d_f).to(dtype=vb_vid.dtype)
                 v_eff_vid = torch.where(m_f == 0.0, vb_vid, blend)
                 if vb_aud is not None and _is_nested_container(v_b):
                     out_v.append(_rebuild_nested(v_b, [v_eff_vid, vb_aud.clone()]))
@@ -2203,13 +2727,15 @@ class MAINodes_H3LockstepVariationBatchSampler:
                     out_v.append(v_eff_vid)
             return out_v
 
-        for step in range(total_steps):
+        step = 0
+        while step < total_steps:
             sigma_hat = sigmas_f32[step]
             sigma_next = sigmas_f32[step + 1]
             dt = sigma_next - sigma_hat
             sigma_val = float(sigma_hat.item())
             sigma_next_val = float(sigma_next.item())
             if sigma_val <= 0.0:
+                step += 1
                 continue
 
             if n_vars == 0 or step < eff_fork:
@@ -2240,23 +2766,37 @@ class MAINodes_H3LockstepVariationBatchSampler:
                 else:
                     x_base = _euler_step_latent(x_base, x0_base, sigma_hat, dt)
                 prefork_steps += 1
+                step += 1
                 continue
 
             if not x_vars:
-                # Fork all K variations cleanly from x_base at `eff_fork`
+                # Fork all K variations cleanly from x_base at `eff_fork` (snapshot `x_fork_base` for clean rewind!)
+                if is_diff_rewind_mode and x_fork_base is None:
+                    x_fork_base = _clone_latent_safe(x_base)
                 x_vars = [_clone_latent_safe(x_base) for _ in range(n_vars)]
+
+            need_audit_this_step = (
+                is_diff_rewind_mode
+                and (audit_step_idx is not None)
+                and (step == audit_step_idx)
+                and (
+                    (audit_passes_run == 0)
+                    or (rewind_count < eff_rewind_max_count and audit_passes_run == rewind_count)
+                )
+            )
 
             should_compute_lockstep = (
                 eff_stride <= 1
                 or step == eff_fork
                 or step == (total_steps - 1)
+                or need_audit_this_step
                 or (((step - eff_fork) % eff_stride) == 0)
                 or any(d is None for d in last_delta_vids)
             )
 
             if should_compute_lockstep:
                 run_scout_now = (
-                    eff_seam_mode == "smart_scout_feather"
+                    is_scout_mode
                     and (not mask_sealed)
                     and step == eff_fork
                     and full_scout_vid_idx is not None
@@ -2283,18 +2823,27 @@ class MAINodes_H3LockstepVariationBatchSampler:
                     v_base = _cfg_combine_latent(v_neg, v_base, float(cfg))
                     v_vars_raw = [_cfg_combine_latent(v_neg, vv, float(cfg)) for vv in v_vars_raw]
 
-                # First-Principles Step-`fork_step` Pre-Divergence Velocity Scout + Seal α BEFORE step `fork_step+1`!
+                # Tier-1 Pre-Divergence Step-`fork_step` Velocity Scout (+ Base Moving-Foreground 3D Silhouette!)
                 if run_scout_now:
                     vb_vid_scout, _, _ = _split_av_parts(v_base)
                     x0_base_scout_vid, _, _ = _split_av_parts(_velocity_to_denoised(x_base, v_base, sigma_val))
                     for vi in range(n_vars):
                         vv_vid_scout, _, _ = _split_av_parts(v_vars_raw[vi])
                         dv_fork_vi = vv_vid_scout.to(dtype=torch.float32) - vb_vid_scout.to(dtype=torch.float32)
+                        bm_mask_vi: Optional[torch.Tensor] = None
+                        if is_diff_rewind_mode:
+                            bm_mask_vi = extract_base_motion_silhouette_thw(
+                                x0_base_scout_vid,
+                                user_roi_masks_5d[vi],
+                                sensitivity=eff_scout_sensitivity,
+                            )
+                            base_motion_cells_k_fork += int(bm_mask_vi.sum().item())
                         sealed_core, sealed_alpha, s_info = build_scouted_seam_free_alpha_5d(
                             roi_core_masks_5d[vi],
                             dv_fork_vi,
                             v_base_5d=vb_vid_scout,
                             x0_hat_base_5d=x0_base_scout_vid,
+                            base_motion_mask_thw=bm_mask_vi,
                             scout_sensitivity=eff_scout_sensitivity,
                             margin_cells=eff_scout_margin,
                             feather_cells=eff_feather_cells,
@@ -2323,6 +2872,99 @@ class MAINodes_H3LockstepVariationBatchSampler:
                     mask_sealed = True
                     mask_sealed_at_step = int(step)
 
+                lockstep_steps += 1
+
+                # Tier-2 Crystallized Differential Rim Audit at `step == k_check - 1` (ZERO extra forward pass!)
+                if need_audit_this_step:
+                    audit_passes_run += 1
+                    vb_aud_vid, _, _ = _split_av_parts(v_base)
+                    x0_base_aud_vid, _, _ = _split_av_parts(_velocity_to_denoised(x_base, v_base, sigma_val))
+                    pass_leak_cells = 0
+                    pass_max_ratio = 0.0
+                    pass_recommended = False
+                    audit_results: List[Dict[str, Any]] = []
+                    for vi in range(n_vars):
+                        vv_aud_vid, _, _ = _split_av_parts(v_vars_raw[vi])
+                        x0_var_aud_vid, _, _ = _split_av_parts(_velocity_to_denoised(x_vars[vi], v_vars_raw[vi], sigma_val))
+                        aud_vi = audit_differential_rim_leaks(
+                            user_roi_5d=user_roi_masks_5d[vi],
+                            cur_core_5d=roi_core_masks_5d[vi],
+                            cur_alpha_5d=roi_masks_5d[vi],
+                            x0_hat_base_5d=x0_base_aud_vid,
+                            x0_hat_var_5d=x0_var_aud_vid,
+                            v_base_5d=vb_aud_vid,
+                            v_var_5d=vv_aud_vid,
+                            sensitivity=eff_scout_sensitivity,
+                        )
+                        audit_results.append(aud_vi)
+                        pass_leak_cells += int(aud_vi["rim_leak_cells"])
+                        pass_max_ratio = max(pass_max_ratio, float(aud_vi["seam_motion_diff_ratio"]))
+                        if bool(aud_vi["rewind_recommended"]):
+                            pass_recommended = True
+
+                    if audit_passes_run == 1:
+                        rewind_rim_leak_cells = int(pass_leak_cells)
+                        seam_motion_diff_ratio = round(float(pass_max_ratio), 6)
+                        rewind_recommended = bool(pass_recommended)
+                    elif pass_recommended:
+                        rewind_rim_leak_cells = max(rewind_rim_leak_cells, int(pass_leak_cells))
+                        seam_motion_diff_ratio = round(max(seam_motion_diff_ratio, float(pass_max_ratio)), 6)
+                        rewind_recommended = True
+
+                    if pass_recommended and rewind_count < eff_rewind_max_count and x_fork_base is not None:
+                        step_added_cells = 0
+                        new_cores: List[torch.Tensor] = list(roi_core_masks_5d)
+                        new_alphas: List[torch.Tensor] = list(roi_masks_5d)
+                        for vi, aud_vi in enumerate(audit_results):
+                            if not bool(aud_vi["rewind_recommended"]):
+                                continue
+                            c_new, a_new, r_info = build_rewound_seam_free_alpha_5d(
+                                cur_core_5d=roi_core_masks_5d[vi],
+                                leak_mask_thw=aud_vi["leak_mask_thw"],
+                                score_thw=aud_vi["combined_score_thw"],
+                                margin_cells=eff_scout_margin,
+                                harmonization_margin_cells=2,
+                                feather_cells=eff_feather_cells,
+                                max_envelope_fraction=eff_max_env_frac,
+                            )
+                            added_vi = int(r_info["rewind_added_cells"])
+                            if added_vi > 0:
+                                new_cores[vi] = c_new
+                                new_alphas[vi] = a_new
+                                step_added_cells += added_vi
+
+                        if step_added_cells > 0:
+                            for vi in range(n_vars):
+                                roi_core_masks_5d[vi] = new_cores[vi]
+                                roi_masks_5d[vi] = new_alphas[vi]
+                                _, _, roi_idx_new, halo_idx_new = compute_active_video_token_indices(
+                                    new_alphas[vi][0, 0],
+                                    orig_t,
+                                    h_patch,
+                                    w_patch,
+                                    halo_hops=effective_halo_hops,
+                                    threshold=0.0,
+                                    device=load_device,
+                                )
+                                halo_vid_idx_list[vi] = halo_idx_new
+                                roi_fracs[vi] = float(roi_idx_new.numel()) / float(max(1, n_vid_patch))
+                                halo_fracs[vi] = float(halo_idx_new.numel()) / float(max(1, n_vid_patch))
+                            mean_roi_frac = (sum(roi_fracs) / len(roi_fracs)) if roi_fracs else 0.0
+                            max_halo_frac = max(halo_fracs) if halo_fracs else 0.0
+
+                            # CLEAN REWIND TO `x_fork` (`k = eff_fork`) -> zero cold-cell smudges!
+                            x_base = _clone_latent_safe(x_fork_base)
+                            x_vars = [_clone_latent_safe(x_fork_base) for _ in range(n_vars)]
+                            last_delta_vids = [None] * n_vars
+                            rewind_added_cells_total += int(step_added_cells)
+                            rewind_replay_steps += int(step - eff_fork + 1)
+                            rewind_count += 1
+                            rewind_triggered = True
+                            mask_sealed = True
+                            mask_sealed_at_step = int(eff_fork)
+                            step = int(eff_fork)
+                            continue
+
                 v_vars_eff: List[Any] = []
                 for vi in range(n_vars):
                     v_eff, delta_vid = _apply_variation_velocity_lock(
@@ -2331,10 +2973,10 @@ class MAINodes_H3LockstepVariationBatchSampler:
                         roi_masks_5d[vi],
                         strength=float(var_specs[vi]["strength"]),
                         lock_audio_to_base=bool(lock_audio_to_base),
+                        anti_ghost_feather=is_diff_rewind_mode,
                     )
                     last_delta_vids[vi] = delta_vid.detach()
                     v_vars_eff.append(v_eff)
-                lockstep_steps += 1
             else:
                 # Strided step: compute Base ONCE and reconstruct variations via cached Δv inside ROI
                 v_base = _eval_base_single_step(model, dm, x_base, sigma_val, ctx_base, payload_base, base_topts)
@@ -2379,6 +3021,7 @@ class MAINodes_H3LockstepVariationBatchSampler:
                             roi_masks_5d[vi],
                             strength=float(var_specs[vi]["strength"]),
                             lock_audio_to_base=bool(lock_audio_to_base),
+                            anti_ghost_feather=is_diff_rewind_mode,
                         )
                         v_vars_eff_2.append(v_eff_2)
                 else:
@@ -2411,7 +3054,8 @@ class MAINodes_H3LockstepVariationBatchSampler:
                     x0_v = _velocity_to_denoised(x_vars[vi], v_vars_eff[vi], sigma_val)
                     x_vars[vi] = _euler_step_latent(x_vars[vi], x0_v, sigma_hat, dt)
 
-            # Invariant: α(t, y, x) is strictly SEALED at `k = eff_fork` (zero late mid-trajectory mutations!).
+            # Invariant: α(t, y, x) is strictly SEALED from `k = eff_fork` across the full final trajectory!
+            step += 1
 
         # If fork_step >= total_steps (no post-fork steps ran), materialize x_vars as exact copies of x_base
         if n_vars > 0 and not x_vars:
@@ -2524,6 +3168,16 @@ class MAINodes_H3LockstepVariationBatchSampler:
             "scout_added_cells": int(scout_added_cells_total),
             "scout_rejected_disconnected_cells": int(scout_rejected_disconnected_total),
             "scout_cap_trimmed_cells": int(scout_cap_trimmed_total),
+            "base_motion_cells_k_fork": int(base_motion_cells_k_fork),
+            "rewind_max_count": int(eff_rewind_max_count),
+            "rewind_check_step": rewind_check_step,
+            "seam_motion_diff_ratio": round(float(seam_motion_diff_ratio), 6),
+            "rewind_rim_leak_cells": int(rewind_rim_leak_cells),
+            "rewind_recommended": bool(rewind_recommended),
+            "rewind_triggered": bool(rewind_triggered),
+            "rewind_count": int(rewind_count),
+            "rewind_added_cells": int(rewind_added_cells_total),
+            "rewind_replay_steps": int(rewind_replay_steps),
             "core_fraction": round(core_fraction, 6),
             "feather_fraction": round(feather_fraction, 6),
             "active_support_fraction": round(active_support_fraction, 6),
@@ -2596,6 +3250,7 @@ __all__ = [
     "DEFAULT_AUTO_MASK_BOX",
     "DEFAULT_DENSE_FALLBACK_THRESHOLD",
     "DEFAULT_MAX_ENVELOPE_FRACTION",
+    "DEFAULT_REWIND_MAX_COUNT",
     "DEFAULT_ROI_FEATHER_CELLS",
     "DEFAULT_SCOUT_MARGIN_CELLS",
     "DEFAULT_SCOUT_SENSITIVITY",
@@ -2607,13 +3262,18 @@ __all__ = [
     "MAX_VARIATIONS",
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",
+    "REWIND_ENERGY_RATIO_THRESHOLD",
+    "REWIND_LEAK_CELLS_THRESHOLD",
     "SAMPLER_STEP_MODES",
     "SEAM_MODES",
     "VARIATION_STACK_SOCKET",
+    "audit_differential_rim_leaks",
+    "build_rewound_seam_free_alpha_5d",
     "build_scouted_seam_free_alpha_5d",
     "compute_alpha_max_grad",
     "compute_feathered_roi_mask_5d",
     "elastic_auto_grow_step",
+    "extract_base_motion_silhouette_thw",
     "parse_auto_mask_box",
     "resolve_lockstep_fork_step",
     "run_h3_lockstep_single_step",

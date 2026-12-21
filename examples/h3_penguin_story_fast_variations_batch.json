@@ -776,10 +776,11 @@
         false,
         0.45,
         0.3,
-        "smart_scout_feather",
+        "differential_rewind_feather",
         0.45,
         1,
-        0.55
+        0.62,
+        1
       ]
     },
     {
