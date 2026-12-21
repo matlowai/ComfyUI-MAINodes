@@ -1,0 +1,989 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "revision": 0,
+  "last_node_id": 17,
+  "last_link_id": 21,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MAINodes_H3AlphaV03Loader",
+      "pos": [
+        60,
+        80
+      ],
+      "size": [
+        420,
+        290
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            1,
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load MiniMax-H3 (Pure W4A8 Default)",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3AlphaV03Loader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_alpha_v04_surgical_9p14gb.safetensors",
+        "balanced_w4a8_early_sigma",
+        "bf16",
+        true,
+        0,
+        2.0,
+        false,
+        false,
+        "auto"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [
+        60,
+        420
+      ],
+      "size": [
+        420,
+        120
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            3,
+            4,
+            5
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [
+        60,
+        590
+      ],
+      "size": [
+        420,
+        82
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            6,
+            7
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Video VAE",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [
+        60,
+        722
+      ],
+      "size": [
+        420,
+        82
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            8,
+            9
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Load H3 Audio VAE (FP32)",
+      "color": "#1f3b4d",
+      "bgcolor": "#142633",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        580,
+        80
+      ],
+      "size": [
+        470,
+        360
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 6
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            10
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            16
+          ],
+          "slot_index": 1
+        }
+      ],
+      "title": "Base Prompt & 73f 720p AV Latent (Boxer Roar + Punch)",
+      "color": "#1d4433",
+      "bgcolor": "#122b20",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description:\n[Shot 1] Close-up 35mm film shot inside a dimly lit underground boxing gym with warm tungsten overhead bulbs and dark concrete walls. A gritty young fighter in a dark hoodie stares tensely straight into the camera, silent for a brief beat, then opens his mouth wide and shouts in a fierce, sustained fiery battle-roar <d>[English] \"BRING EVERYTHING YOU'VE GOT! COME ON!\"</d> with veins straining across his neck and jaw. Immediately after the final roar, a wrapped leather-gloved fist swings rapidly in from the left edge of frame and lands a heavy, crisp right hook squarely across his jaw; his cheek ripples and his head snaps sharply to the right with a burst of sweat droplets, then he steadies himself looking back toward the camera while catching his breath in silence. Locked tripod camera, sharp facial detail, realistic skin lighting.\noverall_soundscape:\nBrief quiet gym room tone, erupting into a loud sustained furious male battle-roar shout echoing slightly in the concrete gym, followed immediately by a sharp leather whoosh, a thunderous crisp bone-and-leather jaw punch impact crack with a loud exhaled grunt, then quiet heavy recovery breathing.\nnon_diegetic_music:\nnone",
+        1344,
+        768,
+        73
+      ]
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [
+        580,
+        490
+      ],
+      "size": [
+        470,
+        314
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            11
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Stem Prompt (Blazing Molten-Gold / Cyber-Neon Face)",
+      "color": "#1d4433",
+      "bgcolor": "#122b20",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "integrated_multimodal_description:\n[Shot 1] Close-up shot inside a dark boxing gym. A blazing incandescent cybernetic fighter whose entire face is forged from superheated glowing molten gold, fiery orange-gold solar plasma, and blinding electric cyan-neon energy stares straight into the camera, then opens his mouth wide and roars <d>[English] \"BRING EVERYTHING YOU'VE GOT! COME ON!\"</d> as blinding incandescent molten-gold fire, blazing yellow-gold solar radiance, and crackling electric-cyan neon lightning veins surge intensely across his entire cheeks, forehead, nose, jaw, glowing electric-cyan eyes, and blazing fiery mouth. Immediately after the roar, a gloved fist strikes from the left across his blazing molten-gold glowing jaw, exploding in bright molten-gold sparks and blinding electric-cyan plasma arcs across his luminous fiery cheek as his head snaps sharply to the right, then turns back toward the camera. Locked tripod camera, sharp crisp facial geometry, hyper-vivid blazing molten-gold glowing skin, intense neon-gold and electric-cyan glowing eyes and facial lightning veins.\noverall_soundscape:\nBrief quiet gym room tone, erupting into a loud sustained furious male battle-roar shout echoing slightly in the concrete gym, followed immediately by a sharp leather whoosh, a thunderous crisp bone-and-leather jaw punch impact crack with a loud exhaled grunt, then quiet heavy recovery breathing.\nnon_diegetic_music:\nnone"
+      ]
+    },
+    {
+      "id": 7,
+      "type": "MAINodes_H3SelfGuidedAudioMaskedVelocityGuider",
+      "pos": [
+        1150,
+        80
+      ],
+      "size": [
+        460,
+        520
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "positive_base",
+          "type": "CONDITIONING",
+          "link": 10
+        },
+        {
+          "name": "positive_stem",
+          "type": "CONDITIONING",
+          "link": 11
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "link": 8
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "links": [
+            13
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "1-Pass Self-Guided Audio-Reactive Guider (202121df)",
+      "color": "#633e12",
+      "bgcolor": "#3d270c",
+      "properties": {
+        "Node name for S&R": "MAINodes_H3SelfGuidedAudioMaskedVelocityGuider"
+      },
+      "widgets_values": [
+        "face",
+        "Close-up portrait of a person's face",
+        "16,20,24,28,32,36,40,44",
+        4,
+        7,
+        8,
+        "7,8,12",
+        75.0,
+        99.0,
+        0.3,
+        0.72,
+        "full",
+        6.5,
+        2.0,
+        0.08,
+        true
+      ]
+    },
+    {
+      "id": 8,
+      "type": "RandomNoise",
+      "pos": [
+        1710,
+        80
+      ],
+      "size": [
+        300,
+        90
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            12
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Seed (242731)",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "RandomNoise"
+      },
+      "widgets_values": [
+        242731,
+        "fixed"
+      ]
+    },
+    {
+      "id": 9,
+      "type": "BasicScheduler",
+      "pos": [
+        1710,
+        220
+      ],
+      "size": [
+        300,
+        120
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            15
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Sigmas (Simple · 25 Steps)",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "BasicScheduler"
+      },
+      "widgets_values": [
+        "simple",
+        25,
+        1.0
+      ]
+    },
+    {
+      "id": 10,
+      "type": "KSamplerSelect",
+      "pos": [
+        1710,
+        390
+      ],
+      "size": [
+        300,
+        74
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            14
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Sampler (Euler)",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "KSamplerSelect"
+      },
+      "widgets_values": [
+        "euler"
+      ]
+    },
+    {
+      "id": 11,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        2070,
+        140
+      ],
+      "size": [
+        310,
+        160
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 12
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 13
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 14
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 15
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 16
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "links": [
+            17,
+            18
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "title": "Sample 1-Pass Audio-Reactive AV",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 12,
+      "type": "VAEDecode",
+      "pos": [
+        2070,
+        350
+      ],
+      "size": [
+        310,
+        80
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 17
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            19
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode 73f Video",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 13,
+      "type": "VAEDecodeAudio",
+      "pos": [
+        2070,
+        480
+      ],
+      "size": [
+        310,
+        80
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 18
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "links": [
+            20
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Decode 32 kHz Stereo Audio",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 14,
+      "type": "CreateVideo",
+      "pos": [
+        2440,
+        240
+      ],
+      "size": [
+        310,
+        110
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 19
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 20
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            21
+          ],
+          "slot_index": 0
+        }
+      ],
+      "title": "Mux 24 fps AV Clip",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "CreateVideo"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 15,
+      "type": "SaveVideo",
+      "pos": [
+        2440,
+        400
+      ],
+      "size": [
+        310,
+        160
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 21
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "title": "Save 1-Pass Audio-Reactive Clip",
+      "color": "#412854",
+      "bgcolor": "#23162e",
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/h3_1pass_self_guided_audio_face",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 16,
+      "type": "Note",
+      "pos": [
+        1150,
+        644
+      ],
+      "size": [
+        460,
+        160
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "How It Works (Zero-SAM · 37 ms x0_hat_audio · Swap-a-Concept)",
+      "color": "#4d3312",
+      "bgcolor": "#2a1c0a",
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "HOW 1-PASS SELF-GUIDED AUDIO-REACTIVE MASKING WORKS (ZERO-SAM!)\n- Steps 0..7: 100% unpatched native H3 base forward. Read-only pre-hooks tap\n  Q_video x K_text('face') on blocks 16,20,24,28,32,36,40,44 during steps 4..7.\n- Steps 7, 8, 12: ~37 ms x0_hat_audio Audio-VAE decode builds the soft-knee\n  audio envelope e(t), forming M_3D = m_face * e(t).\n- Steps 8..24: Masked velocity lock v_eff = v_base + (w_k * m) * (v_stem - v_base)\n  on the video slice ONLY; background (m == 0) & 4D stereo audio stay exact 0.0 locked.\n- SWAP-A-CONCEPT: Change concept_word/concept_carrier to 'sword' / 'Close-up of a\n  warrior's sword' or 'eyes' / 'Close-up portrait of a person's eyes' + edit Stem Prompt."
+      ]
+    },
+    {
+      "id": 17,
+      "type": "Note",
+      "pos": [
+        1710,
+        610
+      ],
+      "size": [
+        1040,
+        194
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Quick Tuning Dials, Baseline A/B & Loader Notes",
+      "color": "#382248",
+      "bgcolor": "#1f1329",
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "QUICK TUNING DIALS, BASELINE A/B & LOADER NOTES (202121df RECIPE)\n- Instant Baseline A/B: Toggle 'enabled = false' on Node #7 (same seed 242731) for a zero-overhead unguided baseline.\n- Transformation Strength: 'strength_start' (6.5) drives semantic steps 8..18; 'strength_end' (2.0) tapers late steps for crisp facial geometry.\n- Mask Tightness: Raise 'bg_percentile' (75 -> 82) or 'soft_lo' (0.30 -> 0.40) for a tighter core; lower (68 / 0.22) for a broader halo.\n- Audio Reactivity: Switch 'audio_band' ('full', 'vocal', 'bass', 'onset_flux') or disconnect 'audio_vae' for constant spatial-only steering.\n- Shipped Loader Default: Node #1 uses MAINodes_H3AlphaV03Loader (Pure W4A8 balanced_w4a8_early_sigma, early_sigma_steps=0).\n  To match the Stock INT8 ConvRot benchmark, swap Node #1 with UNETLoader -> minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors."
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      7,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      1,
+      0,
+      9,
+      0,
+      "MODEL"
+    ],
+    [
+      3,
+      2,
+      0,
+      5,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      2,
+      0,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      5,
+      2,
+      0,
+      7,
+      4,
+      "CLIP"
+    ],
+    [
+      6,
+      3,
+      0,
+      5,
+      1,
+      "VAE"
+    ],
+    [
+      7,
+      3,
+      0,
+      12,
+      1,
+      "VAE"
+    ],
+    [
+      8,
+      4,
+      0,
+      7,
+      3,
+      "VAE"
+    ],
+    [
+      9,
+      4,
+      0,
+      13,
+      1,
+      "VAE"
+    ],
+    [
+      10,
+      5,
+      0,
+      7,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      11,
+      6,
+      0,
+      7,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      12,
+      8,
+      0,
+      11,
+      0,
+      "NOISE"
+    ],
+    [
+      13,
+      7,
+      0,
+      11,
+      1,
+      "GUIDER"
+    ],
+    [
+      14,
+      10,
+      0,
+      11,
+      2,
+      "SAMPLER"
+    ],
+    [
+      15,
+      9,
+      0,
+      11,
+      3,
+      "SIGMAS"
+    ],
+    [
+      16,
+      5,
+      1,
+      11,
+      4,
+      "LATENT"
+    ],
+    [
+      17,
+      11,
+      0,
+      12,
+      0,
+      "LATENT"
+    ],
+    [
+      18,
+      11,
+      0,
+      13,
+      0,
+      "LATENT"
+    ],
+    [
+      19,
+      12,
+      0,
+      14,
+      0,
+      "IMAGE"
+    ],
+    [
+      20,
+      13,
+      0,
+      14,
+      1,
+      "AUDIO"
+    ],
+    [
+      21,
+      14,
+      0,
+      15,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "1. Model & Shipped Pure W4A8 Loader",
+      "bounding": [
+        30,
+        10,
+        480,
+        834
+      ],
+      "color": "#2b5c7e",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "2. Base & Blazing-Face Stem Prompts (202121df)",
+      "bounding": [
+        550,
+        10,
+        530,
+        834
+      ],
+      "color": "#2a5d46",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "3. 1-Pass Self-Guided Audio-Reactive Face Guider (Zero-SAM!)",
+      "bounding": [
+        1120,
+        10,
+        520,
+        834
+      ],
+      "color": "#8a5a1e",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 4,
+      "title": "4. Sampler & AV Decode / Save (25 Steps Euler · 24 fps 32 kHz)",
+      "bounding": [
+        1680,
+        10,
+        1100,
+        834
+      ],
+      "color": "#5e3a78",
+      "font_size": 22,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.6,
+      "offset": [
+        40,
+        60
+      ]
+    }
+  },
+  "version": 0.4
+}

@@ -1,0 +1,250 @@
+{
+  "1": {
+    "class_type": "MAINodes_H3AlphaV03Loader",
+    "inputs": {
+      "unet_name": "minimax_h3/minimax_h3_alpha_v04_surgical_9p14gb.safetensors",
+      "runtime_mode": "balanced_w4a8_early_sigma",
+      "compute_dtype": "bf16",
+      "use_triton_if_available": true,
+      "early_sigma_steps": 0,
+      "early_sigma_cutoff": 2.0,
+      "verify_crystal_integrity": false,
+      "audio_w4a8_split": false,
+      "int8_w8a8_n_strip": "auto"
+    },
+    "_meta": {
+      "title": "Load MiniMax-H3 (Pure W4A8 Default)"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "_meta": {
+      "title": "Load Qwen3-VL-32B (NVFP4 AWQ)"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_video_vae_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Video VAE"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "minimax_h3/minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "_meta": {
+      "title": "Load H3 Audio VAE (FP32)"
+    }
+  },
+  "5": {
+    "class_type": "MiniMaxH3ImageToVideo",
+    "inputs": {
+      "prompt": "integrated_multimodal_description:\n[Shot 1] Close-up 35mm film shot inside a dimly lit underground boxing gym with warm tungsten overhead bulbs and dark concrete walls. A gritty young fighter in a dark hoodie stares tensely straight into the camera, silent for a brief beat, then opens his mouth wide and shouts in a fierce, sustained fiery battle-roar <d>[English] \"BRING EVERYTHING YOU'VE GOT! COME ON!\"</d> with veins straining across his neck and jaw. Immediately after the final roar, a wrapped leather-gloved fist swings rapidly in from the left edge of frame and lands a heavy, crisp right hook squarely across his jaw; his cheek ripples and his head snaps sharply to the right with a burst of sweat droplets, then he steadies himself looking back toward the camera while catching his breath in silence. Locked tripod camera, sharp facial detail, realistic skin lighting.\noverall_soundscape:\nBrief quiet gym room tone, erupting into a loud sustained furious male battle-roar shout echoing slightly in the concrete gym, followed immediately by a sharp leather whoosh, a thunderous crisp bone-and-leather jaw punch impact crack with a loud exhaled grunt, then quiet heavy recovery breathing.\nnon_diegetic_music:\nnone",
+      "width": 1344,
+      "height": 768,
+      "length": 73,
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Base Prompt & 73f 720p AV Latent (Boxer Roar + Punch)"
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "integrated_multimodal_description:\n[Shot 1] Close-up shot inside a dark boxing gym. A blazing incandescent cybernetic fighter whose entire face is forged from superheated glowing molten gold, fiery orange-gold solar plasma, and blinding electric cyan-neon energy stares straight into the camera, then opens his mouth wide and roars <d>[English] \"BRING EVERYTHING YOU'VE GOT! COME ON!\"</d> as blinding incandescent molten-gold fire, blazing yellow-gold solar radiance, and crackling electric-cyan neon lightning veins surge intensely across his entire cheeks, forehead, nose, jaw, glowing electric-cyan eyes, and blazing fiery mouth. Immediately after the roar, a gloved fist strikes from the left across his blazing molten-gold glowing jaw, exploding in bright molten-gold sparks and blinding electric-cyan plasma arcs across his luminous fiery cheek as his head snaps sharply to the right, then turns back toward the camera. Locked tripod camera, sharp crisp facial geometry, hyper-vivid blazing molten-gold glowing skin, intense neon-gold and electric-cyan glowing eyes and facial lightning veins.\noverall_soundscape:\nBrief quiet gym room tone, erupting into a loud sustained furious male battle-roar shout echoing slightly in the concrete gym, followed immediately by a sharp leather whoosh, a thunderous crisp bone-and-leather jaw punch impact crack with a loud exhaled grunt, then quiet heavy recovery breathing.\nnon_diegetic_music:\nnone",
+      "clip": [
+        "2",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Stem Prompt (Blazing Molten-Gold / Cyber-Neon Face)"
+    }
+  },
+  "7": {
+    "class_type": "MAINodes_H3SelfGuidedAudioMaskedVelocityGuider",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "positive_base": [
+        "5",
+        0
+      ],
+      "positive_stem": [
+        "6",
+        0
+      ],
+      "audio_vae": [
+        "4",
+        0
+      ],
+      "clip": [
+        "2",
+        0
+      ],
+      "concept_word": "face",
+      "concept_carrier": "Close-up portrait of a person's face",
+      "mask_blocks": "16,20,24,28,32,36,40,44",
+      "mask_start_step": 4,
+      "mask_end_step": 7,
+      "fork_step": 8,
+      "audio_probe_steps": "7,8,12",
+      "bg_percentile": 75.0,
+      "hi_percentile": 99.0,
+      "soft_lo": 0.3,
+      "soft_hi": 0.72,
+      "audio_band": "full",
+      "strength_start": 6.5,
+      "strength_end": 2.0,
+      "feather_floor": 0.08,
+      "enabled": true
+    },
+    "_meta": {
+      "title": "1-Pass Self-Guided Audio-Reactive Guider (202121df)"
+    }
+  },
+  "8": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 242731
+    },
+    "_meta": {
+      "title": "Seed (242731)"
+    }
+  },
+  "9": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "scheduler": "simple",
+      "steps": 25,
+      "denoise": 1.0,
+      "model": [
+        "1",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Sigmas (Simple · 25 Steps)"
+    }
+  },
+  "10": {
+    "class_type": "KSamplerSelect",
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "_meta": {
+      "title": "Sampler (Euler)"
+    }
+  },
+  "11": {
+    "class_type": "SamplerCustomAdvanced",
+    "inputs": {
+      "noise": [
+        "8",
+        0
+      ],
+      "guider": [
+        "7",
+        0
+      ],
+      "sampler": [
+        "10",
+        0
+      ],
+      "sigmas": [
+        "9",
+        0
+      ],
+      "latent_image": [
+        "5",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "Sample 1-Pass Audio-Reactive AV"
+    }
+  },
+  "12": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "11",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode 73f Video"
+    }
+  },
+  "13": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "11",
+        0
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Decode 32 kHz Stereo Audio"
+    }
+  },
+  "14": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": 24.0,
+      "images": [
+        "12",
+        0
+      ],
+      "audio": [
+        "13",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Mux 24 fps AV Clip"
+    }
+  },
+  "15": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "video/h3_1pass_self_guided_audio_face",
+      "format": "auto",
+      "codec": "auto",
+      "video": [
+        "14",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save 1-Pass Audio-Reactive Clip"
+    }
+  }
+}
