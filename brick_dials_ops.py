@@ -21,6 +21,7 @@ from brick_dials.clock import (
     compute_guard_end_from_segments,
     compute_guard_sink_blocks,
     validate_stereo_audio_layout,
+    video_latent_frame_spans,
 )
 from brick_dials.schema import CouplerSpec
 
@@ -354,7 +355,101 @@ def extract_layout_spans(layout: Any, seq_len: int, *, block_size: Optional[int]
         "video_span": vid_span, "audio_span": aud_span, "audio_l_span": aud_l_span,
         "audio_r_span": aud_r_span, "audio_t": aud_t, "text_span": txt_span,
         "latent_t": getattr(layout, "latent_t", None),
+        "latent_h": getattr(layout, "latent_h", None),
+        "latent_w": getattr(layout, "latent_w", None),
     }
+
+
+def _infer_latent_hw(
+    per_frame: int, src_h: int, src_w: int, latent_h: Optional[int] = None, latent_w: Optional[int] = None
+) -> Tuple[int, int]:
+    if latent_h is not None and latent_w is not None:
+        lh, lw = int(latent_h), int(latent_w)
+        if lh <= 0 or lw <= 0 or lh * lw != per_frame:
+            raise ValueError(f"Explicit (latent_h={lh}, latent_w={lw}) != per-frame tokens {per_frame}")
+        return lh, lw
+    if latent_h is not None:
+        lh = int(latent_h)
+        if lh <= 0 or per_frame % lh != 0:
+            raise ValueError(f"Explicit latent_h={lh} does not divide per-frame tokens {per_frame}")
+        return lh, per_frame // lh
+    if latent_w is not None:
+        lw = int(latent_w)
+        if lw <= 0 or per_frame % lw != 0:
+            raise ValueError(f"Explicit latent_w={lw} does not divide per-frame tokens {per_frame}")
+        return per_frame // lw, lw
+    target_ar = float(src_h) / float(src_w)
+    best_pair, best_err = (1, per_frame), float("inf")
+    for d in range(1, math.isqrt(per_frame) + 1):
+        if per_frame % d != 0:
+            continue
+        q = per_frame // d
+        for hc, wc in ((d, q), (q, d)):
+            err = abs(math.log((float(hc) / float(wc)) / target_ar))
+            if err < best_err:
+                best_err, best_pair = err, (hc, wc)
+    return best_pair
+
+
+def adapt_spatial_temporal_mask_to_video_tokens(
+    mask: torch.Tensor, n_vid: int, lt: int, latent_h: Optional[int] = None, latent_w: Optional[int] = None,
+) -> torch.Tensor:
+    """Adapt 1D/2D/3D/4D spatial or tracked SAM2/SAM3 `MASK` to `[n_vid]` video tokens in `[0, 1]`."""
+    n_vid_i, lt_i = int(n_vid), int(lt)
+    if n_vid_i <= 0 or lt_i <= 0:
+        raise ValueError(f"Invalid video token geometry: n_vid={n_vid_i}, lt={lt_i}")
+    if not torch.is_tensor(mask):
+        raise ValueError(f"spatial_mask must be a torch.Tensor, got {type(mask).__name__}")
+    if not bool(torch.isfinite(mask).all().item()):
+        raise ValueError("spatial_mask contains non-finite values (NaN/Inf)")
+
+    sm = mask.clamp(0.0, 1.0)
+    if sm.numel() == n_vid_i:
+        return sm.reshape(n_vid_i)
+    if n_vid_i % lt_i == 0 and sm.numel() == (n_vid_i // lt_i):
+        return sm.reshape(-1).repeat(lt_i)
+    if n_vid_i % lt_i != 0:
+        raise ValueError(f"spatial_mask size {sm.numel()} does not match video tokens {n_vid_i} (lt={lt_i})")
+
+    if sm.ndim == 2:
+        frames = sm.unsqueeze(0)
+    elif sm.ndim == 3:
+        frames = sm
+    elif sm.ndim == 4 and int(sm.shape[1]) == 1:
+        frames = sm.squeeze(1)
+    else:
+        raise ValueError(
+            f"spatial_mask size {sm.numel()} (unsupported shape {tuple(sm.shape)}) does not match video tokens {n_vid_i} (lt={lt_i})"
+        )
+
+    f_pix, src_h, src_w = int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2])
+    if f_pix <= 0 or src_h <= 0 or src_w <= 0:
+        raise ValueError(f"spatial_mask has empty dimension: {tuple(frames.shape)}")
+
+    per_frame = n_vid_i // lt_i
+    h_lat, w_lat = _infer_latent_hw(per_frame, src_h, src_w, latent_h=latent_h, latent_w=latent_w)
+    x = frames.to(dtype=torch.float32).unsqueeze(1)
+    if (src_h, src_w) != (h_lat, w_lat):
+        x = F.interpolate(x, size=(h_lat, w_lat), mode="area")
+    x = x.squeeze(1)
+
+    if f_pix == 1:
+        x_t = x.repeat(lt_i, 1, 1)
+    elif f_pix == lt_i:
+        x_t = x
+    elif f_pix > lt_i:
+        h3_spans = video_latent_frame_spans(lt_i)
+        if f_pix == h3_spans[-1][1]:
+            x_t = torch.stack([x[s:e].mean(dim=0) for s, e in h3_spans], dim=0)
+        elif lt_i >= 2 and f_pix == 1 + 4 * (lt_i - 1):
+            x_t = torch.stack([x[0]] + [x[1 + 4 * (k - 1) : 1 + 4 * k].mean(dim=0) for k in range(1, lt_i)], dim=0)
+        else:
+            xf = x.reshape(f_pix, per_frame).transpose(0, 1).unsqueeze(0)
+            x_t = F.interpolate(xf, size=lt_i, mode="area").squeeze(0).transpose(0, 1).reshape(lt_i, h_lat, w_lat)
+    else:
+        xf = x.reshape(f_pix, per_frame).transpose(0, 1).unsqueeze(0)
+        x_t = F.interpolate(xf, size=lt_i, mode="linear", align_corners=False).squeeze(0).transpose(0, 1).reshape(lt_i, h_lat, w_lat)
+    return x_t.clamp(0.0, 1.0).reshape(n_vid_i).to(dtype=sm.dtype)
 
 
 def extract_retake_receiver_gate(retake_latent: Any) -> Optional[Dict[str, Any]]:

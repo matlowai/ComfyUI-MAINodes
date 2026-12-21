@@ -24,6 +24,7 @@ from brick_dials.clock import (
 from brick_dials.schema import BrickDialStack, CouplerSpec, DialSpec
 from brick_dials_ops import (
     MAX_PAIRWISE_DENSE_TOKENS,
+    adapt_spatial_temporal_mask_to_video_tokens,
     extract_layout_spans,
     extract_retake_receiver_gate,
     torch_beat_coupled_base,
@@ -129,15 +130,13 @@ class BrickDialRuntimeContext:
                 cv = torch.ones((n_vid,), device=device, dtype=dtype)
             m_vid = torch.ones((n_vid,), device=device, dtype=dtype)
             if self.spatial_mask is not None:
-                sm = self.spatial_mask.to(device=device, dtype=dtype).clamp(0.0, 1.0)
-                if sm.numel() == n_vid:
-                    m_vid = sm.reshape(n_vid)
-                elif n_vid % int(lt) == 0 and sm.numel() == (n_vid // int(lt)):
-                    m_vid = sm.reshape(-1).repeat(int(lt))
-                else:
-                    raise ValueError(
-                        f"spatial_mask size {sm.numel()} does not match video tokens {n_vid} (or per-frame {n_vid // int(lt)})"
-                    )
+                m_vid = adapt_spatial_temporal_mask_to_video_tokens(
+                    self.spatial_mask,
+                    n_vid,
+                    int(lt),
+                    latent_h=spans.get("latent_h"),
+                    latent_w=spans.get("latent_w"),
+                ).to(device=device, dtype=dtype)
             gate_q[va:vb] = (float(row.strength) * float(band_g)) * cv * m_vid
 
         for flag, sp_key in ((row.receive.audio_l, "audio_l_span"), (row.receive.audio_r, "audio_r_span")):

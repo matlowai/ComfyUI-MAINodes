@@ -46,6 +46,7 @@ from brick_dials.schema import (
     parse_couplers_json,
     parse_rack_json,
 )
+from brick_dials_audio_reactive import MAINodes_H3AudioReactiveDialMask
 from brick_dials_receipts import (
     build_plan_report,
     compute_plan_id,
@@ -330,9 +331,11 @@ class MAINodes_H3BrickDial:
 NODE_CLASS_MAPPINGS: Dict[str, Any] = {
     "MAINodes_H3BrickDial": MAINodes_H3BrickDial,
     "MAINodes_H3AttentionCoupler": MAINodes_H3AttentionCoupler,
+    "MAINodes_H3AudioReactiveDialMask": MAINodes_H3AudioReactiveDialMask,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {
     "MAINodes_H3BrickDial": "H3 Brick Dials",
     "MAINodes_H3AttentionCoupler": "H3 Attention Coupler",
+    "MAINodes_H3AudioReactiveDialMask": "H3 Audio-Reactive Dial & Mask",
 }
