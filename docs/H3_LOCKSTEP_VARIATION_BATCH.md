@@ -15,7 +15,7 @@
 
 Generate **`1 Base + K` (`1..4`) pixel-locked MiniMax-H3 video+audio variations simultaneously in ONE pass**:
 
-- **`2.20×` faster than 4 warm serial renders (`1.59×` on 2 clips):** **`54.14 s`** for **4 simultaneous `864×480 × 73f` (`24 fps`, `3.04 s` + `32 kHz` stereo audio) AV clips** vs `119.22 s` for 4 warm independent runs (`29.81 s` each after a discarded `32.95 s` warmup; `+7.79 s` for Var 1, `+8.27 s/var` marginal slope, `R-BENCH-001 ratio = 0.942 >= 0.70 PASS`).
+- **Time depends on how much of the frame you edit and on `seam_mode`, so there is no fixed speedup.** One measured example with `20%` of the frame edited, timed before `auto_clean` became the default: **`54.14 s`** for **4 simultaneous `864×480 × 73f` (`24 fps`, `3.04 s` + `32 kHz` stereo audio) AV clips** vs `119.22 s` for 4 warm independent runs (`29.81 s` each after a discarded `32.95 s` warmup; `+7.79 s` for Var 1, `+8.27 s/var` marginal slope, `R-BENCH-001 ratio = 0.942 >= 0.70 PASS`).
 - **`11.84 GiB` peak VRAM (`+1.90 GiB` over a single clip):** Fits comfortably on **12–16 GB consumer GPUs** when paired with `Alpha v0.5b` (`minimax_h3_alpha_v05b_clean_audio.safetensors`) and the stock `INT8 ConvRot` Video VAE.
 - **Exact `0.0` background & stereo audio lock:** Outside the ROI mask, latent drift is `0.0` (`outside_roi_ssim = 0.9991–0.9993` on Batch-4, `0.9997` on Batch-2; `47.7×–57.4×` inside/outside ROI selectivity after VAE decode) and `32 kHz` stereo audio stays bit-exact `0.0` locked to Base (`audio_max_abs_err = 0.0`).
 - **Zero cross-variation bleed:** Every variation runs its own isolated asymmetric Sparse-Query SDPA against the shared Base background `(K_bg, V_bg)` plus its own active ROI+text tokens.
@@ -44,14 +44,25 @@ Measured on `NVIDIA RTX PRO 6000 Blackwell` (`450 W`, shipped ComfyUI code path,
 
 ### Wall-Clock & Peak VRAM (`Batch-1` vs `Batch-2` vs `Batch-4`, Warm-vs-Warm)
 
-| Mode | Clips | Wall Time | Speedup vs Warm Serial | Peak VRAM | VRAM Delta vs 1-Clip | Outside-ROI Latent Drift |
+Timed before `auto_clean` became the default `seam_mode`. These are one scene's numbers, not a general speedup.
+
+| Mode | Clips | Wall Time | Same Clips Rendered Separately (Warm) | Peak VRAM | VRAM Delta vs 1-Clip | Outside-ROI Latent Drift |
 |---|---:|---:|---:|---:|---:|---|
-| **Standalone 1-Clip (`Base`, warm)** | 1 | **`29.81 s`** | `1.00×` | **`9.94 GiB`** | `+0.00 GiB` | Reference (after `32.95 s` warmup) |
-| **Lockstep Batch-2 (`Base + Var 1`)** | 2 | **`37.59 s`** | **`1.59×`** (vs `59.61 s`) | **`10.84 GiB`** | `+0.90 GiB` | `0.000000` (`SSIM 0.9997`) |
-| **Naive 4× Serial (`4 × Base`, warm)** | 4 | `119.22 s` | `1.00×` (4× warm) | `9.94 GiB` | `+0.00 GiB` | N/A |
-| **Lockstep Batch-4 (`Base + 3 Vars`)** | **4** | **`54.14 s`** | **`2.20× faster`** | **`11.84 GiB`** | **`+1.90 GiB`** | **`0.000000` (`SSIM 0.9991–0.9993`)** |
+| **Standalone 1-Clip (`Base`, warm)** | 1 | **`29.81 s`** | `29.81 s` | **`9.94 GiB`** | `+0.00 GiB` | Reference (after `32.95 s` warmup) |
+| **Lockstep Batch-2 (`Base + Var 1`)** | 2 | **`37.59 s`** | `59.61 s` | **`10.84 GiB`** | `+0.90 GiB` | `0.000000` (`SSIM 0.9997`) |
+| **Naive 4× Serial (`4 × Base`, warm)** | 4 | `119.22 s` | `119.22 s` | `9.94 GiB` | `+0.00 GiB` | N/A |
+| **Lockstep Batch-4 (`Base + 3 Vars`)** | **4** | **`54.14 s`** | `119.22 s` | **`11.84 GiB`** | **`+1.90 GiB`** | **`0.000000` (`SSIM 0.9991–0.9993`)** |
 
 - **Marginal-Slope Audit (`R-BENCH-001`):** `Δ(K=1) = +7.79 s`, marginal slope `K=1 -> K=3 = +8.27 s/var`, `ratio = 0.942 >= 0.70 PASS`.
+
+### Current Defaults on a Harder Shot (`1344×768 × 73f`, `8` steps, one scene, one seed)
+
+| Clips | `auto_fast` (no rewind) | `auto_clean` (default) | Rendered Separately (Warm) |
+|---:|---:|---:|---:|
+| 2 | `59.4 s` | `77.8 s` | `73.5 s` |
+| 4 | `100.6 s` | `130.7 s` | `147.0 s` |
+
+Here the rewind triggered and removed a stray fragment that `auto_fast` left beside the subject. With one variation, `auto_clean` took longer than two separate renders. Use `auto_fast` for previews and `auto_clean` for finals.
 
 ### Kernel Telemetry (`Batch-4`, ONE Lockstep Pass)
 

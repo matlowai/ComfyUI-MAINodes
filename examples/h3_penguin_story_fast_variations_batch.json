@@ -800,7 +800,7 @@
         "text": ""
       },
       "widgets_values": [
-        "LIVE WARM-VS-WARM (864x480 x 73f, 20 steps, fork_step=6, 20.0% ROI)\n- Batch-1 (Base alone, warm): 29.81 s | 9.94 GiB peak VRAM\n- Batch-2 (Base + 1 Var): 37.59 s (1.59x) | 10.84 GiB peak VRAM\n- Batch-4 (Base + 3 Vars): 54.14 s vs 119.22 s (2.20x faster!) |\n  11.84 GiB peak VRAM (fits 12-16 GB GPUs out of the box!)\n- Exact 0.0 Lock: outside_roi_ssim 0.9991-0.9993, selectivity\n  47.7-57.4x, outside_bg_max_abs_err=0.0, audio_max_abs_err=0.0.\n- Customize: Edit prompts in Nodes #5-#8, or replace Node #11 with\n  a tracked 3D SAM2/SAM3 MASK for moving subjects.\n- Bump to 720p (24-96 GB GPUs): Set Node #5 & #9 to 1344x768,\n  Node #10 to 480x448, Node #11 to x=432 y=224, Node #13 to 25 steps."
+        "ONE MEASURED EXAMPLE (864x480 x 73f, 20 steps, fork_step=6, 20.0% ROI,\n  before auto_clean became the default; time depends on edited area)\n- Batch-1 (Base alone, warm): 29.81 s | 9.94 GiB peak VRAM\n- Batch-2 (Base + 1 Var): 37.59 s vs 59.61 s separately | 10.84 GiB peak VRAM\n- Batch-4 (Base + 3 Vars): 54.14 s vs 119.22 s separately |\n  11.84 GiB peak VRAM (fits 12-16 GB GPUs out of the box!)\n- Exact 0.0 Lock: outside_roi_ssim 0.9991-0.9993, selectivity\n  47.7-57.4x, outside_bg_max_abs_err=0.0, audio_max_abs_err=0.0.\n- Customize: Edit prompts in Nodes #5-#8, or replace Node #11 with\n  a tracked 3D SAM2/SAM3 MASK for moving subjects.\n- Bump to 720p (24-96 GB GPUs): Set Node #5 & #9 to 1344x768,\n  Node #10 to 480x448, Node #11 to x=432 y=224, Node #13 to 25 steps."
       ]
     },
     {

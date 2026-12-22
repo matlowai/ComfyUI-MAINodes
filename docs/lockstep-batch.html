@@ -34,7 +34,7 @@
 <body>
 <h1>ComfyUI-MAINodes: Lockstep Sparse-ROI Multi-Variation Batch</h1>
 <p class="sub">Generate <b>1 Base + 3 pixel-locked MiniMax-H3 video+audio variations simultaneously in ONE pass</b>:
-<b>54.14 s</b> (<b>2.20&times; faster</b> than 4 warm serial renders, <code>1.59&times;</code> on 2 clips) in <b>11.84 GiB peak VRAM</b>
+<b>11.84 GiB peak VRAM</b>
 with exact <code>0.0</code> outside-ROI latent drift and exact <code>0.0</code> 32 kHz stereo audio lock.</p>
 
 <div class="nav">
@@ -68,7 +68,7 @@ and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antar
     <th>Mode</th>
     <th class="num">Clips</th>
     <th class="num">Wall Time</th>
-    <th class="num">vs Warm Serial</th>
+    <th class="num">Same Clips Rendered Separately</th>
     <th class="num">Peak VRAM</th>
     <th class="num">VRAM Delta</th>
     <th>Outside-ROI Drift</th>
@@ -77,7 +77,7 @@ and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antar
     <td>Standalone 1-Clip (<code>Base</code>, warm)</td>
     <td class="num">1</td>
     <td class="num"><b>29.81 s</b></td>
-    <td class="num">1.00&times;</td>
+    <td class="num">29.81 s</td>
     <td class="num"><b>9.94 GiB</b></td>
     <td class="num">+0.00 GiB</td>
     <td>Reference (after 32.95 s warmup)</td>
@@ -86,7 +86,7 @@ and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antar
     <td>Lockstep Batch-2 (<code>Base + Var 1</code>)</td>
     <td class="num">2</td>
     <td class="num"><b>37.59 s</b></td>
-    <td class="num"><b>1.59&times;</b> (vs 59.61 s)</td>
+    <td class="num">59.61 s</td>
     <td class="num"><b>10.84 GiB</b></td>
     <td class="num">+0.90 GiB</td>
     <td><code>0.000000</code> latent (<code>SSIM 0.9997</code>)</td>
@@ -95,7 +95,7 @@ and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antar
     <td>Naive 4&times; Serial (<code>4 &times; Base</code>, warm)</td>
     <td class="num">4</td>
     <td class="num">119.22 s</td>
-    <td class="num">1.00&times;</td>
+    <td class="num">119.22 s</td>
     <td class="num">9.94 GiB</td>
     <td class="num">+0.00 GiB</td>
     <td>N/A</td>
@@ -104,14 +104,16 @@ and Var 3 Explorer Goggles &amp; Backpack (bottom-right). Identical sunlit Antar
     <td><b>Lockstep Batch-4 (<code>Base + 3 Vars</code>)</b></td>
     <td class="num"><b>4</b></td>
     <td class="num"><b>54.14 s</b></td>
-    <td class="num"><b>2.20&times; faster</b></td>
+    <td class="num">119.22 s</td>
     <td class="num"><b>11.84 GiB</b></td>
     <td class="num"><b>+1.90 GiB</b></td>
     <td><b><code>0.000000</code> latent (<code>SSIM 0.9991&ndash;0.9993</code>)</b></td>
   </tr>
 </table>
 </div>
-<p class="cap">Measured warm-vs-warm on RTX PRO 6000 Blackwell (450 W) with disjoint seeds after discarding a throwaway 32.95 s Run 0 warmup
+<p class="cap">One scene with 20% of the frame edited, timed before <code>auto_clean</code> became the default seam mode.
+Time depends on how much of the frame you edit and on the seam mode, so treat these as one example, not a promise.
+Measured warm-vs-warm on RTX PRO 6000 Blackwell (450 W) with disjoint seeds after discarding a throwaway 32.95 s Run 0 warmup
 (<code>+7.79 s</code> for Var 1, <code>+8.27 s/var</code> marginal slope, <code>R-BENCH-001 ratio = 0.942 &ge; 0.70 PASS</code>) using the shipped ComfyUI nodes:
 <code>MAINodes_H3AlphaV03Loader</code> (<code>minimax_h3_alpha_v05b_clean_audio.safetensors</code>, <code>balanced_w4a8_early_sigma</code>),
 <code>MAINodes_H3VariationPromptStack</code>, <code>MAINodes_H3LockstepVariationBatchSampler</code>,
