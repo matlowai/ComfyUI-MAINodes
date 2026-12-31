@@ -23,7 +23,7 @@ import os
 import sys
 import types
 
-from test_dial_rack import COMFY, core, nodes, torch
+from test_dial_rack import COMFY, core, torch
 
 magi2 = importlib.import_module("mai_dials.magi2")
 magi2_nodes = importlib.import_module("mai_dials.magi2_nodes")

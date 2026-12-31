@@ -16,7 +16,7 @@ import importlib
 import json
 
 import test_dial_models as models
-from test_dial_models import OPS, comfy, core, fails, nodes, torch
+from test_dial_models import comfy, core, fails, nodes, torch
 from comfy.ldm.ideogram4.model import Ideogram4Transformer2DModel
 
 regions = importlib.import_module("mai_dials.regions")
