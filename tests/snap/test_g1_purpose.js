@@ -66,7 +66,7 @@ const PACKS = ["FizgigH3StillLatent", "FizgigH3StillDecode"];
     const node = (g, l) => g?.[l?.[0]];
     const shape = ({ r, g }) => { const k = Object.values(g ?? {}).find((x) => x.class_type === "SamplerCustomAdvanced"), lat = node(g, k?.inputs?.latent_image), enc = node(g, lat?.inputs?.video_latent), sc = node(g, enc?.inputs?.pixels);
       return { r, latent: lat?.class_type, sep: node(g, lat?.inputs?.audio_latent)?.class_type, enc: enc?.class_type, scale: sc && [sc.class_type, sc.inputs.upscale_method, sc.inputs.width, sc.inputs.height], src: node(g, sc?.inputs?.image)?.inputs?.image,
-        sig: node(g, k?.inputs?.sigmas)?.class_type, inject: node(g, k?.inputs?.sigmas)?.inputs?.inject, save: Object.values(g ?? {}).find((x) => x.class_type === "SaveImage")?.inputs?.filename_prefix,
+        sig: node(g, k?.inputs?.sigmas)?.class_type, inject: node(g, k?.inputs?.sigmas)?.inputs?.inject, save: Object.values(g ?? {}).find((x) => x.class_type === "MAIImageOut")?.inputs?.filename_prefix,
         sizes: Object.values(g ?? {}).filter((x) => "width" in (x.inputs ?? {}) && x.class_type !== "ImageScale").map((x) => [x.class_type, x.inputs.width, x.inputs.height]) }; };
     R.upPh3 = shape(await up("take-g1-ph3")); R.upFiz = shape(await up("take-g1-fiz")); R.upPlain = (await up("take-g1-plain")).r;
     R.tessera = await call("upscale_take", { take: "take-g1-ph3", method: "tessera" });

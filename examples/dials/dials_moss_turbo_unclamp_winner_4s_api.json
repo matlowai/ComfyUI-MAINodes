@@ -171,7 +171,7 @@
     }
   },
   "11": {
-    "class_type": "SaveImage",
+    "class_type": "MAIImageOut",
     "inputs": {
       "images": [
         "10",

@@ -14,6 +14,7 @@ import tempfile
 import time
 from typing import Any
 
+from .bridge import provenance, system_label
 from .bridge import QUANT_WAN, Settings, VARIANTS, MODES, comfy_root, find_root, find_weights, output_dir, temp_dir, process_video, make_preview
 from .relay_looping.spec import LoopSpec, StageSpec
 
@@ -28,6 +29,14 @@ def _video_from_file(filename: Path):
             return VideoFromFile(str(filename))
         except ImportError as exc:
             raise RuntimeError("ComfyUI VIDEO API is required for RelayVSR's VIDEO output. Update ComfyUI or use the returned file path directly.") from exc
+
+
+def _relay_output(path, settings, stats=None):
+    video = _video_from_file(path)
+    # Pass through a runtime label even where graph metadata is disabled.
+    if hasattr(video, "__dict__"):
+        video._mai_relay_system = system_label(settings["variant"], (stats or {}).get("block_loop"))
+    return video
 
 
 def _video_input_to_path(video: Any) -> tuple[Path, Path | None]:
@@ -100,12 +109,12 @@ def _prepare_gpu(unload: bool):
         pass
 
 
-def _run_video(path: Path, config: dict, output_subfolder: str, filename_prefix: str, seed: int, base: Path | None = None):
+def _run_video(path: Path, config: dict, output_subfolder: str, filename_prefix: str, seed: int, base: Path | None = None, provider=""):
     s = Settings(**config)
     _prepare_gpu(s.unload_comfy_models)
     dst, stats = process_video(path, s, output_subfolder=output_subfolder,
                                filename_prefix=filename_prefix, seed=seed,
-                               check_interrupt=_interrupt, base=base)
+                               check_interrupt=_interrupt, base=base, provider=provider)
     return dst, stats
 
 
@@ -333,18 +342,18 @@ class RelayVSRUpscaleVideo:
             "settings": ("RELAYVSR_SETTINGS",),
             "video": ("VIDEO",),
             "seed": ("INT", {"default": 42, "min": 0, "max": 2**31-1}),
-        }}
+        }, "optional": {"provider": ("STRING", {"default": ""})}}
 
     RETURN_TYPES = ("VIDEO", "STRING")
     RETURN_NAMES = ("video", "stats_json")
     FUNCTION = "upscale"
     CATEGORY = "RelayVSR"
 
-    def upscale(self, settings, video, seed):
+    def upscale(self, settings, video, seed, provider=""):
         source, transient = _video_input_to_path(video)
         try:
-            dst, stats = _run_video(source, settings, "relayvsr", "relayvsr", seed, base=temp_dir())
-            return (_video_from_file(dst), json.dumps(stats, indent=2))
+            dst, stats = _run_video(source, settings, "relayvsr", "relayvsr", seed, base=temp_dir(), provider=provider)
+            return (_relay_output(dst, settings, stats), json.dumps(stats, indent=2))
         finally:
             if transient is not None:
                 transient.unlink(missing_ok=True)
@@ -360,7 +369,7 @@ class RelayVSRUpscalePath:
             "output_subfolder": ("STRING", {"default": "relayvsr"}),
             "filename_prefix": ("STRING", {"default": "relayvsr_x2"}),
             "seed": ("INT", {"default": 42, "min": 0, "max": 2**31-1}),
-        }}
+        }, "optional": {"provider": ("STRING", {"default": ""})}}
 
     RETURN_TYPES = ("VIDEO", "STRING", "STRING")
     RETURN_NAMES = ("video", "output_path", "stats_json")
@@ -368,13 +377,13 @@ class RelayVSRUpscalePath:
     CATEGORY = "RelayVSR"
     OUTPUT_NODE = True
 
-    def upscale(self, settings, input_path, output_subfolder, filename_prefix, seed):
+    def upscale(self, settings, input_path, output_subfolder, filename_prefix, seed, provider=""):
         path = Path(os.path.expandvars(input_path)).expanduser()
         if not path.is_absolute():
             path = comfy_root() / path
-        dst, stats = _run_video(path.resolve(), settings, output_subfolder, filename_prefix, seed)
+        dst, stats = _run_video(path.resolve(), settings, output_subfolder, filename_prefix, seed, provider=provider)
         return {"ui": make_preview(dst, stats),
-                "result": (_video_from_file(dst), str(dst), json.dumps(stats, indent=2))}
+                "result": (_relay_output(dst, settings, stats), str(dst), json.dumps(stats, indent=2))}
 
 
 def _encode_images_to_video(images, fps: float, path: Path) -> None:
@@ -429,7 +438,7 @@ class RelayVSRUpscaleFrames:
             "output_subfolder": ("STRING", {"default": "relayvsr"}),
             "filename_prefix": ("STRING", {"default": "relayvsr_frames"}),
             "seed": ("INT", {"default": 42, "min": 0, "max": 2**31-1}),
-        }}
+        }, "optional": {"provider": ("STRING", {"default": ""})}}
 
     RETURN_TYPES = ("VIDEO", "STRING", "STRING")
     RETURN_NAMES = ("video", "output_path", "stats_json")
@@ -437,20 +446,21 @@ class RelayVSRUpscaleFrames:
     CATEGORY = "RelayVSR"
     OUTPUT_NODE = True
 
-    def upscale(self, settings, images, fps, output_subfolder, filename_prefix, seed):
+    def upscale(self, settings, images, fps, output_subfolder, filename_prefix, seed, provider=""):
         base = temp_dir()
         base.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="relayvsr_frames_", dir=base) as tmp:
             input_video = Path(tmp) / "frames_lossless_rgb.mp4"
             _encode_images_to_video(images, fps, input_video)
-            dst, stats = _run_video(input_video, settings, output_subfolder, filename_prefix, seed)
+            dst, stats = _run_video(input_video, settings, output_subfolder, filename_prefix, seed, provider=provider)
             stats["frames_supplied"] = int(images.shape[0])
             stats["input_from_image_batch"] = True
             # The temporary input is removed; stats must not pretend this path persists.
             stats["input"] = "ComfyUI IMAGE batch (lossless RGB intermediate removed)"
-            dst.with_suffix(".json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf8")
+            provenance.optional_write(stats["provenance"], dst.with_suffix(".json").write_text,
+                                      json.dumps(stats, indent=2) + "\n", "utf8")
             return {"ui": make_preview(dst, stats),
-                    "result": (_video_from_file(dst), str(dst), json.dumps(stats, indent=2))}
+                    "result": (_relay_output(dst, settings, stats), str(dst), json.dumps(stats, indent=2))}
 
 
 class RelayVSRVideoToFrames:

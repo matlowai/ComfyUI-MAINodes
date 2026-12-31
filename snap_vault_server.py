@@ -54,6 +54,8 @@ from server import PromptServer
 from . import snap_privacy, snap_vault
 from .snap_ffmpeg import need as need_ffmpeg
 from .video_out import MAIVideoOut
+from . import mai_provenance as provenance
+from .signed_outputs import video_result
 
 routes = PromptServer.instance.routes
 asking = contextvars.ContextVar("snap_vault_asking", default=None)  # the ComfyUI user whose POST /prompt is being queued
@@ -166,12 +168,20 @@ def sweep():
 
 # ---- saver twins ----------------------------------------------------------------------------------------------------
 class MAISaveImageVault(nodes.SaveImage):
+    @classmethod
+    def INPUT_TYPES(cls):
+        schema = super().INPUT_TYPES()
+        schema["optional"] = provenance.options()
+        schema.setdefault("hidden", {})["unique_id"] = "UNIQUE_ID"
+        return schema
+
     DESCRIPTION = "Saves the images encrypted with their recipe inside (Snap's vault, for private takes where privacy is on)."
 
-    def save_images(self, images, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None):
+    def save_images(self, images, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None, unique_id=None, **options):
+        options = provenance.media_options(images, options)
         marks = run_marks()
         full, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix + self.prefix_append, self.output_dir, images[0].shape[1], images[0].shape[0])
-        results = []
+        results, statuses = [], []
         for n, image in enumerate(images):
             img = Image.fromarray(np.clip(255. * image.cpu().numpy(), 0, 255).astype(np.uint8))
             meta = None
@@ -184,10 +194,13 @@ class MAISaveImageVault(nodes.SaveImage):
             file = f"{filename.replace('%batch_num%', str(n))}_{counter:05}_.png"
             buf = io.BytesIO()
             img.save(buf, "PNG", pnginfo=meta, compress_level=self.compress_level)
-            seal_out(os.path.join(full, file), buf, marks)
-            results.append({"filename": file, "subfolder": subfolder, "type": self.type})
+            path = os.path.join(full, file)
+            branch = prompt if marks.get("metadata") is not False else None
+            final, status = seal_media(path, buf, marks, dict(options, prompt=branch, node_id=unique_id, warn_unknown=(n == 0)))
+            statuses.append(status)
+            results.append({"filename": final.name, "subfolder": subfolder, "type": self.type})
             counter += 1
-        return {"ui": {"images": results}, "result": (images,)}
+        return {"ui": {"images": results, "mai_provenance": provenance.statuses(statuses)}, "result": (images,)}
 
 
 class MAIPreviewImageVault(MAISaveImageVault):
@@ -196,10 +209,24 @@ class MAIPreviewImageVault(MAISaveImageVault):
     DESCRIPTION = "Previews the images, kept encrypted in temp/ (Snap's vault, for private takes where privacy is on)."
 
 
+def seal_media(path, buf, marks, options):
+    signed, status = provenance.sign_buffer(buf, os.path.splitext(path)[1], **options)
+    # The vault records the basename. Stage only ciphertext, with the intended name.
+    with provenance.staging(path) as temp:
+        encrypted = temp.with_name(os.path.basename(path))
+        seal_out(str(encrypted), signed, marks)
+        final = provenance.publish(encrypted, path)
+    if not status["signed"]:
+        provenance.optional_write(status, seal_out, str(final) + ".provenance.json",
+                                  json.dumps(status).encode(), marks)
+    return final, status
+
+
 class Sealing:
     """The video a vault twin saves: save_to renders into memory, then writes a container at the path."""
 
-    def __init__(self, video, marks):
+    def __init__(self, video, marks, **options):
+        self.options = options
         self.video, self.marks = video, marks
 
     def get_dimensions(self):
@@ -208,7 +235,7 @@ class Sealing:
     def save_to(self, path, **kw):
         buf = io.BytesIO()
         self.video.save_to(buf, **kw)
-        seal_out(path, buf, self.marks)
+        self.path, self.status = seal_media(path, buf, self.marks, self.options)
 
 
 def untagged(video):
@@ -229,6 +256,13 @@ class MAISaveVideoVault(SaveVideo):
     @classmethod
     def define_schema(cls):
         schema = super().define_schema()
+        schema.hidden.append(cio.Hidden.unique_id)
+        schema.inputs.extend([
+            cio.String.Input("provider", default="", optional=True),
+            cio.String.Input("system_version", default="", optional=True),
+            cio.Combo.Input("ai_action", options=list(provenance.ACTIONS),
+                            optional=True, tooltip=provenance.ACTION_HELP),
+        ])
         schema.node_id, schema.display_name = "MAISaveVideoVault", "Save Video (kept encrypted)"
         schema.description = "Saves the video encrypted with its recipe inside (Snap's vault, for private takes where privacy is on)."
         return schema
@@ -236,38 +270,52 @@ class MAISaveVideoVault(SaveVideo):
     @classmethod
     def execute(cls, video, **kwargs):
         marks = run_marks()
+        original = video
         if marks.get("metadata") is False:
             cls.hidden.prompt = cls.hidden.extra_pnginfo = None  # cls is this run's own clone
             if isinstance(video, InputImpl.VideoFromFile):
                 video = untagged(video)
-        out = super().execute(video=Sealing(video, marks), **kwargs)
-        out.args = (video,)
-        return out
+        options = {k: kwargs.pop(k) for k in provenance.options() if k in kwargs}
+        # Sign plaintext in Sealing. Never pass the encrypted file to a media signer.
+        sealed = Sealing(video, marks, prompt=cls.hidden.prompt, node_id=cls.hidden.unique_id,
+                         **provenance.video_options(original, options))
+        out = super().execute(video=sealed, **kwargs)
+        return video_result(out, video, sealed)
 
 
 class MAIVideoOutVault(MAIVideoOut):
     DESCRIPTION = "MAI Video Out kept encrypted, its meta.json and hold map too (Snap's vault, for private takes where privacy is on); no draft preview."
 
     def save(self, images, fps, filename_prefix, codec="h264", crf=18, audio=None, hold_map="", notes="", write_meta=True,
-             draft_preview=False, latent=None, draft_vae_name="taeh3", prompt=None, extra_pnginfo=None):
+             draft_preview=False, latent=None, draft_vae_name="taeh3", prompt=None, extra_pnginfo=None, unique_id=None, **options):
         marks, t0 = run_marks(), time.time()
         if marks.get("metadata") is False:
             prompt, extra_pnginfo, write_meta = None, None, False
         w, h = int(images.shape[2]), int(images.shape[1])
         full, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, folder_paths.get_output_directory(), w, h)
         file = f"{filename}_{counter:05}_.mp4"
-        metadata = {**(extra_pnginfo or {}), **({"prompt": prompt} if prompt is not None else {})}
+        metadata = {}
+        if provenance.metadata_enabled():
+            metadata.update(extra_pnginfo or {})
+            if prompt is not None:
+                metadata["prompt"] = prompt
         video = InputImpl.VideoFromComponents(Types.VideoComponents(images=images, audio=audio, frame_rate=Fraction(fps)))
-        Sealing(video, marks).save_to(os.path.join(full, file), format=Types.VideoContainer("mp4"), codec=Types.VideoCodec(codec), metadata=metadata or None, crf=crf)
-        base, sidecars, meta = os.path.join(full, f"{filename}_{counter:05}"), {}, {}
+        sealed = Sealing(video, marks, prompt=prompt, node_id=unique_id, **provenance.media_options(images, options))
+        sealed.save_to(os.path.join(full, file), format=Types.VideoContainer("mp4"), codec=Types.VideoCodec(codec), metadata=metadata or None, crf=crf)
+        file = sealed.path.name
+        base, sidecars, meta = str(sealed.path.with_suffix(""))[:-1], {}, {}
         if hold_map.strip():
-            seal_out(base + ".holdmap.json", json.dumps(json.loads(hold_map)).encode(), marks)
-            sidecars["holdmap"] = os.path.basename(base + ".holdmap.json")
+            if provenance.optional_write(sealed.status, lambda: seal_out(
+                    base + ".holdmap.json", json.dumps(json.loads(hold_map)).encode(), marks)):
+                sidecars["holdmap"] = os.path.basename(base + ".holdmap.json")
         if write_meta:
-            meta = {"file": file, "frames": int(images.shape[0]), "width": w, "height": h, "fps": fps, "codec": codec, "crf": crf, "audio": audio is not None,
-                    "notes": notes, "encode_s": round(time.time() - t0, 2), "sidecars": sidecars, "written": time.strftime("%Y-%m-%dT%H:%M:%S")}
-            seal_out(base + ".meta.json", json.dumps(meta, indent=1).encode(), marks)
-        return {"ui": {"images": [{"filename": file, "subfolder": subfolder, "type": "output"}], "animated": (True,)}, "result": (os.path.join(full, file), json.dumps(meta))}
+            meta = {"provenance": sealed.status, "file": file, "frames": int(images.shape[0]), "width": w, "height": h, "fps": fps, "codec": codec, "crf": crf, "audio": audio is not None,
+                    "notes": provenance.public_notes(notes), "encode_s": round(time.time() - t0, 2), "sidecars": sidecars, "written": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            provenance.optional_write(sealed.status, seal_out, base + ".meta.json",
+                                      json.dumps(meta, indent=1).encode(), marks)
+        return {"ui": {"images": [{"filename": file, "subfolder": subfolder, "type": "output"}], "animated": (True,),
+                       "mai_provenance": provenance.statuses([sealed.status])},
+                "result": (os.path.join(full, file), json.dumps(meta))}
 
 
 # ---- loader twins ---------------------------------------------------------------------------------------------------
@@ -319,7 +367,7 @@ class MAILoadAudioVault(LoadAudio):
         return cio.NodeOutput({"waveform": waveform.unsqueeze(0), "sample_rate": sample_rate})
 
 
-SAVERS = {"SaveImage": "MAISaveImageVault", "PreviewImage": "MAIPreviewImageVault", "SaveVideo": "MAISaveVideoVault", "MAIVideoOut": "MAIVideoOutVault"}
+SAVERS = {"MAIImageOut": "MAISaveImageVault", "MAIVideoOutVideo": "MAISaveVideoVault", "SaveImage": "MAISaveImageVault", "PreviewImage": "MAIPreviewImageVault", "SaveVideo": "MAISaveVideoVault", "MAIVideoOut": "MAIVideoOutVault"}
 LOADERS = {"LoadImage": "MAILoadImageVault", "LoadImageMask": "MAILoadImageMaskVault", "LoadVideo": "MAILoadVideoVault", "LoadAudio": "MAILoadAudioVault"}
 
 

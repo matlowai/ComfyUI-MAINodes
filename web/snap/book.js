@@ -1071,7 +1071,7 @@ export async function assemble(bookRef, { mode = "cut", width = 1280, height = 7
   const spec = clips.map(({ cut, video, image, ...c }) => ({ name: cut, ...(image ? { hold_s: c.seconds } : { in_s: c.in_s, ...(c.out_s != null ? { out_s: c.out_s } : {}), gain_db: c.gain_db }) }));
   g.cut = { class_type: "MAISnapCut", inputs: { ...inputs, plan: JSON.stringify(spec), width, height, fps } };
   const prefix = `video/snap_book/${book.id}_${mode}`;
-  g.save = { class_type: "SaveVideo", inputs: { filename_prefix: prefix, format: "auto", codec: "auto", video: ["cut", 0] } };
+  g.save = { class_type: "MAIVideoOutVideo", inputs: { ai_action: "altered", filename_prefix: prefix, format: "auto", codec: "auto", video: ["cut", 0] } };
   const title = name ?? `${mode === "cut" ? "The Cut" : "Animatic"} of ${book.body.name}: ${plural(clips.length, "cut")}`;
   const id = await K.queue(g, { group: groupOf(book), job: { kind: mode === "cut" ? "cut" : "board", title, about: { book: `book:${book.id}` }, by },
     extra: { snap_parent: { method: `book/${mode}`, options: { book: `book:${book.id}@${book.n}`, clips: clips.map(({ cut, take }) => ({ cut, ...(take ? { take } : {}) })) } } } });

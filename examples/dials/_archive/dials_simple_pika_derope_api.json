@@ -537,7 +537,7 @@
         0
       ]
     },
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "_meta": {
       "title": "Save Video"
     }

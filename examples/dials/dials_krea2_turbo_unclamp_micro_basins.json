@@ -565,7 +565,7 @@
     },
     {
       "id": 12,
-      "type": "SaveImage",
+      "type": "MAIImageOut",
       "title": "Save Image",
       "pos": [
         2380,
@@ -587,7 +587,7 @@
       ],
       "outputs": [],
       "properties": {
-        "Node name for S&R": "SaveImage"
+        "Node name for S&R": "MAIImageOut"
       },
       "widgets_values": [
         "krea2_turbo_unclamp_basins"

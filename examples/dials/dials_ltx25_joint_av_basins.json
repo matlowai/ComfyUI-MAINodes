@@ -953,7 +953,7 @@
     },
     {
       "id": 22,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "title": "Save LTX-2.5 Joint AV Clip",
       "pos": [
         2760,
@@ -975,7 +975,7 @@
       ],
       "outputs": [],
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "dials_ltx25_joint_av_basins",

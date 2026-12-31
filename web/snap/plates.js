@@ -141,9 +141,9 @@ function orbitGraph({ text, seed, wide, prefix, models, encoder }) {
     13: { class_type: "VAEDecode", inputs: { samples: ["12", 0], vae: ["2", 0] } },
     14: { class_type: "VAEDecodeAudio", inputs: { samples: ["12", 0], vae: ["3", 0] } },
     15: { class_type: "CreateVideo", inputs: { fps: 24.0, bit_depth: 8, color_space: "sRGB", chroma_subsampling: "auto", codec: "none", images: ["13", 0], audio: ["14", 0] } },
-    16: { class_type: "SaveVideo", inputs: { filename_prefix: `video/snap_plates/${prefix}`, format: "auto", "format.codec": "auto", codec: "auto", video: ["15", 0] } },
+    16: { class_type: "MAIVideoOutVideo", inputs: { filename_prefix: `video/snap_plates/${prefix}`, format: "auto", "format.codec": "auto", codec: "auto", video: ["15", 0] } },
     17: { class_type: "ImageFromBatch", inputs: { image: ["13", 0], batch_index: -1, length: 1 } },
-    18: { class_type: "SaveImage", inputs: { images: ["17", 0], filename_prefix: `snap_plates/${prefix}` }, _meta: { title: "last frame" } },
+    18: { class_type: "MAIImageOut", inputs: { images: ["17", 0], filename_prefix: `snap_plates/${prefix}` }, _meta: { title: "last frame" } },
     19: { class_type: "CLIPVisionLoader", inputs: { clip_name: encoder } },
     20: { class_type: "MAISnapCopyScore", inputs: { clip_vision: ["19", 0], reference: ["5", 0], images: ["17", 0] } },
   };

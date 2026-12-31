@@ -132,7 +132,7 @@ const PACK = {
   save_image: {
     kit: "image", title: "Save", icon: "⬇", hue: 170,
     blurb: "saves the picture to output/",
-    nodes: [{ key: "save", type: "SaveImage", title: "Save image", values: { filename_prefix: "image/dials_image" } }],
+    nodes: [{ key: "save", type: "MAIImageOut", title: "Save image", values: { filename_prefix: "image/dials_image" } }],
     needs: { image: ["save", "images"] },
     face: [["save", "filename_prefix", "saves as"]],
   },
@@ -153,7 +153,7 @@ const PACK = {
   save_video: {
     kit: "video", title: "Save", icon: "⬇", hue: 170,
     blurb: "saves the video to output/",
-    nodes: [{ key: "save", type: "SaveVideo", title: "Save video", values: { filename_prefix: "video/dials_simple" } }],
+    nodes: [{ key: "save", type: "MAIVideoOutVideo", title: "Save video", values: { filename_prefix: "video/dials_simple" } }],
     needs: { video: ["save", "video"] },
     face: [["save", "filename_prefix", "saves as"]],
   },

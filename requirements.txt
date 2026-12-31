@@ -1,0 +1,2 @@
+cryptography>=42
+c2pa-python>=0.39.2,<0.40

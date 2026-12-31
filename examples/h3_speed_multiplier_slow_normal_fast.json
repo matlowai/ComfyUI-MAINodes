@@ -660,15 +660,15 @@
       },
       "widgets_values": [
         24.0,
-        "8",
-        "auto",
+        8,
+        "sRGB",
         "auto",
         "auto"
       ]
     },
     {
       "id": 15,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2340,
         250
@@ -697,7 +697,7 @@
       ],
       "title": "Save 1.0x Normal (73f)",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_speed_1p0x_normal_73f",
@@ -1347,15 +1347,15 @@
       },
       "widgets_values": [
         24.0,
-        "8",
-        "auto",
+        8,
+        "sRGB",
         "auto",
         "auto"
       ]
     },
     {
       "id": 32,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2760,
         660
@@ -1384,7 +1384,7 @@
       ],
       "title": "Save 0.5x Slow G2",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_speed_0p5x_slow_g2_158f",
@@ -2034,15 +2034,15 @@
       },
       "widgets_values": [
         24.0,
-        "8",
-        "auto",
+        8,
+        "sRGB",
         "auto",
         "auto"
       ]
     },
     {
       "id": 52,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2760,
         1260
@@ -2071,7 +2071,7 @@
       ],
       "title": "Save 2.0x Fast D2",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_speed_2p0x_fast_d2_39f",

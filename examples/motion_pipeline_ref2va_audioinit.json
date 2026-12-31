@@ -1367,7 +1367,7 @@
   },
   {
    "id": 92,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     3740,
     60
@@ -1396,7 +1396,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_ref2va_audioinit_baseline",
@@ -1996,7 +1996,7 @@
   },
   {
    "id": 215,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     6960,
     60
@@ -2025,7 +2025,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_ref2va_audioinit_recovered",
@@ -2035,7 +2035,7 @@
   },
   {
    "id": 9105,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     6960,
     278
@@ -2064,7 +2064,7 @@
    ],
    "title": "Save (seeded foley)",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_ref2va_audioinit_seededfoley",

@@ -284,7 +284,7 @@
     }
   },
   "17": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_penguin_story_base",
       "format": "auto",
@@ -332,7 +332,7 @@
     }
   },
   "20": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_penguin_story_var1_royal",
       "format": "auto",
@@ -380,7 +380,7 @@
     }
   },
   "23": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_penguin_story_var2_crystal",
       "format": "auto",
@@ -428,7 +428,7 @@
     }
   },
   "30": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_penguin_story_var3_explorer",
       "format": "auto",

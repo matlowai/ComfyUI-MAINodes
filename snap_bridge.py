@@ -1025,12 +1025,15 @@ async def search(request):
 # other node that asks for them still runs, and the take names it: "writes metadata anyway" (SNAP-R38). Every prompt is
 # also checked for private and NSFW files, for the take's lock badge and the export filter (SNAP-R37), and rated from its
 # text and the files it loads, for the take's rating (SNAP-R39).
-class MAISaveImagePrivate(nodes.SaveImage):
+from .signed_outputs import MAIImageOut, MAIVideoOutVideo
+
+
+class MAISaveImagePrivate(MAIImageOut):
     DESCRIPTION = "Saves the images to your ComfyUI output directory without the prompt and workflow in the file (Snap saves with it while metadata is off)."
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": nodes.SaveImage.INPUT_TYPES()["required"]}
+        return {"required": nodes.SaveImage.INPUT_TYPES()["required"], "optional": MAIImageOut.INPUT_TYPES()["optional"]}
 
 
 class MAIPreviewImagePrivate(nodes.PreviewImage):
@@ -1039,7 +1042,7 @@ class MAIPreviewImagePrivate(nodes.PreviewImage):
         return {"required": nodes.PreviewImage.INPUT_TYPES()["required"]}
 
 
-class MAISaveVideoPrivate(SaveVideo):
+class MAISaveVideoPrivate(MAIVideoOutVideo):
     @classmethod
     def define_schema(cls):
         schema = super().define_schema()
@@ -1059,7 +1062,12 @@ class MAISaveVideoPrivate(SaveVideo):
             out = os.path.join(folder_paths.get_temp_directory(), f"snap_nometa_{uuid.uuid4().hex}{ext}")
             need_ffmpeg()
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0", "-map_metadata", "-1", "-c", "copy", out], check=True, timeout=600)
+            original = video
             video = InputImpl.VideoFromFile(out)
+            if getattr(original, "_mai_relay_system", None):
+                kwargs.setdefault("system_version", original._mai_relay_system)
+                if kwargs.get("ai_action", "auto") == "auto":
+                    kwargs["ai_action"] = "altered"
         return super().execute(video=video, **kwargs)
 
 
@@ -1074,7 +1082,7 @@ class MAIVideoOutPrivate(MAIVideoOut):
         return super().save(*args, **{**kwargs, "write_meta": False})
 
 
-PRIVATE_SAVES = {"SaveImage": "MAISaveImagePrivate", "PreviewImage": "MAIPreviewImagePrivate", "SaveVideo": "MAISaveVideoPrivate", "MAIVideoOut": "MAIVideoOutPrivate"}
+PRIVATE_SAVES = {"MAIImageOut": "MAISaveImagePrivate", "MAIVideoOutVideo": "MAISaveVideoPrivate", "SaveImage": "MAISaveImagePrivate", "PreviewImage": "MAIPreviewImagePrivate", "SaveVideo": "MAISaveVideoPrivate", "MAIVideoOut": "MAIVideoOutPrivate"}
 
 
 def writes_metadata(class_type):

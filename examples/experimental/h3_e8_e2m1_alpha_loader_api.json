@@ -241,7 +241,7 @@
     }
   },
   "17": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_alpha_v04_surgical",
       "format": "auto",

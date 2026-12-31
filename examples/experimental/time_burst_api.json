@@ -217,7 +217,7 @@
   }
  },
  "541": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "540",
@@ -225,7 +225,8 @@
    ],
    "format": "auto",
    "codec": "auto",
-   "filename_prefix": "video/time_burst"
+   "filename_prefix": "video/time_burst",
+   "ai_action": "altered"
   },
   "_meta": {
    "title": "ARM NOISEINIT-CTRL: pure temporal inpaint, NO guide, no adapter, FULL schedule from sigma 1.0 - what the guide is measured against"

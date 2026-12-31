@@ -27,7 +27,7 @@ const out = path.join(CFG.out, "ui"); const R = {};
   const call = (name, args) => page.evaluate(([n, a]) => window.__tools.callTool(n, a).catch((e) => ({ error: e.message })), [name, args]);
   const state = () => page.evaluate(async () => {
     const E = window.__snap.engine, keys = E.state().bricks.map((b) => b.key), up = keys.find((k) => ["image_upscale", "image_resize"].includes(k));
-    const p = (await app.graphToPrompt()).output, save = Object.entries(p).find(([, n]) => n.class_type === "SaveImage")[1];
+    const p = (await app.graphToPrompt()).output, save = Object.entries(p).find(([, n]) => n.class_type === "MAIImageOut")[1];
     const el = up && document.querySelector(`.snap-brick[data-brick="${up}"]`);
     return { keys, up, saveFrom: p[save.inputs.images[0]]?.class_type, scaleBy: Object.values(p).find((n) => n.class_type === "ImageScaleBy")?.inputs.scale_by ?? null,
       headline: el?.querySelector(".snap-headline")?.textContent ?? null, on: el?.querySelector(".snap-inline button.on")?.textContent ?? null, chip: el?.querySelector(".snap-method")?.textContent ?? null,

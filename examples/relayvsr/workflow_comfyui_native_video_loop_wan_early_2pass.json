@@ -193,7 +193,7 @@
     },
     {
       "id": 5,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         1560,
         150
@@ -263,13 +263,17 @@
         "video/relayvsr",
         "auto",
         "auto",
-        "auto"
+        "auto",
+        "",
+        "",
+        "altered"
       ],
       "widgets_values_named": {
         "filename_prefix": "video/dials_simple",
         "format": "auto",
         "format.codec": "auto",
-        "codec": "auto"
+        "codec": "auto",
+        "ai_action": "altered"
       }
     }
   ],

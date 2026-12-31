@@ -254,3 +254,17 @@ def test_showcase_workflows_api_and_webui_contract() -> None:
             assert len(n["widgets_values"]) == len(expected_widgets), (
                 f"{ct} widget count mismatch: {len(n['widgets_values'])} vs {len(expected_widgets)}"
             )
+
+
+def test_speed_create_video_presets():
+    """Keep both examples aligned with the numeric 8-bit and sRGB input types."""
+    for folder in (REPO_ROOT / "examples", REPO_ROOT / "examples" / "experimental"):
+        stem = "h3_speed_multiplier_slow_normal_fast"
+        api = json.loads((folder / (stem + "_api.json")).read_text(encoding="utf-8"))
+        canvas = json.loads((folder / (stem + ".json")).read_text(encoding="utf-8"))
+        widgets = {str(n["id"]): n["widgets_values"] for n in canvas["nodes"] if n["type"] == "CreateVideo"}
+        assert len(widgets) == 3
+        for key, values in widgets.items():
+            args = api[key]["inputs"]
+            assert args["bit_depth"] == 8 and args["color_space"] == "sRGB"
+            assert values == [args[k] for k in ("fps", "bit_depth", "color_space", "chroma_subsampling", "codec")]

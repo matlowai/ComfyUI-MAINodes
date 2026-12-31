@@ -418,7 +418,7 @@
     }
   },
   "92": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/mainodes_ref2va_audioinit_baseline",
       "format": "auto",
@@ -664,7 +664,7 @@
     }
   },
   "215": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/mainodes_ref2va_audioinit_recovered",
       "format": "auto",
@@ -679,7 +679,7 @@
     }
   },
   "9105": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/mainodes_ref2va_audioinit_seededfoley",
       "format": "auto",

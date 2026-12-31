@@ -185,7 +185,7 @@
     }
   },
   "14": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/geiru_demo_01_shot1_room_a",
       "format": "auto",
@@ -337,7 +337,7 @@
     }
   },
   "23": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/geiru_demo_01_shot2_cutaway_b",
       "format": "auto",
@@ -515,7 +515,7 @@
     }
   },
   "33": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/geiru_demo_01_shot3_return_a",
       "format": "auto",

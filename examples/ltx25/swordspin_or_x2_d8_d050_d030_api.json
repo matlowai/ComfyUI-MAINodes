@@ -260,7 +260,7 @@
   }
  },
  "9023": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "9022",
@@ -268,7 +268,8 @@
    ],
    "filename_prefix": "video/ltx25up/swordspin_or_x2_d8_d050_d030",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "ai_action": "altered"
   }
  }
 }

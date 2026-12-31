@@ -50,7 +50,7 @@ const OLD = JSON.parse(fs.readFileSync(CFG.fixture("old_snap_workflow_u19.json")
   R.compare = {
     prompt: render(R.up) === render(R.onBefore), seed: JSON.stringify(of(R.up, "RandomNoise").map(([, n]) => n.inputs)) === JSON.stringify(of(R.onBefore, "RandomNoise").map(([, n]) => n.inputs)),
     relay: JSON.stringify(of(R.up, "RelayVSRModelSettings").map(([, n]) => n.inputs)) === JSON.stringify(of(R.onBefore, "RelayVSRModelSettings").map(([, n]) => n.inputs)),
-    save: of(R.up, "SaveVideo").map(([id, n]) => [id.includes(":"), n.inputs.filename_prefix, R.up[n.inputs.video[0]]?.type]),
+    save: of(R.up, "MAIVideoOutVideo").map(([id, n]) => [id.includes(":"), n.inputs.filename_prefix, R.up[n.inputs.video[0]]?.type]),
     switches: of(R.up, "CustomCombo").length, classes: Object.values(R.up).length - Object.values(R.onBefore).length,
   };
   await page.screenshot({ path: path.join(out, "111-u20-upgraded.png") });
@@ -62,7 +62,7 @@ const OLD = JSON.parse(fs.readFileSync(CFG.fixture("old_snap_workflow_u19.json")
   // the switch off: the upgrade adds Upscale bypassed (the brick was there) and Save fed by the Render through it
   await page.evaluate(() => window.__snap.engine.setValue("render", "render", "upscale", "off")); await page.waitForTimeout(300);
   await page.evaluate(() => window.__snap.engine.upgrade()); await page.waitForTimeout(1500);
-  R.offUpgrade = await page.evaluate(async () => { const E = window.__snap.engine, out = (await app.graphToPrompt()).output, save = Object.values(out).find((n) => n.class_type === "SaveVideo");
+  R.offUpgrade = await page.evaluate(async () => { const E = window.__snap.engine, out = (await app.graphToPrompt()).output, save = Object.values(out).find((n) => n.class_type === "MAIVideoOutVideo");
     return { bricks: E.state().bricks.map((x) => x.key), off: document.querySelector('.snap-brick[data-brick="upscale"]')?.classList.contains("off"), relayQueued: Object.values(out).some((n) => n.class_type === "RelayVSRUpscaleVideo"), saveFrom: String(save.inputs.video[0]).includes(":") }; });
   R.queue = q; R.errors = errs;
   fs.writeFileSync(path.join(out, "test_compat_result.json"), JSON.stringify({ ...R, before: undefined, after: undefined, onBefore: undefined, up: undefined }, null, 1));

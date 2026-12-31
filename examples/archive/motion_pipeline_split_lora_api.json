@@ -282,7 +282,7 @@
     }
   },
   "92": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "video": [
         "130",
@@ -558,7 +558,7 @@
     }
   },
   "215": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "video": [
         "214",

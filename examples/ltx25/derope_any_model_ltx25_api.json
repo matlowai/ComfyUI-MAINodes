@@ -225,7 +225,7 @@
   }
  },
  "9024": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "9023",
@@ -233,7 +233,8 @@
    ],
    "filename_prefix": "video/derope_any_ltx25_dilated",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "ai_action": "altered"
   }
  },
  "9027": {
@@ -252,7 +253,7 @@
   }
  },
  "9028": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "9027",
@@ -260,7 +261,8 @@
    ],
    "filename_prefix": "video/derope_any_ltx25_recovered",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "ai_action": "altered"
   }
  },
  "9040": {

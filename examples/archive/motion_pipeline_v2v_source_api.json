@@ -392,7 +392,7 @@
   }
  },
  "319": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "318",
@@ -400,7 +400,8 @@
    ],
    "filename_prefix": "video/mainodes_v2v_source_recovered",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "ai_action": "altered"
   },
   "_meta": {
    "title": "SaveVideo (the deliverable)"
@@ -425,7 +426,7 @@
   }
  },
  "321": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "320",
@@ -433,7 +434,8 @@
    ],
    "filename_prefix": "video/mainodes_v2v_source_dilated",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "ai_action": "altered"
   },
   "_meta": {
    "title": "SaveVideo (inspection copy)"
@@ -484,7 +486,7 @@
   }
  },
  "325": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "324",

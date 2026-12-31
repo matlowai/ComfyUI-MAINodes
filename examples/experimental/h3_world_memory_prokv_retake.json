@@ -1306,7 +1306,7 @@
     },
     {
       "id": 24,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         4000,
         500
@@ -1335,7 +1335,7 @@
       ],
       "title": "Save Retake Video",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_world_memory_prokv_retake",

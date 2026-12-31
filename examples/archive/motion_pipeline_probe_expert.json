@@ -408,7 +408,7 @@
   },
   {
    "id": 92,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     529.3816487426757,
     4466.255195938108
@@ -1406,7 +1406,7 @@
   },
   {
    "id": 212,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     2940,
     4500
@@ -1433,7 +1433,7 @@
     }
    ],
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_probex_dilated",
@@ -1532,7 +1532,7 @@
   },
   {
    "id": 215,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     3220,
     4820
@@ -1559,7 +1559,7 @@
     }
    ],
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_probex_recovered",
@@ -1656,7 +1656,7 @@
   },
   {
    "id": 218,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     1400,
     5100
@@ -1683,7 +1683,7 @@
     }
    ],
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_probex_oraclemap",

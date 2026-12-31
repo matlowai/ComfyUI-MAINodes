@@ -154,7 +154,7 @@
     }
   },
   "19": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/dials/pika_rack",
       "format": "mp4",

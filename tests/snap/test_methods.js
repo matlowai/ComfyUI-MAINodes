@@ -36,7 +36,7 @@ const MINE_MODELS = [{ file: "UltraSharpV2.safetensors", folder: "upscale_models
   const E = (fn, arg) => page.evaluate(fn, arg);
   const state = () => E(async () => {
     const e = window.__snap.engine, keys = e.state().bricks.map((x) => x.key), up = keys.find((k) => ["image_upscale", "image_resize"].includes(k));
-    const p = (await app.graphToPrompt()).output, save = Object.values(p).find((n) => n.class_type === "SaveImage"), from = (n, input) => (n.inputs[input] ? p[n.inputs[input][0]]?.class_type : null);
+    const p = (await app.graphToPrompt()).output, save = Object.values(p).find((n) => n.class_type === "MAIImageOut"), from = (n, input) => (n.inputs[input] ? p[n.inputs[input][0]]?.class_type : null);
     window.__snap.view.render(null);
     const el = up && document.querySelector(`.snap-brick[data-brick="${up}"]`);
     const scale = Object.values(p).find((n) => n.class_type === "ImageScaleBy");

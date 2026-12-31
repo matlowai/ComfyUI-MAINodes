@@ -360,7 +360,7 @@
     }
   },
   "23": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/kvdeck_demo_02_shot2_cutaway_b",
       "format": "auto",
@@ -629,7 +629,7 @@
     }
   },
   "35": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/kvdeck_demo_02_shot3_return_a",
       "format": "auto",

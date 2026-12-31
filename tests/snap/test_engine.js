@@ -35,7 +35,7 @@ async function pageTest(example) {
   r.edgesOnlyExample = we.filter((e) => !ge.includes(e));
   // U20: the Render gives VIDEO; Upscale (RelayVSR) and Save are bricks after it, so the prompt's outer nodes chain them
   const of = (type) => Object.keys(output).find((k) => output[k].class_type === type);
-  r.chain = { saveFrom: output[output[of("SaveVideo")]?.inputs.video?.[0]]?.class_type, upscaleFrom: String(output[of("RelayVSRUpscaleVideo")]?.inputs.video?.[0]).split(":").length, outerSave: !of("SaveVideo")?.includes(":") };
+  r.chain = { saveFrom: output[output[of("MAIVideoOutVideo")]?.inputs.video?.[0]]?.class_type, upscaleFrom: String(output[of("RelayVSRUpscaleVideo")]?.inputs.video?.[0]).split(":").length, outerSave: !of("MAIVideoOutVideo")?.includes(":") };
   r.describe = E.describe();
 
   // undo the last snap (Save), then redo

@@ -7,7 +7,7 @@
                      decoded from the LATENT through the tiny VAE (taeh3 in
                      models/vae_approx), loaded only when the toggle is on and
                      released right after. Nothing is loaded or computed unless
-                     asked: the default is exactly Create Video + Save Video.
+                     asked: the final encode is signed locally.
   MAILoadVideoPath   a video by path (absolute, or relative to input/) -> VIDEO.
   MAISelectEveryNth  every n-th frame from an offset -> IMAGE (exact recovery's
                      uniform cousin), replacing the last VHS node in our graphs.
@@ -23,6 +23,11 @@ from fractions import Fraction
 
 import torch
 
+if __package__:
+    from . import mai_provenance as provenance
+else:
+    import mai_provenance as provenance
+
 
 def _graph_summary(prompt):
     """What ran, read out of the executing graph: seeds, models, LoRAs, steps.
@@ -37,6 +42,8 @@ def _graph_summary(prompt):
         ct, ins = node.get("class_type", ""), node.get("inputs", {})
         def lit(k):
             v = ins.get(k)
+            if isinstance(v, str) and ("/" in v or chr(92) in v):
+                return v.replace(chr(92), "/").split("/")[-1]
             return None if isinstance(v, list) else v
         if "noise_seed" in ins and lit("noise_seed") is not None:
             out["seeds"].append(lit("noise_seed"))
@@ -106,7 +113,8 @@ class MAIVideoOut:
             "latent": ("LATENT", {"tooltip": "the sampled latent, for the draft preview only"}),
             "draft_vae_name": ("STRING", {"default": "taeh3",
                                "tooltip": "file stem under models/vae_approx used for the draft"}),
-        }, "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}}
+            **provenance.options(),
+        }, "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}}
 
     RETURN_TYPES = ("STRING", "STRING")
     RETURN_NAMES = ("path", "meta_json")
@@ -116,7 +124,7 @@ class MAIVideoOut:
 
     def save(self, images, fps, filename_prefix, codec="h264", crf=18, audio=None, hold_map="",
              notes="", write_meta=True, draft_preview=False, latent=None, draft_vae_name="taeh3",
-             prompt=None, extra_pnginfo=None):
+             prompt=None, extra_pnginfo=None, unique_id=None, **options):
         import folder_paths
         from comfy_api.latest import InputImpl, Types
         t0 = time.time()
@@ -128,47 +136,51 @@ class MAIVideoOut:
         video = InputImpl.VideoFromComponents(
             Types.VideoComponents(images=images, audio=audio, frame_rate=Fraction(fps)))
         metadata = {}
-        if extra_pnginfo:
-            metadata.update(extra_pnginfo)
-        if prompt is not None:
-            metadata["prompt"] = prompt
-        video.save_to(path, format=Types.VideoContainer("mp4"), codec=Types.VideoCodec(codec),
-                      metadata=metadata or None, crf=crf)
+        if provenance.metadata_enabled():
+            metadata.update(extra_pnginfo or {})
+            if prompt is not None:
+                metadata["prompt"] = prompt
+        signing = dict(prompt=prompt, node_id=unique_id, **options)
+        final, status = provenance.save_video(
+            video, path, provenance.media_options(images, signing), format=Types.VideoContainer("mp4"),
+            codec=Types.VideoCodec(codec), metadata=metadata or None, crf=crf)
+        path, file = str(final), final.name
+        statuses = [status]
         results = [{"filename": file, "subfolder": subfolder, "type": "output"}]
-        base = os.path.join(full, f"{filename}_{counter:05}_")
+        base = str(final.with_suffix(""))
         sidecars = {}
         if hold_map.strip():
-            hp = _unique(base[:-1] + ".holdmap", ".json")   # <prefix>_00001.holdmap.json
-            with open(hp, "w", encoding="utf-8") as f:
-                json.dump(json.loads(hold_map), f)
-            sidecars["holdmap"] = os.path.basename(hp)
+            hp = _unique(base[:-1] + ".holdmap", ".json")
+            if provenance.optional_write(status, lambda: provenance.write_json(hp, json.loads(hold_map))):
+                sidecars["holdmap"] = os.path.basename(hp)
         draft = None
         if draft_preview and latent is not None:
             try:
                 td = time.time()
-                draft = self._draft(latent, draft_vae_name, fps, base[:-1] + "_draft", full, subfolder)
+                draft, draft_status = self._draft(latent, draft_vae_name, fps, base[:-1] + "_draft",
+                                                  full, subfolder, signing)
+                statuses.append(draft_status)
                 draft["seconds"] = round(time.time() - td, 2)
                 results.append(draft)
             except Exception as e:                      # a preview must never cost the render
                 print(f"[MAINodes] MAIVideoOut draft preview skipped: {type(e).__name__}: {e}")
         meta = {}
         if write_meta:                                  # written last, so it can name the draft
-            meta = {"file": file, "frames": int(images.shape[0]), "width": w, "height": h,
+            meta = {"provenance": status, "file": file, "frames": int(images.shape[0]), "width": w, "height": h,
                     "fps": fps, "codec": codec, "crf": crf, "audio": audio is not None,
-                    "notes": notes, "encode_s": round(time.time() - t0, 2),
-                    "graph": _graph_summary(prompt), "sidecars": sidecars,
+                    "notes": provenance.public_notes(notes), "encode_s": round(time.time() - t0, 2),
+                    "graph": _graph_summary(provenance.upstream(prompt, unique_id) if unique_id is not None else prompt), "sidecars": sidecars,
                     "draft": (draft["filename"] if draft else None),
                     "draft_s": (draft["seconds"] if draft else None),
                     "written": time.strftime("%Y-%m-%dT%H:%M:%S")}
             mp = _unique(base[:-1] + ".meta", ".json")
-            with open(mp, "w", encoding="utf-8") as f:
-                json.dump(meta, f, indent=1)
+            provenance.optional_write(status, provenance.write_json, mp, meta)
         print(f"[MAINodes] MAIVideoOut -> {path}" + (f" (+{', '.join(sidecars.values())})" if sidecars else ""))
-        return {"ui": {"images": results, "animated": (True,)},
+        return {"ui": {"images": results, "animated": (True,), "mai_provenance": provenance.statuses(statuses)},
                 "result": (path, json.dumps(meta))}
 
     @staticmethod
-    def _draft(latent, vae_stem, fps, draft_base, full, subfolder):
+    def _draft(latent, vae_stem, fps, draft_base, full, subfolder, signing):
         """Decode through the tiny VAE in models/vae_approx, loaded for this call only."""
         import folder_paths
         import comfy.utils
@@ -196,9 +208,10 @@ class MAIVideoOut:
         video = InputImpl.VideoFromComponents(
             Types.VideoComponents(images=frames, audio=None, frame_rate=Fraction(fps)))
         out = _unique(draft_base, ".mp4")
-        video.save_to(out, format=Types.VideoContainer("mp4"), codec=Types.VideoCodec("h264"), crf=23)
+        out, status = provenance.save_video(video, out, signing, format=Types.VideoContainer("mp4"),
+                                             codec=Types.VideoCodec("h264"), crf=23)
         print(f"[MAINodes] MAIVideoOut draft: {frames.shape[0]} frames through {name} in {time.time() - t0:.1f} s -> {out}")
-        return {"filename": os.path.basename(out), "subfolder": subfolder, "type": "output"}
+        return {"filename": os.path.basename(out), "subfolder": subfolder, "type": "output"}, status
 
 
 class MAILoadVideoPath:

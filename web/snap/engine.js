@@ -555,7 +555,7 @@ export async function upgrade() {
   const old = node(was.node), bp = await fetchBlueprint(RENDER_BLUEPRINT), olds = inner(old);
   if (!bp.nodes[0].outputs?.some((o) => o.type === "VIDEO")) throw new Error("This ComfyUI still serves the older H3 blueprint (it keeps blueprints from its start): restart it, then upgrade");
   const kept = (type) => valuesOf(olds.find((x) => x.type === type));
-  const relay = { settings: kept("RelayVSRModelSettings"), upscale: kept("RelayVSRUpscaleVideo") }, save = { save: kept("SaveVideo") };
+  const relay = { settings: kept("RelayVSRModelSettings"), upscale: kept("RelayVSRUpscaleVideo") }, save = { save: kept(olds.some(n => n.type === "MAIVideoOutVideo") ? "MAIVideoOutVideo" : "SaveVideo") };
   const on = was.upscale === "RelayVSR 2x", upscale = on || !!brick("upscale");
   app.canvas.emitBeforeChange();
   try {

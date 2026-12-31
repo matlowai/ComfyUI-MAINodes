@@ -71,7 +71,7 @@
     }
   },
   "5": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "video": [
         "4",
@@ -79,7 +79,8 @@
       ],
       "filename_prefix": "video/relayvsr",
       "format": "auto",
-      "codec": "auto"
+      "codec": "auto",
+      "ai_action": "altered"
     }
   }
 }

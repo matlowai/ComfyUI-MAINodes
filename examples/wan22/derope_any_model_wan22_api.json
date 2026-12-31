@@ -187,7 +187,7 @@
   }
  },
  "17": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "16",
@@ -195,7 +195,8 @@
    ],
    "filename_prefix": "video/panrun_any_wan22_dilated",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "ai_action": "altered"
   }
  },
  "18": {
@@ -227,7 +228,7 @@
   }
  },
  "20": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "19",
@@ -235,7 +236,8 @@
    ],
    "filename_prefix": "video/panrun_any_wan22",
    "format": "auto",
-   "codec": "auto"
+   "codec": "auto",
+   "ai_action": "altered"
   }
  },
  "21": {

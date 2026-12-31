@@ -538,7 +538,7 @@
     },
     {
       "id": 12,
-      "type": "SaveImage",
+      "type": "MAIImageOut",
       "title": "Save Z-Image 2D Basins",
       "pos": [
         2160,
@@ -560,7 +560,7 @@
       ],
       "outputs": [],
       "properties": {
-        "Node name for S&R": "SaveImage"
+        "Node name for S&R": "MAIImageOut"
       },
       "widgets_values": [
         "dials_zimage_4s_2d_basins"

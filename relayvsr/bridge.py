@@ -7,6 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from .relay_looping.spec import LoopSpec
+if "." in (__package__ or ""):
+    from .. import mai_provenance as provenance
+else:
+    import mai_provenance as provenance
 from pathlib import Path
 from typing import Callable, Optional
 import json
@@ -181,6 +185,17 @@ class Settings:
             # to each other at 1280x704 -> 2560x1408. Wan loops outside single GPU were not run.
             if lab.wan.active and self.mode != "single GPU" and not lab.allow_advanced_modes:
                 raise ValueError("Wan loops with SP/offload are unvalidated. Use single GPU, or explicitly allow_advanced_modes after review.")
+
+
+def system_label(variant, report=None):
+    """Describe the worker's actual quantization, never infer it from a filename."""
+    label = "RelayVSR " + variant
+    installed = report.get("installed") if isinstance(report, dict) else None
+    weights = installed.get("weights") if isinstance(installed, dict) else None
+    mode = weights.get("mode") if isinstance(weights, dict) else None
+    if mode in QUANT_WAN:
+        label += " + Wan " + mode
+    return label
 
 
 def resolve_wan(root: Path, settings: Settings) -> tuple[Path, Path | None]:
@@ -372,7 +387,7 @@ def _preflight_input(input_path: Path) -> None:
 
 
 def process_video(input_file: str | Path, settings: Settings, *, output_subfolder: str = "relayvsr",
-                  filename_prefix: str = "relayvsr_x2", seed: int = 42,
+                  filename_prefix: str = "relayvsr_x2", seed: int = 42, provider: str = "",
                   check_interrupt: Optional[Callable[[], None]] = None,
                   on_line: Optional[Callable[[str], None]] = None, base: Path | None = None) -> tuple[Path, dict]:
     settings.validate()
@@ -402,6 +417,7 @@ def process_video(input_file: str | Path, settings: Settings, *, output_subfolde
         cmd = build_command(root, settings, source, raw, cfg, seed)
         lab = LoopSpec.from_value(settings.loop_experiment)
         worker_env = _environment(root, settings)
+        retained = None
         report_file = tmpdir / "loop_result.json"
         if lab.mode != "off":
             spec_file = tmpdir / "loop_spec.json"
@@ -427,23 +443,28 @@ def process_video(input_file: str | Path, settings: Settings, *, output_subfolde
                             raise RuntimeError(f"Selected {target} stage never executed any extra block calls")
             if not raw.is_file() or raw.stat().st_size == 0:
                 raise RuntimeError("LightX2V returned success but the output video was not written. Check your LightX2V version and console output.")
+            ready = raw
             audio_note = "not requested"
             if settings.preserve_audio:
                 ffmpeg = shutil.which("ffmpeg")
                 if ffmpeg:
                     _audio_remux(raw, source, muxed, ffmpeg, log)
-                    muxed.replace(final)
+                    ready = muxed
                     audio_note = "source audio remuxed as AAC where present"
                 else:
                     log("ffmpeg not found; output saved without source audio. Install ffmpeg to preserve MiniMax-H3 audio.")
-                    raw.replace(final)
                     audio_note = "ffmpeg not installed; audio not preserved"
-            else:
-                raw.replace(final)
+            # Hand off the completed encode before cleanup. A failed publication
+            # must retain this file even if the output directory is out of space.
+            retained = ready
+            final, disclosure = provenance.finish(ready, final, provider=provider,
+                                                   system_version=system_label(settings.variant, loop_result),
+                                                   ai_action="altered")
+            retained = None
             seconds = time.perf_counter() - started
-            stats = {"variant": settings.variant, "scale": settings.output_scale,
+            stats = {"provenance": disclosure, "variant": settings.variant, "scale": settings.output_scale,
                      "mode": settings.mode, "gpu_ids": settings.gpu_ids, "seed": int(seed),
-                     "input": str(source), "output": str(final), "elapsed_seconds": round(seconds, 3),
+                     "input": Path(source).name, "output": final.name, "elapsed_seconds": round(seconds, 3),
                      "audio": audio_note, "block_loop_mode": lab.mode,
                      "block_loop": {"extra_block_calls": loop_result.get("extra_block_calls"),
                                     "installed": loop_result.get("installed")} if loop_result else None,
@@ -451,9 +472,9 @@ def process_video(input_file: str | Path, settings: Settings, *, output_subfolde
                      "queue_size": settings.queue_size, "compile": settings.compile_model, "warmup": settings.warmup,
                      "codec": settings.codec, "crf": settings.crf},
                      "note": "Elapsed includes model load/warmup/encode; not comparable to upstream inference-only FPS."}
-            (final.with_suffix(".json")).write_text(json.dumps(stats, indent=2) + "\n", encoding="utf8")
-            if loop_result is not None:
-                (final.with_suffix(".loop.json")).write_text(json.dumps(loop_result, indent=2) + "\n", encoding="utf8")
+            provenance.optional_write(disclosure, provenance.write_json, final.with_suffix(".json"), stats)
+            if loop_result is not None and provenance.optional_write(
+                    disclosure, provenance.write_json, final.with_suffix(".loop.json"), loop_result):
                 log(f"Loop report: {final.with_suffix('.loop.json')}")
             log(f"Saved: {final}")
             return final, stats
@@ -471,13 +492,16 @@ def process_video(input_file: str | Path, settings: Settings, *, output_subfolde
                         log(f"WARNING: could not retain failed loop report: {report_error}")
             raise
         finally:
-            raw.unlink(missing_ok=True)
-            muxed.unlink(missing_ok=True)
+            for scratch in (raw, muxed):
+                if scratch != retained:
+                    scratch.unlink(missing_ok=True)
 
 
 def make_preview(path: Path, stats: dict) -> dict:
     base = output_dir()
     result = {"text": (f"RelayVSR {stats['variant']} → {path} ({stats['elapsed_seconds']}s)",)}
+    if "provenance" in stats:
+        result["mai_provenance"] = provenance.statuses([stats["provenance"]])
     if os.path.commonpath([str(base), str(path.resolve())]) == str(base):
         sub = path.resolve().relative_to(base)
         result["images"] = [{"filename": sub.name, "subfolder": "" if sub.parent == Path('.') else sub.parent.as_posix(), "type": "output"}]

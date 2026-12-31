@@ -21,6 +21,7 @@
 // carries its job stamp · SNAP-R76 every face its own measurement, matched one to one · SNAP-R111 the character score
 // raises the identity note, ArcFace is shown · SNAP-R193 a named thing's boxes for a critic's zoom · see docs/snap/SNAP_RULES.md
 import { api } from "../../../scripts/api.js";
+import { app } from "../../../scripts/app.js";
 import * as M from "./models.js";
 import * as MD from "./metadata.js";
 import { layout as planned } from "./setsnap.js";
@@ -42,6 +43,18 @@ export async function needs() {
 // story (SNAP-R169): the Book pin a board candidate carries ({book, ref, beat, unit, from}), as a cut's take does
 export async function queue(prompt, { group, extra, world, story, job } = {}) {
   const snap_job = J.job(job);
+  // Direct Snap jobs bypass api.queuePrompt. Honor the same optional default.
+  let provider;
+  try { provider = app.extensionManager.setting.get("MAINodes.Provenance.Provider")?.trim(); }
+  catch { /* Headless or settings unavailable. */ }
+  if (provider) {
+    const copy = { ...prompt };
+    for (const [id, n] of Object.entries(prompt)) {
+      if (["MAIImageOut", "MAIVideoOutVideo", "MAIVideoOut"].includes(n.class_type) && !n.inputs?.provider)
+        copy[id] = { ...n, inputs: { ...n.inputs, provider } };
+    }
+    prompt = copy;
+  }
   const workflow = group || !MD.on() ? MD.mark({ ...(group ? { id: group } : {}), nodes: [], links: [], extra: world || story ? { snap: { ...(world ? { world } : {}), ...(story ? { story } : {}) } } : {} }) : null; // SNAP-R20: metadata off reaches these saves too
   const r = await api.fetchApi("/prompt", { method: "POST", body: JSON.stringify({ client_id: api.clientId, prompt,
     extra_data: { ...extra, snap_job, ...(workflow ? { extra_pnginfo: { workflow } } : {}) } }) });

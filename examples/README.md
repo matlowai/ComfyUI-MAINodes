@@ -5,6 +5,8 @@ open. Every graph comes in two flavours: `name.json` loads in the ComfyUI
 editor, `name_api.json` is the same graph in API form for scripts and
 coding agents.
 
+Use the [signed save nodes](../README.md#signed-saves) bundled with this checkout. MAI Video Out (VIDEO) accepts ComfyUI VIDEO connections. MAI Image Out writes PNGs. Specify the provider and model version when known. Select altered when editing real footage.
+
 The folder has three tiers:
 
 | tier | where | what it means |
@@ -14,6 +16,8 @@ The folder has three tiers:
 | **archived** | [`archive/`](archive/) | superseded recipes, kept so the numbers in old write-ups still resolve; do not start from these |
 
 ## Which graph
+
+For speed changes at a fixed frame rate, start with [H3 True Clock Speed](h3_speed_multiplier_slow_normal_fast.json) or its [API graph](h3_speed_multiplier_slow_normal_fast_api.json). See the [speed controls](../docs/H3_SPEED_MULTIPLIER.md) for settings. The separately selectable [Stage 2 Clock](../docs/STAGE2_CLOCK_GUIDE.md) is an experimental two-pass workflow for motion recovery.
 
 | you want | graph | needs |
 |---|---|---|
@@ -60,7 +64,7 @@ flowchart TD
         S2 --> D2["VAEDecode + VAEDecodeAudio"]
         D2 --> R["H3 Exact Recover<br/>+ H3 Audio Recover<br/>(drop the held frames)"]
     end
-    R --> OUT["CreateVideo / SaveVideo<br/>original length, bursts repaired"]
+    R --> OUT["CreateVideo / MAI Video Out (VIDEO)<br/>original length, bursts repaired"]
 ```
 
 Three dials do most of the work:
@@ -180,7 +184,7 @@ views of a character.
 
 ```mermaid
 flowchart LR
-    R["LoadImage (optional)"] --> CS["H3 Contact Sheet<br/>(conditioning + latent)"] --> S["SamplerCustomAdvanced"] --> CD["H3 Contact Sheet Decode"] --> SI["SaveImage x views"]
+    R["LoadImage (optional)"] --> CS["H3 Contact Sheet<br/>(conditioning + latent)"] --> S["SamplerCustomAdvanced"] --> CD["H3 Contact Sheet Decode"] --> SI["MAI Image Out x views"]
 ```
 
 ## Experimental

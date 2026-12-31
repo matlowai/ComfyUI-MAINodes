@@ -1140,7 +1140,7 @@
   },
   {
    "id": 9024,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     4200,
     60
@@ -1169,12 +1169,16 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/panrun_any_ltx25_dilated",
     "auto",
-    "auto"
+    "auto",
+    "auto",
+    "",
+    "",
+    "altered"
    ]
   },
   {
@@ -1224,7 +1228,7 @@
   },
   {
    "id": 9028,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     4660,
     60
@@ -1253,12 +1257,16 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/panrun_any_ltx25",
     "auto",
-    "auto"
+    "auto",
+    "auto",
+    "",
+    "",
+    "altered"
    ]
   }
  ],

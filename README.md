@@ -203,11 +203,56 @@ existing installs.
 - **What's new:** RelayVSR upscaling with quality presets and 16 / 24 GB tiers ([`relayvsr/README.md`](relayvsr/README.md), 2026-11-03). Older notes in
   [`docs/NEWS.md`](docs/NEWS.md); open questions in [`ROADMAP.md`](ROADMAP.md).
 
+## Signed saves
+
+[Check a saved file in MATLOWAI Verify](https://huggingface.co/spaces/MATLOWAI/verify) or use the local CLI below. Local file checks in the browser accept media up to 128 MiB. A public URL check contacts the source website. Verification can check the signed file and show reported labels. It cannot determine which model actually ran.
+
+MAI Video Out signs the final MP4 after encoding and audio muxing. Its VIDEO-input variant preserves ComfyUI Save Video settings. MAI Image Out signs PNGs. Draft MP4s, Compare and Seed Hunter previews, RelayVSR exports and the built-in Snap private and vault saves use the same signer. Vault media is signed in memory before encryption. Separate Snap installations and unrelated save nodes are outside this pack.
+
+Signing is built into MAINodes. No separate node pack, verifier, catalog, account or API key is required. For a manual upgrade, run `python -m pip install -r requirements.txt` from this pack’s folder using ComfyUI’s Python environment, then restart ComfyUI. The new Python dependency is `c2pa-python`. Without it, the save nodes retain renders and report that they are unsigned. Signing needs Python 3.10 or newer and a supported c2pa-python wheel. The tested library version provides Windows x64 and ARM64, macOS Intel and Apple Silicon, and Linux glibc 2.28+ x64 and ARM64 wheels. Only Linux x64 was tested here. Signing runs offline. No account, upload or timestamp server is used.
+
+No first-run form or account is required. Signing runs locally. Older global provider preferences are ignored. Check any explicit provider saved in a workflow before sharing or switching systems.
+
+- **Provider** is an optional public declaration for this save. Leave it blank for `unknown`. The certificate identifies a signing key. A local certificate by itself does not identify a person or organization. Neither the signer nor an adapter publisher automatically identifies the provider of the whole system.
+- **Model credentials** are optional. A cooperating integration can pass reviewed, validated C2PA records for a base and adapters. They appear as reported inputs. This does not prove execution. Ordinary loaders do not automatically supply them. [Integration and trust model](docs/MODEL_CREDENTIALS.md).
+- Enter the public **system_version** including base model, version and adapters when the graph cannot identify them. Otherwise the signer looks for one upstream base loader and recognized LoRA filenames. These are unverified workflow labels. A single label may be unavailable for conditional or multi-pass configurations. Disabled LoRAs are omitted where their controls can be resolved. It warns and uses `unknown` if it cannot resolve the system. Review filenames before sharing.
+- Use **generated** for fully synthesized output and **altered** for AI edits to existing footage. **Auto** assumes generation unless it recognizes a RelayVSR export. It does not analyze the content. Select **altered** for other generative edits. Use these signing modes only for generated media or generative edits. The record describes the export and does not preserve a source file’s edit history. The signed record includes that choice, the IPTC source type, UTC save time, a fresh UUID, provider and system label. Save time is the local system clock. Prompts, folder paths and workflow JSON are excluded from the new assertion. Normal ComfyUI file metadata and local sidecars are separate. Check those for sensitive content before sharing.
+
+- For pass-through, ordinary transcoding or non-generative edits such as cropping, explicitly select `non_generative (no new signature or AI disclosure)` in **ai_action**. This skips signing and does not attest to the source or its history. It adds no AI disclosure or model claims. The signing step leaves the encoded bytes untouched. A byte-for-byte copy retains existing credentials, but the encoder may already have removed them. Keep the original if its credentials matter. The job history and best-effort provenance sidecar distinguish this choice (`skipped: true`, `signed: false`) from an error. Here `signed` describes what MAINodes added on this save.
+
+A local key and certificate are generated on first signed save under `~/.config/mai-signing/<installation-id>/`. The ID derives from the installation path. Moving the installation selects a new identity. Keep this directory private and back it up securely. An incomplete pair triggers a warning. It is never silently replaced. Advanced users can set both `MAI_C2PA_CERT` (PEM certificate chain, leaf first) and `MAI_C2PA_KEY` (matching unencrypted P-256 PEM key) in the ComfyUI process environment. Never put keys in a workflow or share them. A process with access to a key can sign with it.
+
+A valid signature with an **untrusted** certificate is expected for local keys. The file can be checked for changes while the signer’s identity remains unconfirmed. Sharing a public certificate fingerprint is optional. There is no trusted timestamp by default. Validation can fail after the signing certificate expires. An expired certificate needs replacement.
+
+MP4, MOV and PNG saves are checked before publication. Allow space for one extra output-sized file while signing. WebM and MKV stay unsigned, including WebM selected by Auto with AV1. To sign AV1 explicitly select MP4. If signing fails, the render is retained and a single dismissible warning summarizes problems across jobs. Successful saves and intentional skips do not open a panel. The console and a best-effort sidecar also report the failure. The ComfyUI history output includes `mai_provenance`, a list of per-file results with one-based indices and a `signed` flag. The original return sockets and Compare manifest are unchanged. A missing sidecar is reported separately. MAI Video Out also records status in its optional metadata file.
+
+For incomplete or mismatched credentials, restore a valid matching pair from backup or configure a fresh pair through the environment variables above. Never overwrite an existing private key. Verify any replacement fingerprint independently. If publication fails because the filesystem will not accept a new file, check the console for a retained staging file before retrying.
+
+## Durability and known limitations
+
+Supported MAINodes saves can embed signed C2PA Content Credentials. Re-encoding, remuxing or re-saving can remove them even when the picture and sound stay the same. A missing credential leaves the origin unknown. These exports do not embed an invisible watermark. In limited tests, we heard noise on quiet audio, lost audio synchronization after trimming and saw incomplete video message recovery. One still-image test survived JPEG compression, but visual quality across other images remains untested.
+
+## Verify files signed by MATLOWAI
+
+This fingerprint applies only to files signed with the MATLOWAI owner key. Other MAINodes installations use their own keys. A provider label alone does not establish who signed a file.
+
+Use [c2patool](https://opensource.contentauthenticity.org/docs/c2patool/) and OpenSSL locally. Replace `video.mp4` with your file.
+
+```sh
+c2patool video.mp4
+c2patool video.mp4 --certs | openssl x509 -noout -fingerprint -sha256
+```
+
+Check that the active signature and file hash validate. Then compare the entire first certificate fingerprint with the value below. A local certificate may be reported as untrusted. A mismatch or an invalid signature does not verify this file as ours.
+
+`06:BB:B2:40:EE:7B:75:8C:87:22:80:C0:6A:A2:27:37:1D:92:08:F2:96:B0:FA:CC:85:E5:F0:55:4E:84:68:8D`
+
 ## Install
 
 ```
 cd ComfyUI/custom_nodes
 git clone https://github.com/matlowai/ComfyUI-MAINodes
+python -m pip install -r ComfyUI-MAINodes/requirements.txt
 ```
 
 **Most Motion Lab example graphs also need [ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes)**

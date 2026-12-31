@@ -300,7 +300,7 @@
   }
  },
  "92": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "130",
@@ -592,7 +592,7 @@
   }
  },
  "215": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "214",
@@ -689,7 +689,7 @@
    "codec": "auto",
    "filename_prefix": "video/mainodes_ref2va_audioinit_seededfoley"
   },
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "_meta": {
    "title": "Save (seeded foley)"
   }

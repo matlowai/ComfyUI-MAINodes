@@ -315,7 +315,7 @@
     }
   },
   "541": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "video": [
         "540",
@@ -323,7 +323,8 @@
       ],
       "format": "auto",
       "codec": "auto",
-      "filename_prefix": "video/mainodes_window_pinned_adapter"
+      "filename_prefix": "video/mainodes_window_pinned_adapter",
+      "ai_action": "altered"
     }
   },
   "600": {

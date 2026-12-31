@@ -995,7 +995,7 @@
     },
     {
       "id": 20,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         664,
         1466
@@ -1063,7 +1063,7 @@
       "properties": {
         "cnr_id": "comfy-core",
         "ver": "0.42.0",
-        "Node name for S&R": "SaveVideo",
+        "Node name for S&R": "MAIVideoOutVideo",
         "ue_properties": {
           "widget_ue_connectable": {},
           "version": "7.8",
@@ -2747,7 +2747,7 @@
     },
     {
       "id": 39,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         1704,
         2030
@@ -2815,7 +2815,7 @@
       "properties": {
         "cnr_id": "comfy-core",
         "ver": "0.42.0",
-        "Node name for S&R": "SaveVideo",
+        "Node name for S&R": "MAIVideoOutVideo",
         "ue_properties": {
           "widget_ue_connectable": {},
           "version": "7.8",

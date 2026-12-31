@@ -281,7 +281,7 @@
     },
     {
       "id": 14,
-      "type": "SaveImage",
+      "type": "MAIImageOut",
       "title": "Save Image",
       "pos": [2640, 220],
       "size": [340, 110],
@@ -290,7 +290,7 @@
       "mode": 0,
       "inputs": [{"name": "images", "type": "IMAGE", "link": 14}],
       "outputs": [],
-      "properties": {"Node name for S&R": "SaveImage"},
+      "properties": {"Node name for S&R": "MAIImageOut"},
       "widgets_values": ["dials_ig46_concept_rack"],
       "widgets_values_named": {"filename_prefix": "dials_ig46_concept_rack"}
     },

@@ -233,7 +233,7 @@
     }
   },
   "15": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_1pass_self_guided_audio_face",
       "format": "auto",

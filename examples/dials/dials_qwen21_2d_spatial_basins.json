@@ -434,7 +434,7 @@
     },
     {
       "id": 9,
-      "type": "SaveImage",
+      "type": "MAIImageOut",
       "title": "Save Qwen-Image 2.1 2D Basins",
       "pos": [
         1860,
@@ -456,7 +456,7 @@
       ],
       "outputs": [],
       "properties": {
-        "Node name for S&R": "SaveImage"
+        "Node name for S&R": "MAIImageOut"
       },
       "widgets_values": [
         "dials_qwen21_2d_spatial_basins"

@@ -141,7 +141,7 @@ export async function start(take, id, { clips = 1, antiburn = 0, prompt, by = "p
   }
   Object.assign(g, {
     out: { class_type: "CreateVideo", inputs: { images, audio, fps: FPS, bit_depth: 8, color_space: "sRGB", chroma_subsampling: "auto", codec: "none" } },
-    save: { class_type: "SaveVideo", inputs: { video: ["out", 0], filename_prefix: `video/snap_extend/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
+    save: { class_type: "MAIVideoOutVideo", inputs: { ai_action: "altered", video: ["out", 0], filename_prefix: `video/snap_extend/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
   });
   const options = { clips, ...(m.options?.antiburn ? { antiburn } : {}), ...(prompt ? { prompt } : {}) };
   const made = length(take, clips), eta_s = clips * (m.cost?.local_s_per_clip ?? 60);

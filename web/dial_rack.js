@@ -319,6 +319,8 @@ export function connectedFamily(node) {
     const families = new Set((next.widgets ?? []).filter((w) => typeof w.value === "string" && /\.(safetensors|gguf)$/i.test(w.value))
       .map((w) => modelCatalog.entry(w.value)).filter((m) => m?.family && diffusion.has(m.kind)).map((m) => m.family));
     if (families.size) return families.size === 1 ? [...families][0] : null;
+    // A delayed rack refresh can outlive the graph during a workflow switch.
+    if (!next.graph) continue;
     for (let i = 0; i < (next.inputs ?? []).length; i++) if (next.inputs[i].type === "MODEL") queue.push(next.getInputNode(i));
   }
   return null;

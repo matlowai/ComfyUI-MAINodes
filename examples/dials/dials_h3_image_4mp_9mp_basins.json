@@ -218,7 +218,7 @@
     },
     {
       "id": 12,
-      "type": "SaveImage",
+      "type": "MAIImageOut",
       "title": "Save 4MP/9.44MP Image",
       "pos": [1800, 120],
       "size": [320, 320],
@@ -227,7 +227,7 @@
       "mode": 0,
       "inputs": [{"name": "images", "type": "IMAGE", "link": 13}],
       "outputs": [],
-      "properties": {"Node name for S&R": "SaveImage"},
+      "properties": {"Node name for S&R": "MAIImageOut"},
       "widgets_values": ["dials/h3_image_4mp_9mp_basins"],
       "widgets_values_named": {"filename_prefix": "dials/h3_image_4mp_9mp_basins"}
     }

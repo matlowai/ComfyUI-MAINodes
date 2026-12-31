@@ -968,7 +968,7 @@
     },
     {
       "id": 17,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         3080,
         80
@@ -999,7 +999,7 @@
       "color": "#412854",
       "bgcolor": "#23162e",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_penguin_story_base",
@@ -1099,7 +1099,7 @@
     },
     {
       "id": 20,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         3080,
         320
@@ -1130,7 +1130,7 @@
       "color": "#412854",
       "bgcolor": "#23162e",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_penguin_story_var1_royal",
@@ -1230,7 +1230,7 @@
     },
     {
       "id": 23,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         3080,
         560
@@ -1261,7 +1261,7 @@
       "color": "#412854",
       "bgcolor": "#23162e",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_penguin_story_var2_crystal",
@@ -1361,7 +1361,7 @@
     },
     {
       "id": 30,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         3080,
         800
@@ -1392,7 +1392,7 @@
       "color": "#412854",
       "bgcolor": "#23162e",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_penguin_story_var3_explorer",

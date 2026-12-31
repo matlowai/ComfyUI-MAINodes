@@ -655,7 +655,7 @@
     },
     {
       "id": 15,
-      "type": "SaveImage",
+      "type": "MAIImageOut",
       "title": "Save FLUX.2-Klein Hybrid 2D Basins",
       "pos": [
         2280,
@@ -677,7 +677,7 @@
       ],
       "outputs": [],
       "properties": {
-        "Node name for S&R": "SaveImage"
+        "Node name for S&R": "MAIImageOut"
       },
       "widgets_values": [
         "dials_flux2_klein_hybrid_2d_basins"

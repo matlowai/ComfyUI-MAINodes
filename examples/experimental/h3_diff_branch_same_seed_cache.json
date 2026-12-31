@@ -628,7 +628,7 @@
     },
     {
       "id": 15,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2300,
         80
@@ -657,7 +657,7 @@
       ],
       "title": "Save Base Video",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_diff_branch_base",
@@ -1077,7 +1077,7 @@
     },
     {
       "id": 24,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2300,
         640
@@ -1106,7 +1106,7 @@
       ],
       "title": "Save Diff-Branch Video",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_diff_branch_replay_stride2",

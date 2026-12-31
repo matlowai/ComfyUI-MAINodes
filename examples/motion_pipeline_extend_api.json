@@ -559,7 +559,7 @@
     }
   },
   "215": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "video": [
         "214",
@@ -1173,7 +1173,7 @@
     }
   },
   "1092": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "_meta": {
       "title": "seg2 pass-1 baseline (guide adherence is measured here)"
     },
@@ -1257,7 +1257,7 @@
     }
   },
   "406": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "_meta": {
       "title": "the assembled clip: 141 + 102 frames"
     },
@@ -1287,7 +1287,7 @@
     }
   },
   "1215": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "_meta": {
       "title": "seg2 recovered, prefix still attached"
     },

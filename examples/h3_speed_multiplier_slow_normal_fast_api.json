@@ -190,8 +190,8 @@
     "class_type": "CreateVideo",
     "inputs": {
       "fps": 24.0,
-      "bit_depth": "8",
-      "color_space": "auto",
+      "bit_depth": 8,
+      "color_space": "sRGB",
       "chroma_subsampling": "auto",
       "codec": "auto",
       "images": [
@@ -208,7 +208,7 @@
     }
   },
   "15": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_speed_1p0x_normal_73f",
       "format": "auto",
@@ -433,8 +433,8 @@
     "class_type": "CreateVideo",
     "inputs": {
       "fps": 24.0,
-      "bit_depth": "8",
-      "color_space": "auto",
+      "bit_depth": 8,
+      "color_space": "sRGB",
       "chroma_subsampling": "auto",
       "codec": "auto",
       "images": [
@@ -451,7 +451,7 @@
     }
   },
   "32": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_speed_0p5x_slow_g2_158f",
       "format": "auto",
@@ -676,8 +676,8 @@
     "class_type": "CreateVideo",
     "inputs": {
       "fps": 24.0,
-      "bit_depth": "8",
-      "color_space": "auto",
+      "bit_depth": 8,
+      "color_space": "sRGB",
       "chroma_subsampling": "auto",
       "codec": "auto",
       "images": [
@@ -694,7 +694,7 @@
     }
   },
   "52": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_speed_2p0x_fast_d2_39f",
       "format": "auto",

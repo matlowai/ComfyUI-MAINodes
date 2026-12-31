@@ -78,7 +78,7 @@ const KS = {
       const g = (await posted(n, (x) => x.extra_data?.snap_parent?.method === "upscale/stage2"))?.prompt; return { r, g }; };
     const node = (g, l) => g?.[l?.[0]], all = (g, c) => Object.values(g ?? {}).filter((x) => x.class_type === c);
     // F-Y04
-    const p = await up("take-g13-paste-0001"), pg = p.g, cond = all(pg, "PH3ImageConditioning")[0], save = all(pg, "SaveImage")[0], keep = node(pg, save?.inputs.images), dec = node(pg, keep?.inputs.redraw);
+    const p = await up("take-g13-paste-0001"), pg = p.g, cond = all(pg, "PH3ImageConditioning")[0], save = all(pg, "MAIImageOut")[0], keep = node(pg, save?.inputs.images), dec = node(pg, keep?.inputs.redraw);
     const k = all(pg, "SamplerCustomAdvanced")[0], lat = node(pg, k?.inputs.latent_image), enc = node(pg, lat?.inputs.video_latent), sc = node(pg, enc?.inputs.pixels);
     R.paste = { r: p.r, classes: Object.values(pg ?? {}).map((x) => x.class_type), one: node(pg, cond?.inputs["images.image_1"]), size: cond && [cond.inputs.width, cond.inputs.height], save: dec?.class_type, decFrom: node(pg, dec?.inputs.samples)?.class_type,
       lat: lat?.class_type, sep: node(pg, lat?.inputs.audio_latent)?.class_type, scale: sc && [sc.class_type, sc.inputs.width, sc.inputs.height, node(pg, sc.inputs.image)?.inputs.image], prompt: cond?.inputs.prompt, keep: keep?.class_type };

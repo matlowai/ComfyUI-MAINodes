@@ -1019,7 +1019,7 @@
   },
   {
    "id": 92,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     3280,
     60
@@ -1048,7 +1048,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_segment_baseline",
@@ -1263,7 +1263,7 @@
   },
   {
    "id": 218,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     3740,
     414
@@ -1292,7 +1292,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_segment_oraclemap",
@@ -1921,7 +1921,7 @@
   },
   {
    "id": 212,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     6960,
     60
@@ -1950,7 +1950,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_segment_dilated",
@@ -2137,7 +2137,7 @@
   },
   {
    "id": 215,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     8340,
     60
@@ -2166,7 +2166,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_segment_final",

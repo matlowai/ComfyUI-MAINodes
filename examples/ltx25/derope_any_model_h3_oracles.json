@@ -1186,7 +1186,7 @@
   },
   {
    "id": 92,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     3280,
     60
@@ -1215,7 +1215,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/panrun_any_h3_baseline",
@@ -1352,7 +1352,7 @@
   },
   {
    "id": 218,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     3740,
     60
@@ -1381,7 +1381,7 @@
    ],
    "title": "SaveVideo",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/panrun_any_h3_oraclemap",

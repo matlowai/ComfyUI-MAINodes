@@ -73,7 +73,7 @@ async function anchorsGraph(take, a, recipe, frames, values, seed) {
       [k("p")]: enc(fill(who ? `${a.prompt} ${a.identity_picture}` : a.prompt, values)), [k("n")]: enc(fill(a.negative, values)),
       [k("k")]: { class_type: "KSampler", inputs: { model: ["5", 0], seed, steps: a.steps, cfg: recipe.cfg, sampler_name: a.sampler, scheduler: a.scheduler, positive: [k("p"), 0], negative: [k("n"), 0], latent_image: [k("l"), 0], denoise: 1.0 } },
       [k("d")]: { class_type: "VAEDecode", inputs: { samples: [k("k"), 0], vae: ["3", 0] } },
-      [k("o")]: { class_type: "SaveImage", inputs: { images: [k("d"), 0], filename_prefix: `snap_edits/${take.id}_f${frame}` }, _meta: { title: `frame ${frame}` } },
+      [k("o")]: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: [k("d"), 0], filename_prefix: `snap_edits/${take.id}_f${frame}` }, _meta: { title: `frame ${frame}` } },
     });
   });
   return g;
@@ -241,7 +241,7 @@ async function rippleGraph(d, c, m, take) {
     25: { class_type: "VAEDecode", inputs: { samples: ["24", 0], vae: ["2", 0] } },
     26: { class_type: "VAEDecodeAudio", inputs: { samples: ["24", 0], vae: ["3", 0] } },
     27: { class_type: "CreateVideo", inputs: { fps: 24.0, bit_depth: 8, color_space: "sRGB", chroma_subsampling: "auto", codec: "none", images: ["25", 0], audio: ["26", 0] } },
-    28: { class_type: "SaveVideo", inputs: { filename_prefix: `video/snap_edits/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto", video: ["27", 0] } },
+    28: { class_type: "MAIVideoOutVideo", inputs: { ai_action: "altered", filename_prefix: `video/snap_edits/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto", video: ["27", 0] } },
   };
   let guided = "16";
   c.pictures.forEach((pic, i) => {
@@ -289,7 +289,7 @@ async function remakeGraph(d, c, m, take) {
     17: { class_type: "VAEDecode", inputs: { samples: ["16", 0], vae: ["5", 0] } },
     18: { class_type: "VAEDecodeAudio", inputs: { samples: ["16", 0], vae: ["6", 0] } },
     19: { class_type: "CreateVideo", inputs: { images: pad ? ["24", 0] : ["17", 0], audio: pad ? ["25", 0] : ["18", 0], fps: 24.0, bit_depth: 8, color_space: "sRGB", chroma_subsampling: "auto", codec: "none" } },
-    20: { class_type: "SaveVideo", inputs: { video: ["19", 0], filename_prefix: `video/snap_edits/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
+    20: { class_type: "MAIVideoOutVideo", inputs: { ai_action: "altered", video: ["19", 0], filename_prefix: `video/snap_edits/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
   };
   c.pictures.forEach((pic, i) => { g[`9${i}`] = { class_type: "LoadImage", inputs: { image: K.annotated(pic.media) } }; g[11].inputs[`ref_${i + 1}`] = [`9${i}`, 0]; });
   if (pad) Object.assign(g, {
@@ -524,7 +524,7 @@ async function ph3Graph(a, pics, values, seed, size, prefix) {
     m: { class_type: "ManualSigmas", inputs: { sigmas: a.sigmas } },
     k: { class_type: "SamplerCustomAdvanced", inputs: { noise: ["r", 0], guider: ["g", 0], sampler: ["s", 0], sigmas: ["m", 0], latent_image: ["p", 1] } },
     d: { class_type: "VAEDecode", inputs: { samples: ["k", 0], vae: ["3", 0] } },
-    o: { class_type: "SaveImage", inputs: { images: ["d", 0], filename_prefix: prefix } },
+    o: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["d", 0], filename_prefix: prefix } },
   });
   return g;
 }
@@ -543,7 +543,7 @@ async function qwen21Graph(a, pics, values, seed, size, prefix) {
     p: { class_type: "TextEncodeQwenImage21", inputs: { clip: ["2", 0], vae: ["3", 0], prompt: fill(a.prompt, values), negative_prompt: "", resolution: 0, ...Object.fromEntries(pics.map((x, i) => [`images.image_${i + 1}`, i === 0 && size ? ["q", 0] : x.out])) } },
     k: { class_type: "KSampler", inputs: { model: ["4", 0], seed, steps: a.steps, cfg: a.cfg, sampler_name: a.sampler, scheduler: a.scheduler, positive: ["p", 0], negative: ["p", 1], latent_image: ["p", 2], denoise: 1.0 } },
     d: { class_type: "VAEDecode", inputs: { samples: ["k", 0], vae: ["3", 0] } },
-    o: { class_type: "SaveImage", inputs: { images: ["d", 0], filename_prefix: prefix } },
+    o: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["d", 0], filename_prefix: prefix } },
   });
   return g;
 }
@@ -573,7 +573,7 @@ async function fizgigGraph(a, pics, values, seed, size, prefix) {
     k: { class_type: "SamplerCustomAdvanced", inputs: { noise: ["r", 0], guider: ["g", 0], sampler: ["s", 0], sigmas: ["m", 0], latent_image: clipFrames ? ["p", 1] : ["l", 0] } },
     ...(clipFrames ? { v: { class_type: "VAEDecode", inputs: { samples: ["k", 0], vae: ["3", 0] } }, d: { class_type: "ImageFromBatch", inputs: { image: ["v", 0], batch_index: 0, length: 1 } } }
       : { d: { class_type: "FizgigH3StillDecode", inputs: { samples: ["k", 0], vae: ["3", 0] } } }),
-    o: { class_type: "SaveImage", inputs: { images: ["d", 0], filename_prefix: prefix } },
+    o: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["d", 0], filename_prefix: prefix } },
   });
   return g;
 }
@@ -597,8 +597,8 @@ async function contactGraph(a, pics, values, seed, size, prefix) {
     m: { class_type: "BasicScheduler", inputs: { model: ["4", 0], scheduler: a.scheduler, steps: a.steps, denoise: 1.0 } },
     k: { class_type: "SamplerCustomAdvanced", inputs: { noise: ["r", 0], guider: ["g", 0], sampler: ["s", 0], sigmas: ["m", 0], latent_image: ["p", 1] } },
     d: { class_type: "H3ContactSheetDecode", inputs: { vae: ["3", 0], samples: ["k", 0] } },
-    o: { class_type: "SaveImage", inputs: { images: ["d", 1], filename_prefix: prefix } },
-    v: { class_type: "SaveImage", inputs: { images: ["d", 0], filename_prefix: `${prefix}_views` } },
+    o: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["d", 1], filename_prefix: prefix } },
+    v: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["d", 0], filename_prefix: `${prefix}_views` } },
   });
   return g;
 }
@@ -622,7 +622,7 @@ async function kreaGraph(a, pics, values, seed, size, prefix) {
     p: grounded(fill(a.prompt, values), 0), n: grounded("", 768),
     k: { class_type: "KSampler", inputs: { model: ["x", 0], seed, steps: a.steps, cfg: a.cfg, sampler_name: a.sampler, scheduler: a.scheduler, positive: ["p", 0], negative: ["n", 0], latent_image: ["l", 0], denoise: 1.0 } },
     d: { class_type: "VAEDecode", inputs: { samples: ["k", 0], vae: ["3", 0] } },
-    o: { class_type: "SaveImage", inputs: { images: ["d", 0], filename_prefix: prefix } },
+    o: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["d", 0], filename_prefix: prefix } },
   });
   return g;
 }
@@ -645,7 +645,7 @@ async function mossRefGraph(a, pics, values, seed, size, prefix) {
     l: { class_type: "EmptyFlux2LatentImage", inputs: { width: w, height: hgt, batch_size: 1 } },
     k: { class_type: "KSampler", inputs: { model: ["5", 0], seed, steps: a.steps, cfg: a.cfg, sampler_name: a.sampler, scheduler: a.scheduler, positive: ["p", 0], negative: ["n", 0], latent_image: ["l", 0], denoise: 1.0 } },
     d: { class_type: "VAEDecode", inputs: { samples: ["k", 0], vae: ["3", 0] } },
-    o: { class_type: "SaveImage", inputs: { images: ["d", 0], filename_prefix: prefix } },
+    o: { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["d", 0], filename_prefix: prefix } },
   });
   return g;
 }
@@ -844,7 +844,7 @@ export async function louder(take, by = "person") {
   const v = take.media.find((m) => m.kind === "video");
   if (!v) throw new Error(`Take ${take.number} has no video`);
   const g = { 1: { class_type: "LoadVideo", inputs: { file: K.annotated(v) } }, 2: { class_type: "MAISnapLouder", inputs: { video: ["1", 0] } },
-    3: { class_type: "SaveVideo", inputs: { filename_prefix: `video/snap_louder/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto", video: ["2", 0] } } };
+    3: { class_type: "MAIVideoOutVideo", inputs: { ai_action: "altered", filename_prefix: `video/snap_louder/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto", video: ["2", 0] } } };
   const id = await K.queue(g, { group: take.group, job: { kind: "louder", title: `Make take ${take.number} louder`, about: { take: take.id, group: take.group }, by }, extra: { snap_parent: { take: take.id, method: "louder", options: { loudnorm: "I=-23:TP=-2" } } } });
   return { prompt_id: id, take: `take-${id}` };
 }

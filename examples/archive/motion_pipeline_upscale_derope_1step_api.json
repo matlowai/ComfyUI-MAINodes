@@ -412,7 +412,7 @@
   }
  },
  "92": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "filename_prefix": "video/mainodes_upscale_baseline",
    "format": "auto",
@@ -598,7 +598,7 @@
   }
  },
  "215": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "filename_prefix": "video/mainodes_upscale_recovered",
    "format": "auto",

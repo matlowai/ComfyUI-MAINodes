@@ -1014,7 +1014,7 @@
     },
     {
       "id": 23,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2140,
         460
@@ -1036,7 +1036,7 @@
       "outputs": [],
       "title": "Save Shot 2 (Cutaway B)",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/kvdeck_demo_02_shot2_cutaway_b",
@@ -1670,7 +1670,7 @@
     },
     {
       "id": 35,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         3460,
         880
@@ -1692,7 +1692,7 @@
       "outputs": [],
       "title": "Save Shot 3 (KVDeck Return)",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/kvdeck_demo_02_shot3_return_a",

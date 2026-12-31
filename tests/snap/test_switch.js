@@ -65,7 +65,7 @@ async function open(browser, { modelsJson } = {}) {
   R.m1Before = await st();
   await call("apply_setup", { name: "MOSS-Image Base (int8)" });
   await page.waitForTimeout(600);
-  R.m1 = await E(async () => { const e = window.__snap.engine, p = (await app.graphToPrompt()).output, save = Object.values(p).find((n) => n.class_type === "SaveImage");
+  R.m1 = await E(async () => { const e = window.__snap.engine, p = (await app.graphToPrompt()).output, save = Object.values(p).find((n) => n.class_type === "MAIImageOut");
     return { bricks: e.state().bricks.map((x) => x.key), width: e.getValue("image", "image", "width"), height: e.getValue("image", "image", "height"), negative: e.getValue("image", "image", "negative"),
       prompt: e.getValue("image", "image", "prompt"), saveFrom: p[save.inputs.images[0]].class_type, freeu: Object.values(p).filter((n) => n.class_type === "FreeU_V2").length }; });
   await page.screenshot({ path: path.join(out, "96-switch-keeps-own-bricks.png") });

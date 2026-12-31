@@ -553,7 +553,7 @@
     },
     {
       "id": 14,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2140,
         40
@@ -575,7 +575,7 @@
       "outputs": [],
       "title": "Save Shot 1 (Room A)",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/geiru_demo_01_shot1_room_a",
@@ -948,7 +948,7 @@
     },
     {
       "id": 23,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2140,
         460
@@ -970,7 +970,7 @@
       "outputs": [],
       "title": "Save Shot 2 (Cutaway B)",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/geiru_demo_01_shot2_cutaway_b",
@@ -1406,7 +1406,7 @@
     },
     {
       "id": 33,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2580,
         880
@@ -1428,7 +1428,7 @@
       "outputs": [],
       "title": "Save Shot 3 (Geiru Return)",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/geiru_demo_01_shot3_return_a",

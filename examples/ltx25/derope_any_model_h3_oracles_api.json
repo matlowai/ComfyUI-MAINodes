@@ -142,7 +142,7 @@
   }
  },
  "92": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "filename_prefix": "video/panrun_any_h3_baseline",
    "format": "auto",
@@ -371,7 +371,7 @@
   }
  },
  "218": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "217",

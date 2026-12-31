@@ -95,9 +95,9 @@ export async function start(t, { cast, ref, strength = 1, by = "person" } = {}) 
   Object.assign(g, sam("fm", frames), { e: { class_type: "MAISnapEyeColour", inputs: { images: frames, masks: ["fm", 0], reference: ["cf", 0], reference_mask: ["cfm", 0], strength } } });
   if (video) Object.assign(g, {
     out: { class_type: "CreateVideo", inputs: { images: ["e", 0], audio: ["vc", 1], fps: ["vc", 2], bit_depth: 8, color_space: "sRGB", chroma_subsampling: "auto", codec: "none" } },
-    save: { class_type: "SaveVideo", inputs: { video: ["out", 0], filename_prefix: `video/snap_eyes/${t.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
+    save: { class_type: "MAIVideoOutVideo", inputs: { ai_action: "altered", video: ["out", 0], filename_prefix: `video/snap_eyes/${t.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
   });
-  else g.save = { class_type: "SaveImage", inputs: { images: ["e", 0], filename_prefix: `snap_eyes/${t.id}` } };
+  else g.save = { class_type: "MAIImageOut", inputs: { ai_action: "altered", images: ["e", 0], filename_prefix: `snap_eyes/${t.id}` } };
   const options = { cast: pick.ref, picture: front.file, strength, find: `${FIND.eye.text} and ${FIND.iris.text}` };
   const job = { kind: "eyes", title: `Keep eye colour on take ${t.number}: its irises toward ${pick.name}'s (${front.role ?? "picture"})${strength < 1 ? `, strength ${strength}` : ""}`, about: { take: t.id, group: t.group }, by, eta_s: null };
   const id = await K.queue(g, { group: t.group, world: t.graph?.extra?.snap?.world, job, extra: { snap_parent: { take: t.id, method: "eyecolour", options: { ...options, label: "eye colour" }, by } } });

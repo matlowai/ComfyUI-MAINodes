@@ -691,7 +691,7 @@
     },
     {
       "id": 17,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         2760,
         140
@@ -720,7 +720,7 @@
       ],
       "title": "Save Video",
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "video/h3_alpha_v04_surgical",

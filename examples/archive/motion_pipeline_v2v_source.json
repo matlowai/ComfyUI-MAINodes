@@ -975,7 +975,7 @@
   },
   {
    "id": 325,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     3280,
     728
@@ -1004,7 +1004,7 @@
    ],
    "title": "SaveVideo (oracle overlay)",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_v2v_source_oraclemap",
@@ -1450,7 +1450,7 @@
   },
   {
    "id": 321,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     5580,
     274
@@ -1479,17 +1479,21 @@
    ],
    "title": "SaveVideo (inspection copy)",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_v2v_source_dilated",
     "auto",
-    "auto"
+    "auto",
+    "auto",
+    "",
+    "",
+    "altered"
    ]
   },
   {
    "id": 319,
-   "type": "SaveVideo",
+   "type": "MAIVideoOutVideo",
    "pos": [
     6040,
     60
@@ -1518,12 +1522,16 @@
    ],
    "title": "SaveVideo (the deliverable)",
    "properties": {
-    "Node name for S&R": "SaveVideo"
+    "Node name for S&R": "MAIVideoOutVideo"
    },
    "widgets_values": [
     "video/mainodes_v2v_source_recovered",
     "auto",
-    "auto"
+    "auto",
+    "auto",
+    "",
+    "",
+    "altered"
    ]
   },
   {

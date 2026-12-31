@@ -293,7 +293,7 @@
     }
   },
   "19": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "filename_prefix": "video/h3_brick_dials_audio_reactive",
       "format": "auto",

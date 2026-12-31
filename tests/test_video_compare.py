@@ -166,7 +166,11 @@ check("old manifest has no new keys", list(json.loads(old["result"][2])) == ["it
 check("winner passthrough unchanged", old["result"][0] is B and old["result"][1] == 2)
 empty = vc.MAIVideoCompare().compare(winner=2, preview_crf=23, unique_id="7", hold_map="",
                                      curves="", video_1=A, video_2=B, label_1="ctrl", label_2="warm")
-check("wiring the new inputs empty changes nothing", empty["result"][2] == EXPECT)
+empty_manifest = json.loads(empty["result"][2])
+for item, original in zip(empty_manifest["items"], json.loads(EXPECT)["items"]):
+    check("same-second preview names do not collide", item["filename"] != original["filename"])
+    item["filename"] = original["filename"]
+check("wiring empty inputs preserves the manifest except fresh paths", empty_manifest == json.loads(EXPECT))
 
 CURVES = json.dumps({"A": [0.0, 0.5, 1.0, 0.25], "B": [1.0, 0.5, 0.0, 0.75]})
 wired = vc.MAIVideoCompare().compare(winner=1, preview_crf=23, unique_id="7", hold_map=PIER,
@@ -206,8 +210,8 @@ for cls, old_req, old_opt in ((vc.MAIVideoCompare, OLD_REQ, OLD_OPT),
     check(f"{cls.__name__}: required untouched", req == old_req)
     check(f"{cls.__name__}: optional is the old order plus a tail",
           opt[:len(old_opt)] == old_opt, f"prefix {opt[:len(old_opt)] == old_opt}")
-    check(f"{cls.__name__}: the tail is exactly the two new inputs",
-          opt[len(old_opt):] == ["hold_map", "curves"], json.dumps(opt[len(old_opt):]))
+    check(f"{cls.__name__}: viewer inputs stay before signing inputs",
+          opt[len(old_opt):] == ["hold_map", "curves", "provider", "system_version", "ai_action"], json.dumps(opt[len(old_opt):]))
     for k in ("hold_map", "curves"):
         spec = t["optional"][k]
         check(f"{cls.__name__}: {k} is an optional forced input with an empty default",

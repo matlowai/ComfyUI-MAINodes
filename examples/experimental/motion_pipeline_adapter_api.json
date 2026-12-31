@@ -142,7 +142,7 @@
   }
  },
  "92": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "filename_prefix": "video/mainodes_adapter_baseline",
    "format": "auto",
@@ -424,7 +424,7 @@
   }
  },
  "212": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "211",
@@ -464,7 +464,7 @@
   }
  },
  "215": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "214",
@@ -502,7 +502,7 @@
   }
  },
  "218": {
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "inputs": {
    "video": [
     "217",

@@ -257,7 +257,7 @@
     }
   },
   "17": {
-    "class_type": "SaveVideo",
+    "class_type": "MAIVideoOutVideo",
     "inputs": {
       "video": [
         "16",

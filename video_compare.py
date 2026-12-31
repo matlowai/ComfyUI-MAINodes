@@ -54,6 +54,12 @@ def _preview_extras(hold_map="", curves=""):
     return out
 
 
+if __package__:
+    from . import mai_provenance as provenance
+else:
+    import mai_provenance as provenance
+
+
 class MAIVideoCompare:
     DESCRIPTION = (
         "Compare 2-6 renders in the browser: flip / wipe / side-by-side for a "
@@ -75,7 +81,8 @@ class MAIVideoCompare:
         for i in range(1, 7):
             opt[f"label_{i}"] = ("STRING", {"default": ""})
         opt.update(cls._viewer_inputs())
-        return {"required": req, "optional": opt, "hidden": {"unique_id": "UNIQUE_ID"}}
+        opt.update(provenance.options())
+        return {"required": req, "optional": opt, "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"}}
 
     @staticmethod
     def _viewer_inputs():
@@ -105,7 +112,7 @@ class MAIVideoCompare:
         sub = "mai_compare"
         os.makedirs(os.path.join(tmp, sub), exist_ok=True)
         stamp = time.strftime("%H%M%S")
-        items, videos = [], {}
+        items, videos, statuses = [], {}, []
         for i in range(1, 7):
             v = kw.get(f"video_{i}")
             if v is None:
@@ -113,27 +120,42 @@ class MAIVideoCompare:
             w, h = v.get_dimensions()
             fn = f"cmp_{unique_id or 'n'}_{stamp}_{i}.mp4"
             path = os.path.join(tmp, sub, fn)
-            v.save_to(path, format=Types.VideoContainer("mp4"), codec=Types.VideoCodec("h264"), crf=preview_crf)
-            # comfy_api writes ~2 keyframes per clip; a sync seek then decodes
-            # up to half the GOP before showing a frame, which the viewer does
-            # constantly. Re-encode previews seek-friendly: keyframe every 12,
-            # faststart, 48 kHz audio. Best-effort: on any failure the
-            # save_to file stands.
-            try:
-                import subprocess
+            target = path
+            with provenance.staging(target) as temp:
+                path = str(temp)
+                v.save_to(path, format=Types.VideoContainer("mp4"), codec=Types.VideoCodec("h264"), crf=preview_crf)
+                # comfy_api writes ~2 keyframes per clip; a sync seek then decodes
+                # up to half the GOP before showing a frame, which the viewer does
+                # constantly. Re-encode previews seek-friendly: keyframe every 12,
+                # faststart, 48 kHz audio. Best-effort: on any failure the
+                # save_to file stands.
                 path2 = path[:-4] + "_sk.mp4"
-                r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-threads", "4",
-                                    "-i", path, "-c:v", "libx264", "-crf", str(preview_crf),
-                                    "-g", "12", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                                    "-c:a", "aac", "-ar", "48000",
-                                    "-movflags", "+faststart", path2],
-                                   capture_output=True, timeout=120)
-                if r.returncode == 0 and os.path.getsize(path2) > 0:
-                    os.replace(path2, path)
-                else:
-                    print(f"[MAIVideoCompare] preview re-encode skipped: {r.stderr.decode()[:160]}")
-            except Exception as e:  # noqa: BLE001
-                print(f"[MAIVideoCompare] preview re-encode skipped: {type(e).__name__}: {e}")
+                try:
+                    import subprocess
+                    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-threads", "4",
+                                        "-i", path, "-c:v", "libx264", "-crf", str(preview_crf),
+                                        "-g", "12", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                                        "-c:a", "aac", "-ar", "48000",
+                                        "-movflags", "+faststart", path2],
+                                       capture_output=True, timeout=120)
+                    if r.returncode == 0 and os.path.getsize(path2) > 0:
+                        os.replace(path2, path)
+                    else:
+                        print(f"[MAIVideoCompare] preview re-encode skipped: {r.stderr.decode()[:160]}")
+                except Exception as e:  # noqa: BLE001
+                    print(f"[MAIVideoCompare] preview re-encode skipped: {type(e).__name__}: {e}")
+                finally:
+                    if os.path.exists(path2):
+                        try:
+                            os.unlink(path2)
+                        except OSError:
+                            pass
+                options = {k: kw[k] for k in provenance.options() if k in kw}
+                branch = provenance.upstream(kw.get("prompt"), unique_id, f"video_{i}")
+                final, status = provenance.finish(temp, target, prompt=branch, node_id=unique_id,
+                                                  **provenance.video_options(v, options))
+                fn = final.name
+                statuses.append(status)
             comp = v.get_components()
             items.append({"index": i, "label": kw.get(f"label_{i}") or f"source {i}",
                           "filename": fn, "subfolder": sub, "type": "temp",
@@ -145,7 +167,7 @@ class MAIVideoCompare:
         win = winner if winner in videos else min(videos)
         manifest = {"items": items, "winner": win}
         manifest.update(_preview_extras(hold_map, curves))
-        return {"ui": {"mai_compare": [manifest]},
+        return {"ui": {"mai_compare": [manifest], "mai_provenance": provenance.statuses(statuses)},
                 "result": (videos[win], int(win), json.dumps(manifest))}
 
 
@@ -170,7 +192,9 @@ class MAISeedHunter(MAIVideoCompare):
         for i in range(1, 7):
             t["optional"][f"seed_{i}"] = ("INT", {"default": 0, "min": 0, "max": 2**53 - 1,
                                          "tooltip": f"the seed candidate {i} ran on"})
-        t["optional"].update(tail)      # the viewer extras stay last here too
+        signing = {k: t["optional"].pop(k) for k in provenance.options()}
+        t["optional"].update(tail)
+        t["optional"].update(signing)
         return t
 
     RETURN_TYPES = ("VIDEO", "INT", "INT", "STRING")

@@ -441,7 +441,7 @@
   },
   {
    "id": 41,
-   "type": "SaveImage",
+   "type": "MAIImageOut",
    "pos": [
     1700,
     120
@@ -462,7 +462,7 @@
    ],
    "outputs": [],
    "properties": {
-    "Node name for S&R": "SaveImage"
+    "Node name for S&R": "MAIImageOut"
    },
    "widgets_values": [
     "contact_sheet_t2i/views"
@@ -470,7 +470,7 @@
   },
   {
    "id": 42,
-   "type": "SaveImage",
+   "type": "MAIImageOut",
    "pos": [
     1700,
     320
@@ -491,7 +491,7 @@
    ],
    "outputs": [],
    "properties": {
-    "Node name for S&R": "SaveImage"
+    "Node name for S&R": "MAIImageOut"
    },
    "widgets_values": [
     "contact_sheet_t2i/sheet"

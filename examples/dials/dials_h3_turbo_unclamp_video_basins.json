@@ -753,7 +753,7 @@
     },
     {
       "id": 17,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "title": "Save Video",
       "pos": [
         3100,
@@ -775,7 +775,7 @@
       ],
       "outputs": [],
       "properties": {
-        "Node name for S&R": "SaveVideo"
+        "Node name for S&R": "MAIVideoOutVideo"
       },
       "widgets_values": [
         "h3_turbo_unclamp_basins",

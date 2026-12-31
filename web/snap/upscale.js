@@ -91,7 +91,11 @@ function secondPass(take, m, t, denoise, plate, cfg) {
   guide(g, cfg);
   for (const n of Object.values(g)) {
     if (n.class_type === "CreateVideo" && n.inputs.audio?.[0] === sound) n.inputs.audio = ["u2c", 1];
-    if (n.class_type === "SaveVideo") n.inputs.filename_prefix = `video/snap_upscale/${take.id}`;
+    if (["SaveVideo", "MAIVideoOutVideo"].includes(n.class_type)) {
+      n.class_type = "MAIVideoOutVideo";
+      n.inputs.filename_prefix = `video/snap_upscale/${take.id}`;
+      n.inputs.ai_action = "altered";
+    }
   }
   Object.assign(g, {
     u2v: { class_type: "LoadVideo", inputs: { file: c.video } },
@@ -128,7 +132,11 @@ function stillPass(take, m, t, denoise, upscaler, cfg) {
   if (k.class_type === "KSampler") s.denoise = denoise;
   else { g.u2s = { class_type: "H3DeropeSigmas", inputs: { model: g[s.guider[0]].inputs.model, sigmas: s.sigmas, inject: denoise, steps: 0 } }; s.sigmas = ["u2s", 0]; }
   guide(g, cfg);
-  for (const n of Object.values(g)) if (n.class_type === "SaveImage") n.inputs.filename_prefix = `snap_upscale/${take.id}`;
+  for (const n of Object.values(g)) if (["SaveImage", "MAIImageOut"].includes(n.class_type)) {
+    n.class_type = "MAIImageOut";
+    n.inputs.filename_prefix = `snap_upscale/${take.id}`;
+    n.inputs.ai_action = "altered";
+  }
   return g;
 }
 
@@ -207,7 +215,7 @@ async function tessera(take, m, t, { hero, anchor, seed }) {
     ref: { class_type: "TesseraRefine", inputs: { model: ["main", 0], model_fine: ["fine", 0], clip: ["clip", 0], positive: ["enc", 0], negative: ["neg", 0], latent: ["av", 0], vae: ["vae", 0],
       sampler: ["smp", 0], sampler_fine: ["smpf", 0], sigmas: ["sig", 0], args: ["args", 0], ...heroIn, ...run.refine, seed, prompt: run.prompt } },
     out: { class_type: "CreateVideo", inputs: { images: ["ref", 2], audio: ["srcp", 1], fps: FPS, bit_depth: 8, color_space: "sRGB", chroma_subsampling: "auto", codec: "none" } },
-    save: { class_type: "SaveVideo", inputs: { video: ["out", 0], filename_prefix: `video/snap_upscale/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
+    save: { class_type: "MAIVideoOutVideo", inputs: { ai_action: "altered", video: ["out", 0], filename_prefix: `video/snap_upscale/${take.id}`, format: "auto", "format.codec": "auto", codec: "auto" } },
   });
   return { g, anchor: from, height: H };
 }

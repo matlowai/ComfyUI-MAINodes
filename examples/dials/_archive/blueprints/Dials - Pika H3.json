@@ -839,7 +839,7 @@
           },
           {
             "id": 39,
-            "type": "SaveVideo",
+            "type": "MAIVideoOutVideo",
             "pos": [
               140,
               0

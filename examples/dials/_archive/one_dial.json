@@ -562,7 +562,7 @@
     },
     {
       "id": 19,
-      "type": "SaveVideo",
+      "type": "MAIVideoOutVideo",
       "pos": [
         3080,
         70
