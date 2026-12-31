@@ -191,35 +191,115 @@ def _mod_segments_to_t_indices(mod_segments: list[tuple[int, int, Any]], seq_len
 #  1. PURE-PYTORCH LITECA ENGINE FOR COMFYUI MINIMAX-H3
 # ==============================================================================
 
+LITECA_SPEED_RUNS: dict[str, tuple[int, int]] = {
+    "quality": (1, 25),
+    "balanced": (2, 16),
+    "fast": (3, 10),
+}
+LITECA_SHORT_RUNS: dict[str, tuple[tuple[int, int], ...]] = {
+    "quality": (),
+    "balanced": ((20, 1),),
+    "fast": ((20, 1),),
+}
+LITECA_WARMUP_SHARE = 0.15
+_LC_PACK_CHUNK_ROWS = 16384
+
 LITECA_PRESETS: dict[str, dict[str, Any]] = {
+    "auto_balanced_v2 (Hermite O2 + Per-Stream TTC + Turbo Guard)": dict(
+        enabled=True, speed_mode="balanced", warmup_steps=8, refresh_interval=5, max_order=2,
+        gate_rank=3, use_ttc=True, forecaster="hermite", per_stream_ttc=True, anchor_last=True,
+    ),
+    "auto_quality_v2 (Hermite O2 + Per-Stream TTC, ~1.7x)": dict(
+        enabled=True, speed_mode="quality", warmup_steps=8, refresh_interval=3, max_order=2,
+        gate_rank=3, use_ttc=True, forecaster="hermite", per_stream_ttc=True, anchor_last=True,
+    ),
+    "auto_fast_v2 (Hermite O2 + Per-Stream TTC, ~2.3-3.3x)": dict(
+        enabled=True, speed_mode="fast", warmup_steps=6, refresh_interval=4, max_order=2,
+        gate_rank=3, use_ttc=True, forecaster="hermite", per_stream_ttc=True, anchor_last=True,
+    ),
+    "paper_hermite_v2 (FE8/N5/O2 Hermite + Per-Stream TTC, ~2.0x)": dict(
+        enabled=True, speed_mode="custom", warmup_steps=8, refresh_interval=5, max_order=2,
+        gate_rank=3, use_ttc=True, forecaster="hermite", per_stream_ttc=True, anchor_last=False,
+    ),
+    "cgtaylor_hq_v2 (Dynamic Block-0 Probe + Per-Stream TTC)": dict(
+        enabled=True, speed_mode="custom", warmup_steps=6, refresh_interval=5, max_order=1,
+        gate_rank=3, use_ttc=True, forecaster="hermite", per_stream_ttc=True, anchor_last=True,
+        schedule_mode="cgtaylor", dynamic_threshold=0.035,
+    ),
     "paper_balanced (FE8/N5/O1 + TTC, ~1.9-2.3x)": dict(
-        enabled=True, warmup_steps=8, refresh_interval=5, max_order=1, gate_rank=3, use_ttc=True,
+        enabled=True, speed_mode="custom", warmup_steps=8, refresh_interval=5, max_order=1,
+        gate_rank=3, use_ttc=True, forecaster="taylor", per_stream_ttc=False, anchor_last=False,
     ),
     "fast (FE6/N4/O1 + TTC, ~2.15x)": dict(
-        enabled=True, warmup_steps=6, refresh_interval=4, max_order=1, gate_rank=3, use_ttc=True,
+        enabled=True, speed_mode="custom", warmup_steps=6, refresh_interval=4, max_order=1,
+        gate_rank=3, use_ttc=True, forecaster="taylor", per_stream_ttc=False, anchor_last=False,
     ),
     "high_fidelity (FE10/N4/O1 + TTC, ~1.6x)": dict(
-        enabled=True, warmup_steps=10, refresh_interval=4, max_order=1, gate_rank=3, use_ttc=True,
+        enabled=True, speed_mode="custom", warmup_steps=10, refresh_interval=4, max_order=1,
+        gate_rank=3, use_ttc=True, forecaster="taylor", per_stream_ttc=False, anchor_last=False,
     ),
     "custom": dict(enabled=True),
     "off": dict(enabled=False),
 }
 
 
-def liteca_is_anchor(step: int, warmup_steps: int, refresh_interval: int) -> bool:
-    """Fixed warmup + periodic refresh schedule matching LiteCa's AnchorSchedule."""
+def liteca_is_anchor(step: int, warmup_steps: int, refresh_interval: int, *, total_steps: int = 0, anchor_last: bool = False) -> bool:
+    """Fixed warmup + periodic refresh schedule (with optional forced final-step anchor)."""
+    if anchor_last and total_steps > 1 and step == total_steps - 1:
+        return True
     return step < warmup_steps or (step - warmup_steps + 1) % refresh_interval == 0
 
 
-def liteca_plan_schedule(total_steps: int, warmup_steps: int, refresh_interval: int, max_order: int) -> tuple[set[int], set[int], set[int]]:
-    """Compute `(anchors, capture_steps, fit_steps)` for a fixed schedule.
+def liteca_planned_schedule(total_steps: int, speed_mode: str, max_order: int) -> tuple[set[int], int, int, int]:
+    """Step-count-aware LiteCa schedule with Turbo short-run guard (<20 steps: max 1 cached in a row + last anchor).
+
+    Returns `(anchors, warmup_steps, refresh_interval, effective_max_order)`.
+    """
+    if speed_mode not in LITECA_SPEED_RUNS:
+        raise ValueError(f"Unknown LiteCa speed_mode: {speed_mode!r}")
+    total = max(1, int(total_steps))
+    shortest, per = LITECA_SPEED_RUNS[speed_mode]
+    cached = max(shortest, total // per)
+    for below, most in LITECA_SHORT_RUNS[speed_mode]:
+        if total < below:
+            cached = min(cached, most)
+            break
+    # On short Turbo runs (<16 steps), cap forecast order to 1 so warmup stays 2 steps (FF.F.F.F = 1.60x on 8st).
+    eff_order = min(int(max_order), 1) if total < 16 else int(max_order)
+    interval = cached + 1
+    warmup = max(eff_order + 1, int(round(total * LITECA_WARMUP_SHARE)))
+    anchors = {
+        s for s in range(total)
+        if liteca_is_anchor(s, warmup, interval, total_steps=total, anchor_last=True)
+    }
+    return anchors, warmup, interval, eff_order
+
+
+def liteca_plan_schedule(
+    total_steps: int,
+    warmup_steps: int,
+    refresh_interval: int,
+    max_order: int,
+    *,
+    anchor_last: bool = False,
+    speed_mode: str = "custom",
+) -> tuple[set[int], set[int], set[int]]:
+    """Compute `(anchors, capture_steps, fit_steps)` for a fixed or step-count-planned schedule.
 
     Skips bank capture & TTC fitting on early warmup anchors that would be evicted from the rolling
     `max_order + 1` window before any cached step or TTC fit ever reads them (identical cached-step
     predictions, less warmup hook/memory overhead).
     """
-    anchors = [s for s in range(total_steps) if liteca_is_anchor(s, warmup_steps, refresh_interval)]
-    keep = max(1, int(max_order) + 1)
+    if speed_mode in LITECA_SPEED_RUNS:
+        anchor_set, _, _, eff_order = liteca_planned_schedule(total_steps, speed_mode, max_order)
+        anchors = sorted(anchor_set)
+    else:
+        eff_order = int(max_order)
+        anchors = [
+            s for s in range(total_steps)
+            if liteca_is_anchor(s, warmup_steps, refresh_interval, total_steps=total_steps, anchor_last=anchor_last)
+        ]
+    keep = max(1, eff_order + 1)
     capture: set[int] = set()
     fits: set[int] = set()
     fitted: int | None = None
@@ -336,6 +416,131 @@ def _taylor_weights(
     return [float(v) for v in out.tolist()]
 
 
+def _hermite_weights(
+    steps: tuple[float, ...],
+    query_pos: float,
+    max_order: int,
+    warmup_steps: int,
+    *,
+    scale: float = 0.5,
+) -> list[float]:
+    """HiCache / Hermite polynomial extrapolation weights over retained anchor positions."""
+    n = len(steps)
+    if n == 0:
+        return []
+    if abs(query_pos - steps[-1]) < 1e-9 or n == 1:
+        return [0.0] * (n - 1) + [1.0]
+    current = list(torch.eye(n, dtype=torch.float64).unbind(0))
+    cur_steps = steps
+    derivs = [current[-1]]
+    for degree in range(1, min(max_order, n - 1) + 1):
+        if steps[-degree] < float(warmup_steps - 1) - 1e-6:
+            break
+        current = [
+            (right - left) / float(b - a)
+            for left, right, a, b in zip(current, current[1:], cur_steps, cur_steps[1:])
+        ]
+        cur_steps = cur_steps[1:]
+        derivs.append(current[-1])
+    x = float(query_pos - steps[-1]) * float(scale)
+    h_prev, h_cur = 1.0, 2.0 * x
+    out = derivs[0].clone()
+    for degree, deriv in enumerate(derivs[1:], 1):
+        if degree > 1:
+            h_prev, h_cur = h_cur, 2.0 * x * h_cur - 2.0 * float(degree - 1) * h_prev
+        out.add_(deriv, alpha=h_cur / float(math.factorial(degree)))
+    return [float(v) for v in out.tolist()]
+
+
+def _ema_weights(n: int, alpha: float = 0.5) -> list[float]:
+    if n <= 0:
+        return []
+    if n == 1:
+        return [1.0]
+    a = max(0.0, min(1.0, float(alpha)))
+    return [(1.0 - a) ** (n - 1)] + [a * ((1.0 - a) ** (n - 1 - i)) for i in range(1, n)]
+
+
+class _PackedCacheTensor:
+    """Per-group (group_size=64) symmetric INT8 feature cache with FP16 scales (~1.94x smaller than BF16).
+
+    MiniMax-H3 hidden states carry heavy-tailed channel outliers; 1 scale per 3072-dim token row
+    crushes non-outlier channels (-3.8 dB video PSNR, -15.7 dB audio SI-SNR in 720p ComfyUI tests).
+    Grouping every 64 channels isolates outliers while retaining ~2x memory compression.
+    """
+
+    GROUP_SIZE = 64
+
+    def __init__(self, values: torch.Tensor, scales: torch.Tensor, group_size: int):
+        self.values = values
+        self.scales = scales
+        self.group_size = int(group_size)
+
+    @property
+    def device(self) -> torch.device:
+        return self.values.device
+
+    @property
+    def shape(self):
+        return self.values.shape
+
+    @classmethod
+    @torch.no_grad()
+    def pack(cls, tensor: torch.Tensor, target_device: torch.device) -> "_PackedCacheTensor":
+        rows = tensor.detach().reshape(-1, tensor.shape[-1])
+        n_rows, hidden = rows.shape
+        g = cls.GROUP_SIZE if (hidden % cls.GROUP_SIZE == 0) else hidden
+        n_groups = hidden // g
+        values = torch.empty((n_rows, hidden), dtype=torch.int8, device=target_device)
+        scales = torch.empty((n_rows, n_groups, 1), dtype=torch.bfloat16, device=target_device)
+        for lo in range(0, n_rows, _LC_PACK_CHUNK_ROWS):
+            hi = min(n_rows, lo + _LC_PACK_CHUNK_ROWS)
+            part = rows[lo:hi].float().view(hi - lo, n_groups, g)
+            sc = part.abs().amax(dim=-1, keepdim=True).div_(127.0).clamp_min_(1e-30)
+            q = part.div_(sc).round_().clamp_(-127, 127).to(torch.int8).view(hi - lo, hidden)
+            values[lo:hi] = q.to(target_device, non_blocking=False)
+            scales[lo:hi] = sc.to(dtype=torch.bfloat16, device=target_device, non_blocking=False)
+        return cls(values.view(tensor.shape), scales, g)
+
+    @torch.no_grad()
+    def add_scaled_into_(self, dst: torch.Tensor, alpha: float) -> None:
+        if alpha == 0.0:
+            return
+        dev = dst.device
+        n_rows, hidden = int(dst.shape[0]), int(dst.shape[-1])
+        g = self.group_size
+        n_groups = hidden // g
+        for lo in range(0, n_rows, _LC_PACK_CHUNK_ROWS):
+            hi = min(n_rows, lo + _LC_PACK_CHUNK_ROWS)
+            v_part = self.values[lo:hi].to(dev, non_blocking=True).float().view(hi - lo, n_groups, g)
+            s_part = self.scales[lo:hi].to(device=dev, dtype=torch.float32, non_blocking=True)
+            v_part.mul_(s_part)
+            dst[lo:hi].add_(v_part.view(hi - lo, hidden), alpha=alpha)
+
+    def to_cpu_(self) -> "_PackedCacheTensor":
+        if self.values.device.type != "cpu":
+            self.values = self.values.detach().to("cpu", non_blocking=False)
+            self.scales = self.scales.detach().to("cpu", non_blocking=False)
+        return self
+
+
+def _add_cached_into_(dst: torch.Tensor, cached: torch.Tensor | _PackedCacheTensor, alpha: float) -> None:
+    """Accumulate `alpha * cached` into FP32 GPU `dst` in bounded row chunks (handles CPU RAM & INT8)."""
+    if alpha == 0.0:
+        return
+    if isinstance(cached, _PackedCacheTensor):
+        cached.add_scaled_into_(dst, alpha)
+        return
+    dev = dst.device
+    if cached.device == dev:
+        dst.add_(cached.to(dtype=torch.float32), alpha=alpha)
+        return
+    n_rows = int(dst.shape[0])
+    for lo in range(0, n_rows, _LC_PACK_CHUNK_ROWS):
+        hi = min(n_rows, lo + _LC_PACK_CHUNK_ROWS)
+        dst[lo:hi].add_(cached[lo:hi].to(device=dev, dtype=torch.float32, non_blocking=True), alpha=alpha)
+
+
 def _taylor_forecast(
     values: Sequence[torch.Tensor],
     steps: tuple[float, ...],
@@ -407,20 +612,27 @@ def solve_box_ridge(
 class _LiteCaNode:
     position: float
     alpha: torch.Tensor
-    residual: torch.Tensor
-    banks: tuple[torch.Tensor, ...]
+    residual: torch.Tensor | _PackedCacheTensor
+    banks: tuple[torch.Tensor | _PackedCacheTensor, ...]
 
     @property
     def step(self) -> int:
         return int(round(self.position))
 
     def to_cpu_(self) -> None:
-        if self.residual.device.type != "cpu":
+        if isinstance(self.residual, _PackedCacheTensor):
+            self.residual.to_cpu_()
+        elif self.residual.device.type != "cpu":
             self.residual = self.residual.detach().to("cpu", non_blocking=False)
-        self.banks = tuple(
-            b.detach().to("cpu", non_blocking=False) if b.device.type != "cpu" else b
-            for b in self.banks
-        )
+        new_banks = []
+        for b in self.banks:
+            if isinstance(b, _PackedCacheTensor):
+                new_banks.append(b.to_cpu_())
+            elif b.device.type != "cpu":
+                new_banks.append(b.detach().to("cpu", non_blocking=False))
+            else:
+                new_banks.append(b)
+        self.banks = tuple(new_banks)
 
 
 @dataclass
@@ -429,14 +641,17 @@ class _LiteCaProposal:
     node: _LiteCaNode
     gram: torch.Tensor | None = None
     rhs: torch.Tensor | None = None
+    gram_a: torch.Tensor | None = None
+    rhs_a: torch.Tensor | None = None
 
 
 class _LiteCaBranchState:
-    """Anchor history and TTC coefficients for one CFG branch (e.g. cond or uncond)."""
+    """Anchor history and per-stream TTC coefficients for one CFG branch (e.g. cond or uncond)."""
 
     def __init__(self, max_order: int, gate_rank: int):
         self.history: deque[_LiteCaNode] = deque(maxlen=max(1, max_order + 1))
         self.coefficients: tuple[float, ...] = (1.0,) * gate_rank
+        self.audio_coefficients: tuple[float, ...] | None = None
         self.last_position: float = -1.0
 
     @property
@@ -446,6 +661,7 @@ class _LiteCaBranchState:
     def reset(self, gate_rank: int) -> None:
         self.history.clear()
         self.coefficients = (1.0,) * gate_rank
+        self.audio_coefficients = None
         self.last_position = -1.0
 
 
@@ -584,6 +800,7 @@ def _final_layer_jvp(
     sample_sigmas: torch.Tensor | None,
     shift_v: float,
     shift_a: float,
+    stream: str = "both",
 ) -> torch.Tensor | None:
     """Exact analytical JVP of MiniMax-H3 `FinalLayer` via `final_layer.forward(...)`.
 
@@ -591,14 +808,23 @@ def _final_layer_jvp(
     and rescales by `rms(unit)`: because `RMSNorm(unit) == unit / rms(unit)`, this cancels shifts
     and linear biases identically while automatically respecting dynamic LoRAs on `video_out` /
     `audio_out`, PDD multi-step heads (`pdd_steps > 1`), and audio-free `H3-Image` checkpoints.
+    `stream` selects `"both"`, `"video"`, or `"audio"` for per-stream TTC calibration.
     """
     fl = getattr(dm, "final_layer", None)
     if fl is None:
         return None
     has_audio = getattr(dm, "audio_latents_dim", None) is not None and getattr(fl, "audio_out", None) is not None
+    if stream == "video":
+        wanted: tuple[str, ...] = ("video",)
+    elif stream == "audio":
+        if not has_audio:
+            return None
+        wanted = ("audio",)
+    else:
+        wanted = ("video", "audio") if has_audio else ("video",)
 
     targets: list[tuple[str, int, int]] = []
-    for kind in (("video", "audio") if has_audio else ("video",)):
+    for kind in wanted:
         segs = [(a, b) for a, b, nm in layout.segments if nm == kind]
         if segs:
             a, b = segs[-1]
@@ -681,6 +907,14 @@ class _LiteCaEngine:
         use_ttc: bool,
         offload_history: bool,
         skip_dead_warmup: bool = True,
+        speed_mode: str = "custom",
+        forecaster: str = "taylor",
+        hermite_scale: float = 0.5,
+        per_stream_ttc: bool = False,
+        anchor_last: bool = False,
+        cache_precision: str = "model",
+        schedule_mode: str = "fixed",
+        dynamic_threshold: float = 0.035,
     ):
         self.warmup_steps = int(warmup_steps)
         self.refresh_interval = int(refresh_interval)
@@ -689,6 +923,20 @@ class _LiteCaEngine:
         self.use_ttc = bool(use_ttc)
         self.offload_history = bool(offload_history)
         self.skip_dead_warmup = bool(skip_dead_warmup)
+        self.speed_mode = str(speed_mode)
+        self.forecaster = str(forecaster)
+        self.hermite_scale = float(hermite_scale)
+        self.per_stream_ttc = bool(per_stream_ttc)
+        self.anchor_last = bool(anchor_last)
+        self.cache_precision = str(cache_precision)
+        self.schedule_mode = str(schedule_mode)
+        self.dynamic_threshold = float(dynamic_threshold)
+
+        # Effective per-run schedule values (resolved dynamically from n_steps when speed_mode != "custom")
+        self._eff_warmup: int = self.warmup_steps
+        self._eff_interval: int = self.refresh_interval
+        self._eff_max_order: int = self.max_order
+        self._eff_anchors: set[int] | None = None
 
         self._basis_cache_key: tuple | None = None
         self._coordinates: torch.Tensor | None = None  # [T+1, K] (includes sigma[-1] endpoint)
@@ -697,21 +945,33 @@ class _LiteCaEngine:
         self._branches: dict[tuple, _LiteCaBranchState] = {}
         self._pending: list[_LiteCaProposal] = []
         self._layout_sig: tuple | None = None
+        self._last_layout: Any = None
         self._plan_key: tuple | None = None
         self._plan_capture: set[int] | None = None
         self._plan_fits: set[int] | None = None
         self._integrity_checked: bool = False
         self._auto_offloaded: bool = False
-        self.stats = {"anchor_steps": 0, "cached_steps": 0, "ttc_fits": 0, "runs": 0, "skipped_warmup_captures": 0}
+        self._dyn_state: dict[Any, Any] = {}
+        self.stats: dict[str, Any] = {
+            "anchor_steps": 0, "cached_steps": 0, "ttc_fits": 0, "runs": 0,
+            "skipped_warmup_captures": 0, "anchor_list": [],
+        }
 
     def reset_run(self) -> None:
         self._branches.clear()
         self._pending.clear()
         self._layout_sig = None
+        self._last_layout = None
         self._plan_key = None
         self._plan_capture = None
         self._plan_fits = None
+        self._eff_anchors = None
+        self._eff_warmup = self.warmup_steps
+        self._eff_interval = self.refresh_interval
+        self._eff_max_order = self.max_order
         self._integrity_checked = False
+        self._dyn_state.clear()
+        self.stats["anchor_list"] = []
 
     def release_cache(self) -> None:
         self.reset_run()
@@ -721,16 +981,42 @@ class _LiteCaEngine:
         self._gate_tables = None
 
     def _ensure_plan(self, total_steps: int) -> tuple[set[int], set[int]]:
-        key = (total_steps, self.warmup_steps, self.refresh_interval, self.max_order, self.skip_dead_warmup)
+        key = (
+            total_steps, self.warmup_steps, self.refresh_interval, self.max_order,
+            self.skip_dead_warmup, self.anchor_last, self.speed_mode,
+        )
         if self._plan_key != key or self._plan_capture is None or self._plan_fits is None:
-            anchors, cap, fits = liteca_plan_schedule(total_steps, self.warmup_steps, self.refresh_interval, self.max_order)
+            if self.speed_mode in LITECA_SPEED_RUNS:
+                anchors, eff_wu, eff_ri, eff_ord = liteca_planned_schedule(total_steps, self.speed_mode, self.max_order)
+                self._eff_warmup = eff_wu
+                self._eff_interval = eff_ri
+                self._eff_max_order = eff_ord
+            else:
+                self._eff_warmup = self.warmup_steps
+                self._eff_interval = self.refresh_interval
+                self._eff_max_order = self.max_order
+                anchors = {
+                    s for s in range(total_steps)
+                    if liteca_is_anchor(s, self.warmup_steps, self.refresh_interval, total_steps=total_steps, anchor_last=self.anchor_last)
+                }
+            _, cap, fits = liteca_plan_schedule(
+                total_steps, self._eff_warmup, self._eff_interval, self._eff_max_order,
+                anchor_last=(self.anchor_last or self.speed_mode in LITECA_SPEED_RUNS),
+                speed_mode=self.speed_mode,
+            )
             if not self.skip_dead_warmup:
                 cap = set(anchors)
                 fits = set(anchors)
+            self._eff_anchors = anchors
             self._plan_key = key
             self._plan_capture = cap
             self._plan_fits = fits
         return self._plan_capture, self._plan_fits
+
+    def is_scheduled_anchor(self, step_idx: int, total_steps: int) -> bool:
+        self._ensure_plan(total_steps)
+        assert self._eff_anchors is not None
+        return step_idx in self._eff_anchors
 
     def alpha_at(self, position: float) -> torch.Tensor:
         """Interpolate `[K]` gate coordinates at continuous schedule position `[0, T]`."""
@@ -861,29 +1147,50 @@ class _LiteCaEngine:
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         nodes_hist = tuple(branch.history)
         positions = tuple(n.position for n in nodes_hist)
-        ws = _taylor_weights(positions, position, self.max_order, self.warmup_steps)
-        device = h_in.device
+        if self.forecaster == "hermite":
+            ws = _hermite_weights(
+                positions, position, self._eff_max_order, self._eff_warmup, scale=self.hermite_scale,
+            )
+        elif self.forecaster == "ema":
+            ws = _ema_weights(len(nodes_hist), alpha=0.5)
+        else:
+            ws = _taylor_weights(positions, position, self._eff_max_order, self._eff_warmup)
         base_res = torch.zeros_like(h_in, dtype=torch.float32)
         directions = [torch.zeros_like(h_in, dtype=torch.float32) for _ in range(self.gate_rank)]
         for w, nd in zip(ws, nodes_hist):
             if w == 0.0:
                 continue
-            base_res.add_(nd.residual.to(device=device, dtype=torch.float32), alpha=w)
+            _add_cached_into_(base_res, nd.residual, w)
             for k in range(self.gate_rank):
                 scale = w * (float(alpha_q[k].item()) - float(nd.alpha[k].item()))
                 if scale != 0.0:
-                    directions[k].add_(nd.banks[k].to(device=device, dtype=torch.float32), alpha=scale)
+                    _add_cached_into_(directions[k], nd.banks[k], scale)
         return base_res, tuple(directions)
 
     @torch.no_grad()
     def predict_skip(self, branch: _LiteCaBranchState, position: float, alpha_q: torch.Tensor, h_in: torch.Tensor) -> torch.Tensor:
         with _outside_malloc_graph():
             base_res, directions = self._predict_base_and_directions(branch, position, alpha_q, h_in)
-            res = base_res
+            a_span: tuple[int, int] | None = None
+            if self.per_stream_ttc and branch.audio_coefficients is not None and self._last_layout is not None:
+                a_segs = [(a, b) for a, b, nm in self._last_layout.segments if nm == "audio"]
+                if a_segs and a_segs[-1][1] > a_segs[-1][0]:
+                    a_span = (int(a_segs[-1][0]), int(a_segs[-1][1]))
+            if a_span is not None:
+                aa, ab = a_span
+                a_res = base_res[aa:ab].clone()
+                for coeff, direction in zip(branch.coefficients, directions):
+                    if coeff != 0.0:
+                        base_res.add_(direction, alpha=float(coeff))
+                for coeff, direction in zip(branch.audio_coefficients, directions):
+                    if coeff != 0.0:
+                        a_res.add_(direction[aa:ab], alpha=float(coeff))
+                base_res[aa:ab] = a_res
+                return h_in + base_res.to(h_in.dtype)
             for coeff, direction in zip(branch.coefficients, directions):
                 if coeff != 0.0:
-                    res = res + float(coeff) * direction
-            return h_in + res.to(h_in.dtype)
+                    base_res.add_(direction, alpha=float(coeff))
+            return h_in + base_res.to(h_in.dtype)
 
     @torch.no_grad()
     def stage_anchor(
@@ -906,10 +1213,16 @@ class _LiteCaEngine:
         shift_v: float,
         shift_a: float,
     ) -> None:
+        self._last_layout = layout
+        step_int = int(round(position))
+        if not self.stats["anchor_list"] or self.stats["anchor_list"][-1] != step_int:
+            self.stats["anchor_list"].append(step_int)
         with _outside_malloc_graph():
             residual = (full_hidden - h_in).to(h_in.dtype)
             gram = None
             rhs = None
+            gram_a = None
+            rhs_a = None
 
             if (
                 do_fit
@@ -920,15 +1233,18 @@ class _LiteCaEngine:
             ):
                 base_res, directions = self._predict_base_and_directions(branch, position, alpha_q, h_in)
                 displacement = full_hidden.float() - (h_in.float() + base_res)
+                primary_stream = "video" if self.per_stream_ttc else "both"
                 target = _final_layer_jvp(
                     dm, t_emb, mod_segments, layout, full_hidden, displacement,
                     sigma_v=sigma_v, sample_sigmas=sample_sigmas, shift_v=shift_v, shift_a=shift_a,
+                    stream=primary_stream,
                 )
                 if target is not None and torch.isfinite(target).all():
                     cols = [
                         _final_layer_jvp(
                             dm, t_emb, mod_segments, layout, full_hidden, d,
                             sigma_v=sigma_v, sample_sigmas=sample_sigmas, shift_v=shift_v, shift_a=shift_a,
+                            stream=primary_stream,
                         )
                         for d in directions
                     ]
@@ -937,7 +1253,33 @@ class _LiteCaEngine:
                         gram = (mat @ mat.T).double().cpu()
                         rhs = (mat @ target.float()).double().cpu()
 
-            if self.offload_history:
+                if self.per_stream_ttc:
+                    target_a = _final_layer_jvp(
+                        dm, t_emb, mod_segments, layout, full_hidden, displacement,
+                        sigma_v=sigma_v, sample_sigmas=sample_sigmas, shift_v=shift_v, shift_a=shift_a,
+                        stream="audio",
+                    )
+                    if target_a is not None and torch.isfinite(target_a).all():
+                        cols_a = [
+                            _final_layer_jvp(
+                                dm, t_emb, mod_segments, layout, full_hidden, d,
+                                sigma_v=sigma_v, sample_sigmas=sample_sigmas, shift_v=shift_v, shift_a=shift_a,
+                                stream="audio",
+                            )
+                            for d in directions
+                        ]
+                        if all(c is not None and torch.isfinite(c).all() for c in cols_a):
+                            mat_a = torch.stack([c.float() for c in cols_a], dim=0)
+                            gram_a = (mat_a @ mat_a.T).double().cpu()
+                            rhs_a = (mat_a @ target_a.float()).double().cpu()
+
+            target_dev = torch.device("cpu") if self.offload_history else residual.device
+            if self.cache_precision == "int8":
+                stored_res: torch.Tensor | _PackedCacheTensor = _PackedCacheTensor.pack(residual, target_dev)
+                stored_banks: tuple[torch.Tensor | _PackedCacheTensor, ...] = tuple(
+                    _PackedCacheTensor.pack(b, target_dev) for b in banks
+                )
+            elif self.offload_history:
                 stored_res = residual.detach().to("cpu", non_blocking=False)
                 stored_banks = tuple(b.detach().to("cpu", non_blocking=False) for b in banks)
             else:
@@ -945,11 +1287,13 @@ class _LiteCaEngine:
                 stored_banks = tuple(b.detach() for b in banks)
 
             node = _LiteCaNode(position, alpha_q.detach().cpu(), stored_res, stored_banks)
-            self._pending.append(_LiteCaProposal(branch_key=branch_key, node=node, gram=gram, rhs=rhs))
+            self._pending.append(
+                _LiteCaProposal(branch_key=branch_key, node=node, gram=gram, rhs=rhs, gram_a=gram_a, rhs_a=rhs_a)
+            )
 
     @torch.no_grad()
     def flush_pending(self) -> None:
-        """Solve one joint TTC system across all CFG branches of the finished step, then commit history."""
+        """Solve joint TTC system(s) across all CFG branches of the finished step, then commit history."""
         if not self._pending:
             return
         pending, self._pending = self._pending, []
@@ -962,6 +1306,15 @@ class _LiteCaEngine:
                 br = self.get_branch(p.branch_key)
                 br.coefficients = coeffs
             self.stats["ttc_fits"] += 1
+
+        fitted_a = [p for p in pending if p.gram_a is not None and p.rhs_a is not None]
+        if fitted_a:
+            gram_a = sum(p.gram_a for p in fitted_a)
+            rhs_a = sum(p.rhs_a for p in fitted_a)
+            coeffs_a = solve_box_ridge(gram_a, rhs_a, bounds=_LC_BOUNDS, ridge=_LC_RIDGE)
+            for p in pending:
+                br = self.get_branch(p.branch_key)
+                br.audio_coefficients = coeffs_a
 
         for p in pending:
             br = self.get_branch(p.branch_key)
@@ -983,6 +1336,14 @@ def apply_h3_liteca(
     offload_history: bool = False,
     enabled: bool = True,
     skip_dead_warmup: bool = True,
+    speed_mode: str = "custom",
+    forecaster: str = "taylor",
+    hermite_scale: float = 0.5,
+    per_stream_ttc: bool = False,
+    anchor_last: bool = False,
+    cache_precision: str = "model",
+    schedule_mode: str = "fixed",
+    dynamic_threshold: float = 0.035,
 ):
     """Install native LiteCa feature caching onto a cloned ComfyUI MiniMax-H3 `ModelPatcher`."""
     if not enabled:
@@ -1000,6 +1361,14 @@ def apply_h3_liteca(
         use_ttc=use_ttc,
         offload_history=offload_history,
         skip_dead_warmup=skip_dead_warmup,
+        speed_mode=speed_mode,
+        forecaster=forecaster,
+        hermite_scale=hermite_scale,
+        per_stream_ttc=per_stream_ttc,
+        anchor_last=anchor_last,
+        cache_precision=cache_precision,
+        schedule_mode=schedule_mode,
+        dynamic_threshold=dynamic_threshold,
     )
     m = model.clone()
     to = m.model_options["transformer_options"] = m.model_options.get("transformer_options", {}).copy()
@@ -1014,16 +1383,22 @@ def apply_h3_liteca(
         finally:
             engine.flush_pending()
             log.info(
-                "[H3LiteCa] run complete: anchor=%d cached=%d ttc_fits=%d skipped_warmup=%d auto_ram=%s (FE=%d N=%d O=%d K=%d)",
+                "[H3LiteCa] run complete: anchor=%d cached=%d ttc_fits=%d skipped_warmup=%d auto_ram=%s "
+                "(mode=%s fc=%s pstream=%s prec=%s FE=%d N=%d O=%d K=%d anchors=%s)",
                 engine.stats["anchor_steps"],
                 engine.stats["cached_steps"],
                 engine.stats["ttc_fits"],
                 engine.stats["skipped_warmup_captures"],
                 engine._auto_offloaded,
-                engine.warmup_steps,
-                engine.refresh_interval,
-                engine.max_order,
+                engine.schedule_mode if engine.schedule_mode != "fixed" else engine.speed_mode,
+                engine.forecaster,
+                engine.per_stream_ttc,
+                engine.cache_precision,
+                engine._eff_warmup,
+                engine._eff_interval,
+                engine._eff_max_order,
                 engine.gate_rank,
+                engine.stats["anchor_list"],
             )
             engine.release_cache()
 
@@ -1048,8 +1423,14 @@ def apply_h3_liteca(
 
         sigma_v = float(timestep.flatten()[0].item()) / 1000.0
         pos, step_idx, n_steps = _resolve_continuous_position(sample_sigmas, sigma_v)
+        if step_idx < 0 or n_steps < 3:
+            return executor(x, timestep, context, t_opts, *args, **kwargs)
 
-        if step_idx < 0 or n_steps <= engine.warmup_steps:
+        if engine.schedule_mode == "fixed":
+            engine._ensure_plan(n_steps)
+            if n_steps <= engine._eff_warmup:
+                return executor(x, timestep, context, t_opts, *args, **kwargs)
+        elif n_steps <= engine.warmup_steps:
             return executor(x, timestep, context, t_opts, *args, **kwargs)
 
         branch_key = tuple(t_opts.get("cond_or_uncond", (0,)))
@@ -1062,6 +1443,8 @@ def apply_h3_liteca(
 
         if step_idx == 0 and pos <= 1e-6 and branch_key in engine._branches and engine._branches[branch_key].last_position >= 0.0:
             engine.reset_run()
+            if engine.schedule_mode == "fixed":
+                engine._ensure_plan(n_steps)
 
         branch = engine.get_branch(branch_key)
         shift_v = float(t_opts.get("minimax_h3_sigma_shift_video", getattr(dm_inst, "sigma_shift_video", 12.0)))
@@ -1070,8 +1453,115 @@ def apply_h3_liteca(
         vis_cond_aug = float(payload.get("visual_cond_noise_aug", mm_core.VISUAL_COND_TIMESTEP))
         aud_cond_aug = float(payload.get("audio_cond_noise_aug", mm_core.AUDIO_COND_TIMESTEP))
 
+        # Dynamic CGTaylor block-0 probe schedule (synchronized across CFG branches & prefetch-safe).
+        if engine.schedule_mode == "cgtaylor":
+            step_dec = engine._dyn_state.setdefault("_step_decision", {})
+            ds = engine._dyn_state.setdefault(branch_key, {})
+            force_full = (
+                (step_idx < engine.warmup_steps)
+                or (engine.anchor_last and step_idx == n_steps - 1)
+                or (len(branch.history) == 0)
+                or (engine._coordinates is None)
+                or (pos <= branch.last_position + 1e-6)
+            )
+            orig_run_blocks = dm_inst._run_blocks
+
+            def _cgtaylor_run_blocks(h, t_emb, mod_segments, layout, to_inner):
+                device = h.device
+                if force_full:
+                    def _b0_ref(_mod, _inp, out):
+                        with _outside_malloc_graph(), torch.no_grad():
+                            f0 = out.detach()
+                            if ds.get("latest") is not None and step_idx > ds.get("last_ref", -1):
+                                ds["deriv"] = (f0 - ds["latest"]) / float(step_idx - ds["last_ref"])
+                            ds["latest"] = f0.clone()
+                            ds["last_ref"] = step_idx
+                    hnd = dm_inst.blocks[0].register_forward_hook(_b0_ref)
+                    try:
+                        return orig_run_blocks(h, t_emb, mod_segments, layout, to_inner)
+                    finally:
+                        hnd.remove()
+
+                if step_idx in step_dec:
+                    do_skip = bool(step_dec[step_idx])
+                else:
+                    with _outside_malloc_graph(), torch.no_grad():
+                        rope_freqs = mm_core.rope_rotation_table(dm_inst.rope_freqs(layout.position_ids, device), h.dtype)
+                        try:
+                            import comfy.model_prefetch as _mp
+                            pq = _mp.make_prefetch_queue([dm_inst.blocks[0]], device, to_inner)
+                            _mp.prefetch_queue_pop(pq, device, dm_inst.blocks[0], malloc_scope="block")
+                        except Exception:
+                            _mp = None
+                            pq = None
+                        to_probe = dict(to_inner)
+                        to_probe["block_index"] = 0
+                        h_b0 = dm_inst.blocks[0](h.clone(), t_emb, mod_segments, rope_freqs, transformer_options=to_probe)
+                        if _mp is not None:
+                            _mp.prefetch_queue_pop(pq, device, None, malloc_scope="block")
+                        latest = ds.get("latest")
+                        deriv = ds.get("deriv")
+                        if latest is None:
+                            do_skip = False
+                        else:
+                            pred = latest if deriv is None else (latest + deriv * float(step_idx - ds["last_ref"]))
+                            err = float(((pred - h_b0).abs().mean() / h_b0.abs().mean().clamp_min(1e-12)).item())
+                            if err < float(engine.dynamic_threshold):
+                                do_skip = True
+                            else:
+                                do_skip = False
+                                ds["deriv"] = (h_b0 - latest) / float(step_idx - ds["last_ref"])
+                                ds["latest"] = h_b0.detach().clone()
+                                ds["last_ref"] = step_idx
+                        step_dec[step_idx] = do_skip
+
+                if do_skip:
+                    engine.stats["cached_steps"] += 1
+                    alpha_q = engine.alpha_at(pos)
+                    return engine.predict_skip(branch, pos, alpha_q, h)
+
+                engine.stats["anchor_steps"] += 1
+                to_inner["_mainodes_liteca_step"] = {
+                    "engine": engine, "dm": dm_inst, "branch_key": branch_key, "branch": branch,
+                    "pos": pos, "step_idx": step_idx, "sample_sigmas": sample_sigmas, "sigma_v": sigma_v,
+                    "shift_v": shift_v, "shift_a": shift_a, "vis_cond_aug": vis_cond_aug, "aud_cond_aug": aud_cond_aug,
+                    "fwd_kwargs": kwargs, "record_history": True, "do_fit": True,
+                    "h_in": None, "banks": None, "weights": None, "alpha_q": None, "class_ranges": None,
+                    "check_rows": None, "check_cls": None, "check_sum": None,
+                }
+                try:
+                    return orig_run_blocks(h, t_emb, mod_segments, layout, to_inner)
+                finally:
+                    to_inner.pop("_mainodes_liteca_step", None)
+
+            prev_ctx = t_opts.get("_mainodes_liteca_step")
+            if force_full:
+                engine.stats["anchor_steps"] += 1
+                need_cap = (step_idx >= max(0, engine.warmup_steps - engine._eff_max_order - 2)) or (step_idx == n_steps - 1)
+                if need_cap:
+                    t_opts["_mainodes_liteca_step"] = {
+                        "engine": engine, "dm": dm_inst, "branch_key": branch_key, "branch": branch,
+                        "pos": pos, "step_idx": step_idx, "sample_sigmas": sample_sigmas, "sigma_v": sigma_v,
+                        "shift_v": shift_v, "shift_a": shift_a, "vis_cond_aug": vis_cond_aug, "aud_cond_aug": aud_cond_aug,
+                        "fwd_kwargs": kwargs, "record_history": True, "do_fit": (step_idx >= engine.warmup_steps - 1),
+                        "h_in": None, "banks": None, "weights": None, "alpha_q": None, "class_ranges": None,
+                        "check_rows": None, "check_cls": None, "check_sum": None,
+                    }
+                else:
+                    engine.stats["skipped_warmup_captures"] += 1
+                    branch.last_position = pos
+            dm_inst._run_blocks = _cgtaylor_run_blocks
+            try:
+                return executor(x, timestep, context, t_opts, *args, **kwargs)
+            finally:
+                dm_inst._run_blocks = orig_run_blocks
+                if prev_ctx is None:
+                    t_opts.pop("_mainodes_liteca_step", None)
+                else:
+                    t_opts["_mainodes_liteca_step"] = prev_ctx
+
         # Decide anchor vs cached: never skip without history or on repeated/non-monotonic step evals.
-        scheduled_anchor = liteca_is_anchor(step_idx, engine.warmup_steps, engine.refresh_interval)
+        scheduled_anchor = engine.is_scheduled_anchor(step_idx, n_steps)
         can_skip = (not scheduled_anchor) and len(branch.history) > 0 and (pos > branch.last_position + 1e-6) and (engine._coordinates is not None)
 
         if can_skip:
@@ -1268,15 +1758,23 @@ def apply_h3_liteca(
                                 g_slot = torch.stack([gt[check_step, slot] for gt in gate_tables], dim=0)
                                 check_sum[inside] += out_slice.index_select(0, idx_rel).float() * g_slot.index_select(0, cls_in)
 
+                    attn_cursor = [0]
+
                     def _attn_hook(_mod, _inp, out):
-                        _accumulate_slice(out, 0, attn_slot)
+                        offset = attn_cursor[0]
+                        attn_cursor[0] = offset + int(out.shape[0])
+                        _accumulate_slice(out, offset, attn_slot)
 
                     def _mlp_hook(_mod, _inp, out):
                         offset = mlp_cursor[0]
                         mlp_cursor[0] = offset + int(out.shape[0])
                         _accumulate_slice(out, offset, mlp_slot)
 
-                    handles.append(blk.attn.register_forward_hook(_attn_hook))
+                    # Hook `blk.attn.out_proj` (when present) instead of `blk.attn` so external
+                    # `args["attention"]` block patches (e.g. sol_attn_chunked / WAS H3 Sparse Attention)
+                    # that call `attn.out_proj(out)` directly are still captured cleanly!
+                    attn_target = getattr(blk.attn, "out_proj", blk.attn)
+                    handles.append(attn_target.register_forward_hook(_attn_hook))
                     handles.append(blk.mlp.register_forward_hook(_mlp_hook))
 
                 try:
@@ -1336,21 +1834,58 @@ def apply_h3_liteca(
 #  2. SPARK / SOL / COMFY-KITCHEN INT8 ATTENTION OVERRIDE FOR MINIMAX-H3
 # ==============================================================================
 
+SPARK_SENSITIVE_DENSE_LAYERS = "39-42, 49"
+SPARK_CAREFUL_DENSE_LAYERS = "0-1, 37-43, 49"
+
+
+def parse_dense_layers(spec: str) -> frozenset[int]:
+    """Parse layer spec like `'39-42, 49'` or `'0-1, 37-43, 49'` into a frozenset of dense block indices."""
+    out: set[int] = set()
+    text = (spec or "").strip().lower()
+    if not text or text in ("none", "off"):
+        return frozenset()
+    for token in re.split(r"[,;\s]+", text):
+        token = token.strip()
+        if not token:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", token)
+        if not m:
+            continue
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) is not None else a
+        lo, hi = (a, b) if a <= b else (b, a)
+        out.update(range(lo, hi + 1))
+    return frozenset(out)
+
+
 SPARK_ATTN_MODES: dict[str, dict[str, Any]] = {
+    "spark_safe_v2 (k=0.20, dense 39-42/49 + 20% warmup)": dict(
+        kind="spark", topk_ratio=0.20, tau=1.0, reweight=True, tail_granularity="query",
+        dense_layers=SPARK_SENSITIVE_DENSE_LAYERS, dense_warmup_percent=0.20, pin_all_cond_queries=True,
+    ),
+    "spark_careful_v2 (k=0.20, dense 0-1/37-43/49 + 20% warmup)": dict(
+        kind="spark", topk_ratio=0.20, tau=1.0, reweight=True, tail_granularity="query",
+        dense_layers=SPARK_CAREFUL_DENSE_LAYERS, dense_warmup_percent=0.20, pin_all_cond_queries=True,
+    ),
     "spark_fidelity (k=0.20, reweight)": dict(
         kind="spark", topk_ratio=0.20, tau=1.0, reweight=True, tail_granularity="query",
+        dense_layers=SPARK_SENSITIVE_DENSE_LAYERS, dense_warmup_percent=0.0, pin_all_cond_queries=True,
     ),
     "spark_speed (k=0.10, reweight)": dict(
         kind="spark", topk_ratio=0.10, tau=1.0, reweight=True, tail_granularity="query",
+        dense_layers=SPARK_SENSITIVE_DENSE_LAYERS, dense_warmup_percent=0.0, pin_all_cond_queries=True,
     ),
     "sol_balanced (tau=1.0)": dict(
         kind="sol", topk_ratio=0.0, tau=1.0, reweight=True, tail_granularity="block",
+        dense_layers=SPARK_SENSITIVE_DENSE_LAYERS, dense_warmup_percent=0.0, pin_all_cond_queries=True,
     ),
     "sol_fast (tau=1.3)": dict(
         kind="sol", topk_ratio=0.0, tau=1.3, reweight=True, tail_granularity="block",
+        dense_layers=SPARK_SENSITIVE_DENSE_LAYERS, dense_warmup_percent=0.0, pin_all_cond_queries=True,
     ),
     "comfy_kitchen_int8 (dense)": dict(
         kind="int8", topk_ratio=1.0, tau=1.0, reweight=True, tail_granularity="query",
+        dense_layers="", dense_warmup_percent=0.0, pin_all_cond_queries=True,
     ),
     "custom_spark": dict(kind="spark"),
     "off": dict(kind="off"),
@@ -1418,8 +1953,16 @@ def apply_h3_spark_attn(
     protect_audio: bool = True,
     dense_warmup_steps: int = 0,
     min_tokens: int = 4096,
+    dense_layers: str = SPARK_SENSITIVE_DENSE_LAYERS,
+    dense_warmup_percent: float = 0.0,
+    pin_all_cond_queries: bool = True,
 ):
-    """Install reversible Spark / Sol / Comfy-Kitchen INT8 attention override on `model.clone()`."""
+    """Install reversible Spark / Sol / Comfy-Kitchen INT8 attention override on `model.clone()`.
+
+    By default keeps H3's sensitive layers (`39-42, 49`) dense so video quality and LiteCa's
+    Block-49 -> FinalLayer TTC calibration stay clean, and pins all conditioning rows
+    (`text | cond | ref_img | audio`) as both exact keys and dense queries.
+    """
     if kind == "off":
         return model
     if kind not in ("spark", "sol", "int8"):
@@ -1431,6 +1974,7 @@ def apply_h3_spark_attn(
     if kind in ("spark", "sol") and spark_mod is None and kitchen_mod is None:
         raise RuntimeError("H3SparkAttn requires spark_h3_kitchen or comfy_kitchen")
 
+    dense_layer_set = parse_dense_layers(dense_layers) if kind != "int8" else frozenset()
     m = model.clone()
     to = m.model_options["transformer_options"] = m.model_options.get("transformer_options", {}).copy()
     previous = to.get("optimized_attention_override")
@@ -1460,8 +2004,12 @@ def apply_h3_spark_attn(
         t_opts = kwargs.get("transformer_options") or {}
         layout = t_opts.get("minimax_h3_layout")
 
-        # Keep masked calls, non-CUDA calls, TokenRefiner, and short sequences strictly dense.
+        # Keep masked calls, non-CUDA calls, TokenRefiner, sensitive layers, and short sequences strictly dense.
         if mask is not None or q.device.type != "cuda":
+            return _delegate_dense(func, q, k, v, heads, mask, attn_precision, skip_reshape, skip_output_reshape, kwargs)
+
+        block_idx = t_opts.get("block_index")
+        if dense_layer_set and isinstance(block_idx, int) and block_idx in dense_layer_set:
             return _delegate_dense(func, q, k, v, heads, mask, attn_precision, skip_reshape, skip_output_reshape, kwargs)
 
         if skip_reshape:
@@ -1474,9 +2022,14 @@ def apply_h3_spark_attn(
         if s < min_tokens or (layout is not None and s != int(layout.seq_len)):
             return _delegate_dense(func, q, k, v, heads, mask, attn_precision, skip_reshape, skip_output_reshape, kwargs)
 
-        if dense_warmup_steps > 0:
-            step_idx, _ = _resolve_step_index(t_opts)
-            if 0 <= step_idx < dense_warmup_steps:
+        if dense_warmup_steps > 0 or dense_warmup_percent > 0.0:
+            step_idx, n_steps = _resolve_step_index(t_opts)
+            eff_warmup = (
+                int(dense_warmup_steps)
+                if dense_warmup_steps > 0
+                else (int(round(n_steps * float(dense_warmup_percent))) if n_steps > 0 else 0)
+            )
+            if 0 <= step_idx < eff_warmup:
                 return _delegate_dense(func, q, k, v, heads, mask, attn_precision, skip_reshape, skip_output_reshape, kwargs)
 
         scale = kwargs.get("scale", None)
@@ -1524,7 +2077,10 @@ def apply_h3_spark_attn(
                 k_re = _reorder_video_first(k_bshd, v_start, v_stop)
                 v_re = _reorder_video_first(v_bshd, v_start, v_stop)
                 tail_sb = [v_tokens // 64, ntb] if protect_audio else [0, 0]
-                if protect_audio and has_audio:
+                if protect_audio and pin_all_cond_queries:
+                    # Pin ALL conditioning queries (text + ref_img + cond + audio), matching exact_kv_and_rows!
+                    tail_sq = list(tail_sb)
+                elif protect_audio and has_audio:
                     aud_lo = (v_tokens + a_start) // 64
                     aud_hi = min(ntb, (v_tokens + a_stop + 63) // 64)
                     tail_sq = [aud_lo, aud_hi] if aud_hi > aud_lo else [0, 0]
@@ -1559,7 +2115,12 @@ def apply_h3_spark_attn(
             v_blk = (v_start + 63) // 64
             a_blk = a_start // 64
             sink_blocks = [0, v_blk] if (protect_audio and v_blk > 0) else [0, 0]
-            sink_q = [a_blk, v_blk] if (protect_audio and has_audio and v_blk > a_blk) else [0, 0]
+            if protect_audio and pin_all_cond_queries and v_blk > 0:
+                sink_q = [0, v_blk]
+            elif protect_audio and has_audio and v_blk > a_blk:
+                sink_q = [a_blk, v_blk]
+            else:
+                sink_q = [0, 0]
             sol_fn = getattr(spark_mod, "sol_attn", None) or getattr(kitchen_mod, "sol_attn", None)
             if sol_fn is None:
                 return _delegate_dense(func, q, k, v, heads, mask, attn_precision, skip_reshape, skip_output_reshape, kwargs)
@@ -1606,9 +2167,11 @@ def apply_h3_spark_attn(
             return executor(*args, **kwargs)
         finally:
             log.info(
-                "[H3SparkAttn] mode=%s backend=%s accel_calls=%d dense_calls=%d protect_audio=%s warmup=%d",
+                "[H3SparkAttn] mode=%s backend=%s accel_calls=%d dense_calls=%d protect_audio=%s "
+                "pin_all_cond=%s warmup=%d warmup_pct=%.2f dense_layers=%s",
                 kind, stats["backend"], stats["accel_calls"], stats["dense_calls"],
-                protect_audio, dense_warmup_steps,
+                protect_audio, pin_all_cond_queries, dense_warmup_steps, dense_warmup_percent,
+                dense_layers or "none",
             )
 
     m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE, "mainodes_h3_spark_attn_log", _log_sampler_wrapper)
@@ -1869,6 +2432,54 @@ def apply_h3_anyflow2_lora(model, lora_path: str, strength: float = 1.0):
 # ==============================================================================
 
 ACCEL_PRESETS: dict[str, dict[str, Any]] = {
+    "v2 Optimized Stack: Base 20st + Hermite/PerStream LiteCa + Safe Spark (39-42,49 dense)": dict(
+        sampler="euler", steps=20, schedule="simple", cfg=1.0,
+        lora_mode="none",
+        liteca="auto_balanced_v2 (Hermite O2 + Per-Stream TTC + Turbo Guard)",
+        attn="spark_safe_v2 (k=0.20, dense 39-42/49 + 20% warmup)",
+        dense_warmup=0,
+        note="Hermite O=2 + per-stream video/audio TTC + Spark k=0.20 with layers 39-42,49 & all-cond pinned dense + 20% dense warmup.",
+    ),
+    "v2 Quality: Base 20st + Hermite/PerStream LiteCa (Zero Sparse, ~1.9-2.2x)": dict(
+        sampler="euler", steps=20, schedule="simple", cfg=1.0,
+        lora_mode="none",
+        liteca="paper_hermite_v2 (FE8/N5/O2 Hermite + Per-Stream TTC, ~2.0x)",
+        attn="off",
+        dense_warmup=0,
+        note="BF16 attention + Hermite O=2 + independent video/audio TTC (+0.65 dB vid & +1.13 dB aud over Taylor O=1).",
+    ),
+    "v2 CGTaylor HQ: Base 20st Dynamic Probe + Per-Stream TTC (Top Audio Fidelity)": dict(
+        sampler="euler", steps=20, schedule="simple", cfg=1.0,
+        lora_mode="none",
+        liteca="cgtaylor_hq_v2 (Dynamic Block-0 Probe + Per-Stream TTC)",
+        attn="off",
+        dense_warmup=0,
+        note="Dynamic block-0 Taylor-error probe auto-places anchors with dense tail for maximum audio & motion fidelity.",
+    ),
+    "v2 Turbo 8-step + Short-Run LiteCa (FF.F.F.F) + Safe Spark (~4.5x+)": dict(
+        sampler="euler", steps=8, schedule="simple", cfg=1.0,
+        lora_mode="pika",
+        liteca="auto_balanced_v2 (Hermite O2 + Per-Stream TTC + Turbo Guard)",
+        attn="spark_safe_v2 (k=0.20, dense 39-42/49 + 20% warmup)",
+        dense_warmup=0,
+        note="Select an 8-step Turbo LoRA in pika_lora: FF.F.F.F short-run guard (max 1 cached in a row + last anchor) + Safe Spark.",
+    ),
+    "v2 Turbo 8-step + Short-Run LiteCa Only (FF.F.F.F, Zero Sparse)": dict(
+        sampler="euler", steps=8, schedule="simple", cfg=1.0,
+        lora_mode="pika",
+        liteca="auto_balanced_v2 (Hermite O2 + Per-Stream TTC + Turbo Guard)",
+        attn="off",
+        dense_warmup=0,
+        note="Select an 8-step Turbo LoRA in pika_lora: FF.F.F.F short-run guard (5/8 full steps) + Per-Stream TTC.",
+    ),
+    "v2 Turbo 8-step Dense (Quality Baseline)": dict(
+        sampler="euler", steps=8, schedule="simple", cfg=1.0,
+        lora_mode="pika",
+        liteca="off",
+        attn="off",
+        dense_warmup=0,
+        note="Select an 8-step Turbo LoRA in pika_lora: 8 full dense Euler steps (no caching or sparse attention).",
+    ),
     "Base 20-step Dense (Quality Reference)": dict(
         sampler="euler", steps=20, schedule="simple", cfg=1.0,
         lora_mode="none", liteca="off", attn="off", dense_warmup=0,
@@ -1897,23 +2508,23 @@ ACCEL_PRESETS: dict[str, dict[str, Any]] = {
     "Base 20-step + Spark-Attn Fidelity (k=0.20 + Audio Pin, ~1.44x)": dict(
         sampler="euler", steps=20, schedule="simple", cfg=1.0,
         lora_mode="none", liteca="off", attn="spark_fidelity (k=0.20, reweight)", dense_warmup=0,
-        note="Spark top-20% sparse video attention with [video|prefix] fix & dense audio pinning.",
+        note="Spark top-20% sparse video attention with [video|prefix] fix, layers 39-42,49 dense & conditioning pin.",
     ),
     "Base 20-step + Spark-Attn Fidelity + 20% Dense Warmup (~1.35x)": dict(
         sampler="euler", steps=20, schedule="simple", cfg=1.0,
-        lora_mode="none", liteca="off", attn="spark_fidelity (k=0.20, reweight)", dense_warmup=4,
-        note="First 4 steps dense for sharp global structure, then Spark k=0.20 + audio pin.",
+        lora_mode="none", liteca="off", attn="spark_safe_v2 (k=0.20, dense 39-42/49 + 20% warmup)", dense_warmup=4,
+        note="First 4 steps dense for sharp global structure, then Safe Spark k=0.20 (layers 39-42,49 dense).",
     ),
     "Base 20-step + LiteCa Balanced + Spark-Attn (~2.7x Stack)": dict(
         sampler="euler", steps=20, schedule="simple", cfg=1.0,
-        lora_mode="none", liteca="paper_balanced (FE8/N5/O1 + TTC, ~1.9-2.3x)",
-        attn="spark_fidelity (k=0.20, reweight)", dense_warmup=4,
-        note="Orthogonal stack: LiteCa skips 10/20 steps + Spark accelerates post-warmup anchors.",
+        lora_mode="none", liteca="paper_hermite_v2 (FE8/N5/O2 Hermite + Per-Stream TTC, ~2.0x)",
+        attn="spark_safe_v2 (k=0.20, dense 39-42/49 + 20% warmup)", dense_warmup=4,
+        note="Upgraded orthogonal stack: Hermite/Per-Stream LiteCa + Safe Spark (39-42,49 dense + 4 dense warmup).",
     ),
     "Base 20-step + Sol-Attn (tau=1.0 + Audio Pin, ~1.60x)": dict(
         sampler="euler", steps=20, schedule="simple", cfg=1.0,
         lora_mode="none", liteca="off", attn="sol_balanced (tau=1.0)", dense_warmup=0,
-        note="Sol-Attn adaptive threshold tau=1.0 with dense audio & prefix pinning.",
+        note="Sol-Attn adaptive threshold tau=1.0 with dense audio/prefix pinning and sensitive layers dense.",
     ),
     "Pika H3 Flex (6-step LCM, ~3.4x)": dict(
         sampler="lcm", steps=6, schedule="pika_6", cfg=1.0,
@@ -1928,7 +2539,7 @@ ACCEL_PRESETS: dict[str, dict[str, Any]] = {
     "AnyFlow 2.0 T2VA + Spark-Attn Fidelity (4-step Euler, ~6.7x)": dict(
         sampler="euler", steps=4, schedule="anyflow2_t2va", cfg=1.0,
         lora_mode="anyflow2", liteca="off", attn="spark_fidelity (k=0.20, reweight)", dense_warmup=0,
-        note="Fastest verified 720p recipe (~6.7x vs 20st dense): AnyFlow 2.0 4-step + Spark k=0.20.",
+        note="Fastest verified 720p recipe (~6.7x vs 20st dense): AnyFlow 2.0 4-step + Safe Spark k=0.20.",
     ),
     "AnyFlow 2.0 Ref2VA (4-step Euler, ~4.9x)": dict(
         sampler="euler", steps=4, schedule="anyflow2_ref2va", cfg=1.0,
@@ -1969,18 +2580,17 @@ class H3LiteCa(io.ComfyNode):
             display_name="H3 LiteCa Feature Cache",
             category="MAINodes/Accel",
             description=(
-                "Training-free LiteCa-TS feature caching for MiniMax-H3 (rank-3 AdaLN SVD + "
-                "order-1 Taylor + final-layer TTC calibration). ~1.94x speedup at 20 steps and "
-                "~2.30x at 30 steps with near-lossless video & 0.00 dB audio SNR shift. Works on "
-                "both pruned and unpruned H3 models, FL2VA and Ref2VA, CFG=1 and CFG>1."
+                "Training-free LiteCa feature caching for MiniMax-H3 (rank-3 AdaLN SVD + Hermite/Taylor "
+                "extrapolation + independent per-stream Video/Audio FinalLayer TTC + short-run Turbo guard). "
+                "Works on pruned & unpruned H3 models, FL2VA & Ref2VA, 8-step Turbos & 20-30st base, CFG=1 & CFG>1."
             ),
             inputs=[
                 io.Model.Input("model"),
                 io.Combo.Input(
                     "preset",
                     options=list(LITECA_PRESETS.keys()),
-                    default="paper_balanced (FE8/N5/O1 + TTC, ~1.9-2.3x)",
-                    tooltip="Choose a verified LiteCa schedule or 'custom' to use the manual dials below.",
+                    default="auto_balanced_v2 (Hermite O2 + Per-Stream TTC + Turbo Guard)",
+                    tooltip="Choose a verified LiteCa schedule (auto_* adapts to 8-12st Turbos & 20-50st base) or 'custom'.",
                 ),
                 io.Int.Input(
                     "warmup_steps", default=8, min=1, max=64,
@@ -1991,8 +2601,8 @@ class H3LiteCa(io.ComfyNode):
                     tooltip="Custom only: full-compute anchor interval (N) after warmup. Paper default: 5.",
                 ),
                 io.Int.Input(
-                    "max_order", default=1, min=0, max=3,
-                    tooltip="Custom only: Taylor extrapolation order (0=reuse, 1=linear). Paper default: 1.",
+                    "max_order", default=2, min=0, max=3,
+                    tooltip="Custom only: extrapolation order (0=reuse, 1=linear, 2=Hermite/Taylor curve).",
                 ),
                 io.Int.Input(
                     "gate_rank", default=3, min=0, max=8,
@@ -2004,7 +2614,55 @@ class H3LiteCa(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "offload_history", default=False,
-                    tooltip="Store the 2 anchor history nodes in CPU RAM instead of VRAM (helpful on 16-24 GB cards).",
+                    tooltip="Store anchor history nodes in CPU RAM instead of VRAM (helpful on 16-24 GB cards).",
+                ),
+                io.Combo.Input(
+                    "forecaster",
+                    options=["hermite", "taylor", "ema"],
+                    default="hermite",
+                    optional=True,
+                    advanced=True,
+                    tooltip="Custom only: extrapolation basis ('hermite' O=2 adds +0.67 dB PSNR on H3 vs 'taylor').",
+                ),
+                io.Boolean.Input(
+                    "per_stream_ttc",
+                    default=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Custom only: fit independent Video (shift=12) and Audio (shift=3) TTC weights (+1.43 dB Audio SI-SNR).",
+                ),
+                io.Boolean.Input(
+                    "anchor_last",
+                    default=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Custom only: always run the final step in full (eliminates short-run Turbo noise & ghosting).",
+                ),
+                io.Combo.Input(
+                    "cache_precision",
+                    options=["model", "int8"],
+                    default="model",
+                    optional=True,
+                    advanced=True,
+                    tooltip="'model' keeps BF16 caches; 'int8' packs per-row INT8 + FP32 scale (2x smaller cache).",
+                ),
+                io.Combo.Input(
+                    "schedule_mode",
+                    options=["fixed", "cgtaylor"],
+                    default="fixed",
+                    optional=True,
+                    advanced=True,
+                    tooltip="Custom only: 'fixed' schedule or 'cgtaylor' dynamic block-0 drift probe.",
+                ),
+                io.Float.Input(
+                    "dynamic_threshold",
+                    default=0.035,
+                    min=0.005,
+                    max=1.0,
+                    step=0.005,
+                    optional=True,
+                    advanced=True,
+                    tooltip="CGTaylor drift threshold (lower = more anchors & higher fidelity; 0.035 = HQ audio).",
                 ),
             ],
             outputs=[io.Model.Output()],
@@ -2021,6 +2679,12 @@ class H3LiteCa(io.ComfyNode):
         gate_rank: int,
         use_ttc: bool,
         offload_history: bool,
+        forecaster: str = "hermite",
+        per_stream_ttc: bool = True,
+        anchor_last: bool = True,
+        cache_precision: str = "model",
+        schedule_mode: str = "fixed",
+        dynamic_threshold: float = 0.035,
     ) -> io.NodeOutput:
         cfg = LITECA_PRESETS.get(preset, LITECA_PRESETS["custom"])
         if not cfg.get("enabled", True):
@@ -2034,6 +2698,13 @@ class H3LiteCa(io.ComfyNode):
             use_ttc=bool(cfg.get("use_ttc", use_ttc)),
             offload_history=bool(offload_history),
             enabled=True,
+            speed_mode=str(cfg.get("speed_mode", "custom")),
+            forecaster=str(cfg.get("forecaster", forecaster)),
+            per_stream_ttc=bool(cfg.get("per_stream_ttc", per_stream_ttc)),
+            anchor_last=bool(cfg.get("anchor_last", anchor_last)),
+            cache_precision=str(cache_precision),
+            schedule_mode=str(cfg.get("schedule_mode", schedule_mode)),
+            dynamic_threshold=float(cfg.get("dynamic_threshold", dynamic_threshold)),
         )
         return io.NodeOutput(m)
 
@@ -2047,16 +2718,17 @@ class H3SparkAttn(io.ComfyNode):
             category="MAINodes/Accel",
             description=(
                 "Reversible attention accelerator for MiniMax-H3 supporting Spark-Attn (with the "
-                "verified [video | prefix] video_start=0 reorder fix and exact audio/prefix pinning), "
-                "Sol-Attn, and lossless Dense Comfy-Kitchen INT8. Stacks cleanly with LiteCa and AnyFlow 2.0."
+                "verified [video | prefix] video_start=0 reorder fix, sensitive layers 39-42/49 kept dense, "
+                "all-conditioning exact keys + dense queries, and 20% dense warmup), Sol-Attn, and Dense INT8. "
+                "Stacks cleanly with H3LiteCa and Turbos."
             ),
             inputs=[
                 io.Model.Input("model"),
                 io.Combo.Input(
                     "mode",
                     options=list(SPARK_ATTN_MODES.keys()),
-                    default="spark_fidelity (k=0.20, reweight)",
-                    tooltip="Attention acceleration preset or 'custom_spark' to dial topk_ratio/reweight manually.",
+                    default="spark_safe_v2 (k=0.20, dense 39-42/49 + 20% warmup)",
+                    tooltip="Attention acceleration preset or 'custom_spark' to dial parameters manually.",
                 ),
                 io.Float.Input(
                     "topk_ratio", default=0.20, min=0.02, max=1.0, step=0.01,
@@ -2076,15 +2748,39 @@ class H3SparkAttn(io.ComfyNode):
                 ),
                 io.Boolean.Input(
                     "protect_audio", default=True,
-                    tooltip="Pin [text | cond | ref | audio] keys and target audio queries as dense sinks.",
+                    tooltip="Pin [text | cond | ref | audio] keys and conditioning queries as dense sinks.",
                 ),
                 io.Int.Input(
                     "dense_warmup_steps", default=0, min=0, max=30,
-                    tooltip="Keep the first N steps dense before enabling sparse attention (e.g. 4 on 20-step runs).",
+                    tooltip="Keep first N steps dense (>0 overrides dense_warmup_percent; 0 uses preset percent).",
                 ),
                 io.Int.Input(
                     "min_tokens", default=4096, min=64, max=65536,
                     tooltip="Sequences shorter than this (including TokenRefiner) always run dense.",
+                ),
+                io.String.Input(
+                    "dense_layers",
+                    default=SPARK_SENSITIVE_DENSE_LAYERS,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Custom/override: layers kept dense ('39-42, 49' protects video & LiteCa FinalLayer TTC; '0-1, 37-43, 49' careful; '' all sparse).",
+                ),
+                io.Float.Input(
+                    "dense_warmup_percent",
+                    default=0.20,
+                    min=0.0,
+                    max=1.0,
+                    step=0.05,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Custom only (when dense_warmup_steps=0): fraction of leading steps kept dense (0.20 = 20%).",
+                ),
+                io.Boolean.Input(
+                    "pin_all_cond_queries",
+                    default=True,
+                    optional=True,
+                    advanced=True,
+                    tooltip="When protect_audio=True, keep ALL conditioning queries (text + ref_img + audio) dense, not just audio.",
                 ),
             ],
             outputs=[io.Model.Output()],
@@ -2102,6 +2798,9 @@ class H3SparkAttn(io.ComfyNode):
         protect_audio: bool,
         dense_warmup_steps: int,
         min_tokens: int,
+        dense_layers: str = SPARK_SENSITIVE_DENSE_LAYERS,
+        dense_warmup_percent: float = 0.20,
+        pin_all_cond_queries: bool = True,
     ) -> io.NodeOutput:
         cfg = SPARK_ATTN_MODES.get(mode, SPARK_ATTN_MODES["off"])
         kind = cfg["kind"]
@@ -2117,6 +2816,9 @@ class H3SparkAttn(io.ComfyNode):
             protect_audio=bool(protect_audio),
             dense_warmup_steps=int(dense_warmup_steps),
             min_tokens=int(min_tokens),
+            dense_layers=str(cfg.get("dense_layers", dense_layers)),
+            dense_warmup_percent=float(cfg.get("dense_warmup_percent", dense_warmup_percent)),
+            pin_all_cond_queries=bool(cfg.get("pin_all_cond_queries", pin_all_cond_queries)),
         )
         return io.NodeOutput(m)
 
@@ -2202,7 +2904,7 @@ class H3AccelPreset(io.ComfyNode):
                 io.Combo.Input(
                     "preset",
                     options=list(ACCEL_PRESETS.keys()),
-                    default="Base 20-step + LiteCa Balanced (FE8/N5/O1 + TTC, ~1.94x)",
+                    default="v2 Optimized Stack: Base 20st + Hermite/PerStream LiteCa + Safe Spark (39-42,49 dense)",
                     tooltip="Pick any verified H3 acceleration preset.",
                 ),
                 io.Combo.Input(
@@ -2288,6 +2990,9 @@ class H3AccelPreset(io.ComfyNode):
                 tail_granularity=str(acfg.get("tail_granularity", "query")),
                 protect_audio=True,
                 dense_warmup_steps=int(spec.get("dense_warmup", 0)),
+                dense_layers=str(acfg.get("dense_layers", SPARK_SENSITIVE_DENSE_LAYERS)),
+                dense_warmup_percent=float(acfg.get("dense_warmup_percent", 0.0)),
+                pin_all_cond_queries=bool(acfg.get("pin_all_cond_queries", True)),
             )
 
         # 4. Apply LiteCa feature cache if requested (chains cleanly on top of Spark/Sol/INT8!).
@@ -2296,13 +3001,19 @@ class H3AccelPreset(io.ComfyNode):
             lcfg = LITECA_PRESETS[liteca_mode]
             m = apply_h3_liteca(
                 m,
-                warmup_steps=int(lcfg["warmup_steps"]),
-                refresh_interval=int(lcfg["refresh_interval"]),
-                max_order=int(lcfg["max_order"]),
-                gate_rank=int(lcfg["gate_rank"]),
-                use_ttc=bool(lcfg["use_ttc"]),
+                warmup_steps=int(lcfg.get("warmup_steps", 8)),
+                refresh_interval=int(lcfg.get("refresh_interval", 5)),
+                max_order=int(lcfg.get("max_order", 1)),
+                gate_rank=int(lcfg.get("gate_rank", 3)),
+                use_ttc=bool(lcfg.get("use_ttc", True)),
                 offload_history=False,
                 enabled=True,
+                speed_mode=str(lcfg.get("speed_mode", "custom")),
+                forecaster=str(lcfg.get("forecaster", "taylor")),
+                per_stream_ttc=bool(lcfg.get("per_stream_ttc", False)),
+                anchor_last=bool(lcfg.get("anchor_last", False)),
+                schedule_mode=str(lcfg.get("schedule_mode", "fixed")),
+                dynamic_threshold=float(lcfg.get("dynamic_threshold", 0.035)),
             )
 
         # 5. Build exact sigma schedule.

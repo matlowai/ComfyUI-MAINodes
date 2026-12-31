@@ -165,7 +165,7 @@
         "Node name for S&R": "H3AccelPreset"
       },
       "widgets_values": [
-        "Base 20-step + LiteCa Balanced (FE8/N5/O1 + TTC, ~1.94x)",
+        "v2 Optimized Stack: Base 20st + Hermite/PerStream LiteCa + Safe Spark (39-42,49 dense)",
         "pika_h3_flex_fl2va_comfy_bf16.safetensors",
         "none",
         1.0,
@@ -175,7 +175,7 @@
         3.0
       ],
       "widgets_values_named": {
-        "preset": "Base 20-step + LiteCa Balanced (FE8/N5/O1 + TTC, ~1.94x)",
+        "preset": "v2 Optimized Stack: Base 20st + Hermite/PerStream LiteCa + Safe Spark (39-42,49 dense)",
         "pika_lora": "pika_h3_flex_fl2va_comfy_bf16.safetensors",
         "anyflow2_lora": "none",
         "lora_strength": 1.0,

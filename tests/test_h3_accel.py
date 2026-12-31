@@ -779,8 +779,121 @@ def test_playground_workflows_structural_integrity():
                 assert val[0] in api, f"API node {nid} references missing node {val[0]}"
 
     # Ensure zero hardcoded machine paths or pickle calls leaked into h3_accel.py or workflows
+    opt_api_path = EXAMPLES_DIR / "motion_pipeline_optimized_accel_api.json"
+    assert opt_api_path.is_file()
+    opt_api = json.loads(opt_api_path.read_text(encoding="utf-8"))
+    for nid, spec in opt_api.items():
+        ct = spec["class_type"]
+        if ct.startswith(("H3", "MAI")):
+            assert ct in pkg.NODE_CLASS_MAPPINGS, f"Unregistered API node in optimized wf: {ct}"
     src_text = (PACK_ROOT / "h3_accel.py").read_text(encoding="utf-8")
     assert "torch.load(" not in src_text
-    for text in (src_text, ui_path.read_text(encoding="utf-8"), api_path.read_text(encoding="utf-8")):
+    for text in (
+        src_text,
+        ui_path.read_text(encoding="utf-8"),
+        api_path.read_text(encoding="utf-8"),
+        opt_api_path.read_text(encoding="utf-8"),
+    ):
         assert "/mnt/" not in text
         assert "/home/" not in text
+
+
+def test_v2_turbo_short_run_schedule_hermite_per_stream_int8_and_cgtaylor():
+    ha = _h3_accel()
+
+    # Short-run Turbo guard (<20st): max 1 cached step in a row + forced final anchor!
+    anc8, wu8, ri8, ord8 = ha.liteca_planned_schedule(8, "balanced", 2)
+    assert sorted(anc8) == [0, 1, 3, 5, 7], f"8st turbo must be FF.F.F.F, got {sorted(anc8)}"
+    assert wu8 == 2 and ri8 == 2 and ord8 == 1
+
+    anc12, wu12, ri12, ord12 = ha.liteca_planned_schedule(12, "fast", 2)
+    assert sorted(anc12) == [0, 1, 3, 5, 7, 9, 11], f"12st turbo must be FF.F.F.F.F.F, got {sorted(anc12)}"
+
+    anc25, wu25, ri25, ord25 = ha.liteca_planned_schedule(25, "balanced", 2)
+    assert 24 in anc25 and len(anc25) == 11 and ord25 == 2
+
+    # End-to-end synthetic H3 check: Hermite O=2 + Per-Stream Video/Audio TTC + INT8 packed cache + auto_balanced!
+    patcher = _make_tiny_h3_patcher(use_adaln_curves=True)
+    x_in, context = _make_tiny_h3_inputs()
+    dm = patcher.get_model_object("diffusion_model")
+
+    # 8-step Turbo short-run + INT8 packed cache + Per-Stream TTC
+    patched_t8 = ha.apply_h3_liteca(
+        patcher, speed_mode="balanced", max_order=2, gate_rank=3, use_ttc=True,
+        forecaster="hermite", per_stream_ttc=True, anchor_last=True, cache_precision="int8", offload_history=True,
+    )
+    sig8 = torch.linspace(1.0, 0.0, 9)
+    eng8 = patched_t8.model_options["transformer_options"]["mainodes_liteca_engine"]
+    for step in range(8):
+        s = sig8[step]
+        t_opts = {
+            **patched_t8.model_options["transformer_options"],
+            "sample_sigmas": sig8, "sigmas": s.reshape(1), "cond_or_uncond": [0], "wrappers": patched_t8.wrappers,
+        }
+        out = dm(x_in, torch.tensor([float(s) * 1000.0]), context, transformer_options=t_opts)
+        assert torch.isfinite(out[0]).all() and torch.isfinite(out[1]).all()
+    eng8.flush_pending()
+    assert eng8.stats["anchor_steps"] == 5 and eng8.stats["cached_steps"] == 3
+    br8 = eng8._branches[(0,)]
+    assert br8.audio_coefficients is not None and len(br8.audio_coefficients) == 3
+    assert isinstance(br8.history[-1].residual, ha._PackedCacheTensor)
+    assert br8.history[-1].residual.device.type == "cpu"
+
+    # CGTaylor dynamic block-0 probe on 16 steps
+    patched_cg = ha.apply_h3_liteca(
+        patcher, warmup_steps=4, max_order=1, gate_rank=3, use_ttc=True,
+        forecaster="hermite", per_stream_ttc=True, anchor_last=True,
+        schedule_mode="cgtaylor", dynamic_threshold=0.5,
+    )
+    sig16 = torch.linspace(1.0, 0.0, 17)
+    eng_cg = patched_cg.model_options["transformer_options"]["mainodes_liteca_engine"]
+    for step in range(16):
+        s = sig16[step]
+        t_opts = {
+            **patched_cg.model_options["transformer_options"],
+            "sample_sigmas": sig16, "sigmas": s.reshape(1), "cond_or_uncond": [0], "wrappers": patched_cg.wrappers,
+        }
+        out = dm(x_in, torch.tensor([float(s) * 1000.0]), context, transformer_options=t_opts)
+        assert torch.isfinite(out[0]).all() and torch.isfinite(out[1]).all()
+    assert eng_cg.stats["anchor_steps"] >= 5 and eng_cg.stats["cached_steps"] >= 1
+
+
+def test_v2_spark_dense_layers_and_percent_warmup():
+    ha = _h3_accel()
+    assert ha.parse_dense_layers("39-42, 49") == frozenset({39, 40, 41, 42, 49})
+    assert ha.parse_dense_layers("0-1, 37-43, 49") == frozenset({0, 1, 37, 38, 39, 40, 41, 42, 43, 49})
+    assert ha.parse_dense_layers("") == frozenset()
+
+    if not torch.cuda.is_available():
+        return
+    from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+
+    device = torch.device("cuda")
+    s, h, d = 512, 4, 128
+    layout = SimpleNamespace(seq_len=s, segments=[(0, 64, "text"), (64, 128, "audio"), (128, s, "video")])
+    q = torch.randn(1, h, s, d, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, h, s, d, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, h, s, d, device=device, dtype=torch.bfloat16)
+    patcher = _make_tiny_h3_patcher()
+    sig10 = torch.linspace(1.0, 0.0, 11)
+
+    m = ha.apply_h3_spark_attn(
+        patcher, kind="spark", topk_ratio=0.20, protect_audio=True, min_tokens=64,
+        dense_layers="39-42, 49", dense_warmup_percent=0.20, pin_all_cond_queries=True,
+    )
+    to = {**m.model_options["transformer_options"], "minimax_h3_layout": layout, "sample_sigmas": sig10}
+    # Step 1 (< 20% of 10 = 2) on block 10 -> dense!
+    to["sigmas"] = sig10[1:2]
+    to["block_index"] = 10
+    optimized_attention(AttentionTensorContainer(q.clone()), AttentionTensorContainer(k.clone()), AttentionTensorContainer(v.clone()), h, skip_reshape=True, transformer_options=to)
+    assert to["mainodes_h3_attn_stats"]["dense_calls"] == 1 and to["mainodes_h3_attn_stats"]["accel_calls"] == 0
+    # Step 5 on protected block 49 -> dense!
+    to["sigmas"] = sig10[5:6]
+    to["block_index"] = 49
+    optimized_attention(AttentionTensorContainer(q.clone()), AttentionTensorContainer(k.clone()), AttentionTensorContainer(v.clone()), h, skip_reshape=True, transformer_options=to)
+    assert to["mainodes_h3_attn_stats"]["dense_calls"] == 2 and to["mainodes_h3_attn_stats"]["accel_calls"] == 0
+    # Step 5 on non-protected block 10 -> sparse!
+    to["block_index"] = 10
+    out = optimized_attention(AttentionTensorContainer(q.clone()), AttentionTensorContainer(k.clone()), AttentionTensorContainer(v.clone()), h, skip_reshape=True, transformer_options=to)
+    assert to["mainodes_h3_attn_stats"]["accel_calls"] == 1
+    assert torch.isfinite(out).all()

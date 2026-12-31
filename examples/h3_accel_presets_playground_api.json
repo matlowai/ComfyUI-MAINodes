@@ -42,7 +42,7 @@
     "class_type": "H3AccelPreset",
     "inputs": {
       "model": ["1", 0],
-      "preset": "Base 20-step + LiteCa Balanced (FE8/N5/O1 + TTC, ~1.94x)",
+      "preset": "v2 Optimized Stack: Base 20st + Hermite/PerStream LiteCa + Safe Spark (39-42,49 dense)",
       "pika_lora": "pika_h3_flex_fl2va_comfy_bf16.safetensors",
       "anyflow2_lora": "none",
       "lora_strength": 1.0,

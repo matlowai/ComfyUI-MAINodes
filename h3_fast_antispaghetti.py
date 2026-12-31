@@ -28,6 +28,7 @@ Shipped Workflows (`examples/`):
 """
 from __future__ import annotations
 
+import contextlib
 import math
 from pathlib import Path
 from typing import Any
@@ -38,9 +39,16 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 import comfy.model_management as mm
+import comfy.model_prefetch as model_prefetch
 from comfy.ldm.minimax.model import rope_rotation_table
 import folder_paths
 from comfy_api.latest import io
+
+
+def _outside_malloc_graph():
+    """Pause ComfyUI's aimdo malloc_graph around conditional/cached GPU allocations inside block patches."""
+    pause = getattr(model_prefetch, "pause_malloc_graph", None)
+    return pause() if callable(pause) else contextlib.nullcontext()
 
 
 # ==============================================================================
@@ -412,24 +420,25 @@ class H3VirtualMicroDeRoPE(io.ComfyNode):
                     if do_early or do_t:
                         rkey = (do_early, do_t, b_idx // 10)
                         if state.get("rope_key") != rkey:
-                            m_tok, m_frame = compute_live_jerk_mask(h[va:vb], T, H, W)
-                            state["custom_rope"] = build_virtual_derope_table(
-                                dm,
-                                layout,
-                                h.device,
-                                h.dtype,
-                                va,
-                                vb,
-                                T,
-                                H,
-                                W,
-                                hw_jerk_alpha=eff_hw if do_early else 0.0,
-                                t_frame_beta=0.0 if use_tok else (eff_t if do_t else 0.0),
-                                t_tok_beta=eff_t if (use_tok and do_t) else 0.0,
-                                m_tok=m_tok,
-                                m_frame=m_frame,
-                            )
-                            state["rope_key"] = rkey
+                            with _outside_malloc_graph():
+                                m_tok, m_frame = compute_live_jerk_mask(h[va:vb], T, H, W)
+                                state["custom_rope"] = build_virtual_derope_table(
+                                    dm,
+                                    layout,
+                                    h.device,
+                                    h.dtype,
+                                    va,
+                                    vb,
+                                    T,
+                                    H,
+                                    W,
+                                    hw_jerk_alpha=eff_hw if do_early else 0.0,
+                                    t_frame_beta=0.0 if use_tok else (eff_t if do_t else 0.0),
+                                    t_tok_beta=eff_t if (use_tok and do_t) else 0.0,
+                                    m_tok=m_tok,
+                                    m_frame=m_frame,
+                                )
+                                state["rope_key"] = rkey
                         call_args = {**args, "rope_freqs": state["custom_rope"]}
 
                     return prev_fn(call_args, extra) if prev_fn is not None else extra["original_block"](call_args)
@@ -503,15 +512,14 @@ class H3MiniJerkGuide(io.ComfyNode):
                     sig = t_opts.get("sigmas", None)
                     sval = float(sig.flatten()[0].item()) if isinstance(sig, torch.Tensor) and sig.numel() > 0 else 0.5
                     va, vb, T, H, W = _find_video_seg(args["layout"])
-                    m_tok, _ = compute_live_jerk_mask(h_out[va:vb], T, H, W)
-                    gm_dev = next(gm.parameters()).device
-                    if gm_dev != h_out.device:
-                        gm.to(h_out.device)
-                    with torch.no_grad():
+                    with _outside_malloc_graph(), torch.no_grad():
+                        m_tok, _ = compute_live_jerk_mask(h_out[va:vb], T, H, W)
+                        gm_dev = next(gm.parameters()).device
+                        if gm_dev != h_out.device:
+                            gm.to(h_out.device)
                         dh = gm(h_out[va:vb], T, H, W, m_tok, sval, max_rel_norm=max_rel_norm)
-                    h_new = h_out.clone()
-                    h_new[va:vb] = h_out[va:vb] + (strength * w_step) * dh
-                    return {"img": h_new}
+                        h_out[va:vb].add_(dh, alpha=float(strength * w_step))
+                    return {"img": h_out}
                 return patch_fn
 
             mp.set_model_patch_replace(make_patch(gmod, prev_patch), "dit", "double_block", bi)
@@ -824,15 +832,16 @@ class H3Anime48fpsK3Clock(io.ComfyNode):
                         va, vb, _T, _H, _W = _find_video_seg(layout)
                         key = (va, vb, h.device, h.dtype)
                         if cache.get("key") != key:
-                            pos = layout.position_ids.to(torch.float32).to(h.device)
-                            inv = mm.cast_to(dm.rope.inv_freq, device=h.device).to(torch.float32)
-                            per_axis = pos.unsqueeze(-1) * inv.view(1, 1, -1)
-                            t_f, h_f, w_f = per_axis.unbind(dim=1)
-                            t_f_k3 = t_f.clone()
-                            t_f_k3[va:vb, int(keep_fine_bands):] = t_f[va:vb, int(keep_fine_bands):] * float(t_scale)
-                            half = torch.cat((t_f_k3, h_f, w_f), dim=-1)
-                            cache["rope"] = rope_rotation_table(torch.cat((half, half), dim=-1), h.dtype)
-                            cache["key"] = key
+                            with _outside_malloc_graph():
+                                pos = layout.position_ids.to(torch.float32).to(h.device)
+                                inv = mm.cast_to(dm.rope.inv_freq, device=h.device).to(torch.float32)
+                                per_axis = pos.unsqueeze(-1) * inv.view(1, 1, -1)
+                                t_f, h_f, w_f = per_axis.unbind(dim=1)
+                                t_f_k3 = t_f.clone()
+                                t_f_k3[va:vb, int(keep_fine_bands):] = t_f[va:vb, int(keep_fine_bands):] * float(t_scale)
+                                half = torch.cat((t_f_k3, h_f, w_f), dim=-1)
+                                cache["rope"] = rope_rotation_table(torch.cat((half, half), dim=-1), h.dtype)
+                                cache["key"] = key
                         rys_state.clear()
 
                     call_args = {**args, "rope_freqs": cache["rope"]}
@@ -842,19 +851,21 @@ class H3Anime48fpsK3Clock(io.ComfyNode):
                     out = prev_fn(call_args, extra) if prev_fn is not None else extra["original_block"](call_args)
 
                     if float(rys_alpha) > 0.0 and b_idx == rys_hi and "args_base" in rys_state:
-                        h_save = out["img"]
-                        h_loop = h_save
-                        ab = rys_state["args_base"]
-                        for rj in range(rys_lo, rys_hi + 1):
-                            h_loop = dm.blocks[rj](
-                                h_loop,
-                                ab["t_emb"],
-                                ab["mod_segments"],
-                                cache["rope"],
-                                transformer_options=t_opts,
-                            )
-                        out = {"img": h_save + float(rys_alpha) * (h_loop - h_save)}
-                        rys_state.clear()
+                        with _outside_malloc_graph():
+                            h_save = out["img"]
+                            h_loop = h_save.clone()
+                            ab = rys_state["args_base"]
+                            for rj in range(rys_lo, rys_hi + 1):
+                                h_loop = dm.blocks[rj](
+                                    h_loop,
+                                    ab["t_emb"],
+                                    ab["mod_segments"],
+                                    cache["rope"],
+                                    transformer_options=t_opts,
+                                )
+                            h_save.add_(h_loop - h_save, alpha=float(rys_alpha))
+                            out = {"img": h_save}
+                            rys_state.clear()
                     return out
                 return patch_fn
 
