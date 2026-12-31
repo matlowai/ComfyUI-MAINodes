@@ -1,6 +1,6 @@
 # Dials (alpha)
 
-Training-free steering for MiniMax H3 (also MOSS-Image, Krea 2 and Ideogram 4.6), made from prompt pairs. Write two prompts that differ in one quality
+Training-free steering for MiniMax H3 (also MOSS-Image, Krea 2, Ideogram 4.6 and MAGI-2), made from prompt pairs. Write two prompts that differ in one quality
 (*"stands perfectly still"* vs *"runs across the scene"*); Make Dial turns the difference into a ~14 KB file that
 works like a strength slider. Negative strength moves every generation toward the first prompt, positive toward the
 second. Ported from [ComfyUI-Dials](https://github.com/matlowai/ComfyUI-Dials); this is where new Dials work happens.
@@ -17,6 +17,8 @@ the Jacobian lens. Clips: [Dials Lab](https://matlowai.github.io/ComfyUI-Dials/l
 |---|---|
 | **Dial Rack** | Any number of dials on one model. One row per dial: on/off, dial, strength (slider and number), solo, **H** to hold a direction. **+ Add dial** adds a row; dials wired into the `dial_N` inputs (straight from Make Dial) appear as rows too. After a run the node shows each dial's size, the combined shift, and dials that overlap (reinforce or cancel). A **Map** moves two rows together on a 2D square (the dot is your prompt), with saved pairings to switch between. |
 | **Make Dial** | Prompt pairs (`A ||| B` per line, `{subject}` expanded over a subjects list) to a dial. Saves to `models/loras/dials/<name>.safetensors` and outputs the dial for a rack input. Shows pair agreement (above 0.6 is a clean direction) and how much generic wording shift was removed. Also takes weighted pairs (`A ||| B :: 2`) and prompt sets (`+1 …` / `-1 …` lines). |
+| **Dial Region Prompt** | Ideogram 4.6: a second prompt that only a masked part of the picture reads. For a *dial* in part of the picture, connect a `mask` to the Dial Rack. See [Self-attention masks](#self-attention-masks). |
+| **MAGI-2 Dial Rack**, **MAGI-2 Make Dial** (from prompts, **Pictures**, **Videos**), **MAGI-2 Dial Region Prompt** | The same tools on the sockets of the [MAGI-2-ComfyUI](https://github.com/alisson-anjos/MAGI-2-ComfyUI) pack, which has its own model type. See [MAGI-2](#magi-2). |
 | **Dial Hold Map** | De-rope with one rack: takes the Dial Rack's model and H3 Time Smear's `hold_map_used` and gives stage 2 the same rack with its time curves in real clip time. Rows without a time curve pass through unchanged. |
 | **Combine Dials** | `weight_a * a + weight_b * b` as one new dial, optionally removing b's direction from a first (orthogonalize). Plain mixing is easier in the rack. |
 | **Make Dial from Pictures** | Two picture groups (batches, any number of single pictures of any size, and/or a folder inside `input/` on `folder_a` / `folder_b`) and a shared framing to a post-refiner dial. Negative strength moves toward A, positive toward B. Equal counts pair by index for agreement; unequal counts use group means and report agreement as n/a. Saves and connects to the rack like Make Dial. |
@@ -62,9 +64,24 @@ Two kinds of dial file:
 | MOSS-Image | `text_embedder` output (after its two text blocks) | `text_embedder.proj` bias |
 | Krea 2 | `txtmlp` output | none: `txtfusion` has no biased projection up front |
 | Ideogram 4.6 | `llm_cond_proj` output | none: `llm_cond_norm` has no bias; post dial equals a `llm_cond_proj.bias` diff |
+| MAGI-2 | the Qwen3.5-27B features its `text_embedder` Linear reads (equal to a shift after it) | none |
 
-Make Dial, Dial Rack, Combine Dials, holds and step envelopes work on all four. Make Dial from Pictures / Videos and
-the rack's probe-bank wheel / Dial Editor are H3 only for now, and say so on other models. The H3 probe bank
+What works where (from `dials/families.py`; `python tests/test_dial_families.py --table` prints it):
+
+| feature | MiniMax H3 | MOSS-Image | Krea 2 | Ideogram 4.6 | MAGI-2 |
+|---|---|---|---|---|---|
+| Make Dial from prompt pairs | yes | yes | yes | yes | yes |
+| Make Dial from pictures | yes | no: its text encoder's picture input is not wired up yet | no: its text encoder's picture input is not wired up yet | yes | yes |
+| Make Dial from videos | yes | no: makes one still picture, so there is no clip time | no: makes one still picture, so there is no clip time | no: makes one still picture, so there is no clip time | yes |
+| strength over the sampling steps | yes | yes | yes | yes | yes |
+| strength per model block | yes | no: not wired up yet | no: not wired up yet | yes | yes |
+| strength over clip time | yes | no: makes one still picture, so there is no clip time | no: makes one still picture, so there is no clip time | no: makes one still picture, so there is no clip time | yes |
+| self-attention mask (a dial or a second prompt in part of the picture) | no: use H3 Brick Dials (MAINodes/KVDeck Text Bricks), which mixes masked prompts into H3's self-attention | no: not wired up yet | no: not wired up yet | yes | yes |
+| probe bank (dial editor and influence wheel) | yes | no: no probe bank made yet | no: no probe bank made yet | no: no probe bank made yet | no: no probe bank made yet |
+| Turbo Unclamp | yes | yes | yes | yes | no: needs a MAGI-2 turbo LoRA to split |
+| Basin Dial Rack | yes | yes | yes | yes | no: needs a basin file made from MAGI-2 turbo LoRAs |
+
+A missing feature stops with a short error that names the models it works on. The H3 probe bank
 (`dials/_probes/h3-probes-v1.json` and its 14 `h3p_*.safetensors` axes) is bundled with the node pack so the editor
 and wheel work out of the box; placing a bank under `models/loras/dials/_probes/` overrides the bundled copy. Each dial file records its family
 (`model_family` metadata), and a dial made for one family fails on another with a short error. Files without the field
@@ -272,7 +289,42 @@ block's deltas over rows in float64; an all-ones profile gives the same tensors 
 rows, holds, one enveloped row). Two or more enveloped rows sum once per block instead of adding in row order, so
 all-ones differs from the plain envelope path by bf16 rounding (1 ulp in the CPU test). Holds project every block's
 delta; envelopes scale each row per denoising call (time × blocks). Pre-refiner rows cannot take block strengths.
-Racks and other block patches stack. CPU contracts: `tests/test_dial_blocks.py`.
+Racks and other block patches stack. CPU contracts: `tests/test_dial_blocks.py`. Ideogram 4.6 (34 blocks) and MAGI-2 (40)
+work the same way through hooks on their blocks; a rack with a mask takes no block strengths.
+
+## Self-attention masks
+
+Connect a **mask** to the Dial Rack (Ideogram 4.6) or the MAGI-2 Dial Rack and the rack's dials act only there. White is the
+full dial, black is your prompt as written, grey is in between. Chain racks for several regions; where masks overlap they
+share the spot. **Dial Region Prompt** does the same with a whole second prompt.
+
+How: the prompt goes into the model twice, once as written and once with the dial. The two copies never see each other, and
+every picture token reads a mix of them set by the mask. The mix is made inside the softmax, so attention still sums to 1
+and a white mask is the plain dial. Picture tokens still see each other, so light and mood spread a little past the edge.
+
+On MAGI-2 a mask can be a clip (one picture per frame, e.g. from SAM tracking; it is fitted to the video's length), and
+clip-time curves use the same mechanism, so they cost no extra model calls. H3 has its own version of this: **H3 Brick Dials**
+([docs/H3_BRICK_DIALS.md](../docs/H3_BRICK_DIALS.md)).
+
+Not with: seamless tiling, another attention patch, or block strengths (Ideogram); Long Video, or an `attention_backend` other than
+Default or Flash H8 (MAGI-2). These stop with an error. Tests: `tests/test_dial_regions.py`, `tests/test_dial_magi2.py`.
+
+## MAGI-2
+
+*MAGI-2 Load Model → **MAGI-2 Dial Rack** → MAGI-2 Sampler.* Make dials with **MAGI-2 Make Dial**: it runs only the text encoder and
+reads one small matrix from the checkpoint, so the 482B video model is never loaded. **From Pictures** and **From Videos** go through
+the same encoder's own picture and video input; call them `figure_1` and `video_1` in your own sentence.
+
+The rack needs one prompt, `batch_size` 1, `speed_mode` Exact and no resume checkpoint, and says so otherwise. If the sampler ever
+takes a path the dials are not on, the run stops instead of returning a video without them. The pack's files are not changed;
+its functions are wrapped in memory, and a model without a rack runs the pack's own code.
+
+## Adding a model
+
+1. Add one `Family` entry in `dials/families.py`: the model class, where its prompt enters, its blocks, and yes or the reason why not for
+   each feature.
+2. Run `python tests/test_dial_families.py`. It names what is missing, including the rack UI's block count and the table above.
+3. For a feature marked yes, add the family to its test (`test_dial_models.py`, `test_dial_regions.py`).
 
 ## Time curves (clip time)
 
@@ -397,6 +449,9 @@ whole clip before sampling, so trim long or high-resolution clips first. CPU con
 the pairs also differed in framing and light. Treat this node as an experiment.
 
 ## Picture pairs
+
+On **Ideogram 4.6** the pictures go through the vision part of its Qwen3-VL-8B encoder and only the words after the picture count.
+Use `the image above` instead of `<Picture 1>` in your own sentence. The rest of this section describes H3.
 
 Connect pictures to **Make Dial from Pictures** (`MAIDialMakeFromPictures`) with the H3 CLIP and MODEL: an IMAGE
 batch on `pictures_a` / `pictures_b`, and/or single pictures on the `group_a` / `group_b` sockets (a new socket appears

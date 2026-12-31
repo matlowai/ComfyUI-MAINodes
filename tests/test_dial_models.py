@@ -10,7 +10,7 @@ CPU only, no model files: tiny instances of the real MOSSImage, SingleStreamDiT 
      diff and on Ideogram 4.6 it equals a llm_cond_proj.bias diff (and keeps text_mask padding zeroed), the reason neither has a separate pre seam (Make Dial refuses pre there); a MOSS pre dial biases text_embedder.proj;
      a clone on another copy of the weights (multi-GPU deepclone, non-dynamic delegate) shifts its own post module;
   3. dial files record their family; the rack and Combine Dials refuse another family's dial, and old files count as H3;
-     picture dials and the probe bank say clearly that they are H3 only;
+     picture and video dials and the probe bank say clearly which families they work on;
   4. step envelopes: constant equals the plain rack bit for bit, each step of an early envelope equals the rack at that
      step's strength, nested envelope racks add up, and nothing is shifted outside sampling.
 Exit code 0 = pass.
@@ -197,7 +197,10 @@ def check_family(family):
         assert torch.allclose(patched(biased, lambda d: d.get_submodule(path.pre)(ctx)), pre + pre_dial["vec"], atol=1e-6)
 
     image = torch.rand(1, 8, 8, 3)
-    fails(lambda: core.make_picture_dial(clip, m, [image], [image], ["<Picture 1>"], "x"), f"MiniMax H3 only (its encoder reads them); this model is {family}")
+    if family == "Ideogram 4.6":
+        fails(lambda: core.make_video_dial(clip, m, [(image, 24)], [(image, 24)], "x", "x"), "this model is Ideogram 4.6 (makes one still picture")
+    else:
+        fails(lambda: core.make_picture_dial(clip, m, [image], [image], ["<Picture 1>"], "x"), f"works on MiniMax H3, Ideogram 4.6, MAGI-2; this model is {family}")
     return m, clip, dial
 
 

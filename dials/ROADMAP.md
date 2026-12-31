@@ -102,6 +102,11 @@ live inside the generation; a V2V pass is too slow to be the main route.
 - [ ] **True strength curves:** blend between predictions computed at the strengths a curve needs (e.g. -2, 0, 0.5, 1) so
       levels outside 0-1 work and one row can do a signed envelope (today: stack rows with 0-1 curves, see LESSONS). Costs one
       extra model call per distinct strength in the first k steps; warn in the editor for levels outside 0-1 until then.
+- [x] **Route 2 on Ideogram 4.6 and MAGI-2 (2026-12-31):** `regions.py`; masks, region prompts and MAGI-2's clip-time curves.
+- [ ] **Route 2 on H3:** the same two-copy bias in H3's packed layout, in place of route 1's second model call. Not started.
+- [ ] **MAGI-2 Turbo Unclamp and basins:** need its DMD2 turbo LoRAs on disk and a counterfactual pass. Not started.
+- [ ] **MAGI-2 and Ideogram probe banks**, so the dial editor and wheel work there. Not started.
+- [ ] **Masks and block strengths together**; pictures, blocks and masks on MOSS-Image and Krea 2. Not started.
 - [ ] **Route 2, blend inside attention (research):** two text copies (without / with the dial); video and audio tokens
       at time t mix their attention to them by M(t). Nearly free and per token at every step; needs a per-query
       attention bias or a second attention call per block.

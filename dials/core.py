@@ -1,7 +1,7 @@
 """Dials: training-free steering directions for MiniMax H3, MOSS-Image, Krea 2 and Ideogram 4.6, built from prompt pairs
-(ported from ComfyUI-Dials). TEXT_PATHS says where each model family's seams are; a dial file records its family.
+(ported from ComfyUI-Dials). families.py says where each model family's seams are and what it supports; a dial file records its family.
 
-A dial is one vector added to every prompt token, at one of two seams (H3 names; TEXT_PATHS has the others):
+A dial is one vector added to every prompt token, at one of two seams (H3 names; families.py has the others):
   post  after H3's token_refiner, exactly where the DiT reads the prompt ("hook"). Applied by a diffusion-model wrapper
         that finds the module per call, so the module tree and weight paths stay unchanged, dials stack, and clones on
         other copies of the weights shift their own.
@@ -21,7 +21,6 @@ Two pair-text extensions (MAINodes only):
                  enc = enc(text without the span) + w * (enc(text) - enc(text without the span)), in token-mean space.
                  H3's tokenizer ignores prompt weights, so this is the only place the syntax means anything.
 """
-import collections
 import hashlib
 import json
 import math
@@ -38,42 +37,10 @@ from comfy.patcher_extension import WrappersMP
 from comfy_extras.nodes_minimax_h3 import CANVAS_MULTIPLE, REF_IMAGE_SHORT_EDGE, adapt_canvas
 import folder_paths
 
-# One model family's prompt path. pre: Linear whose bias a pre dial shifts (None: post dials only). post: module whose
-# output a post dial shifts. refine(dm, tokens): [n, dim] from the pre seam's output (the encoder output when there is no
-# pre seam) to the post seam's output. cached: extra_conds refines the prompt once, so the DiT's context is the post seam.
-# clip_type: the CLIPLoader type that loads this family's text encoder (how a UI reads the family off a graph).
-TextPath = collections.namedtuple("TextPath", "family pre post refine cached clip_type")
+from . import families
+from .families import H3_PATH, TextPath  # noqa: F401 (part of this module's interface)
 
-
-def _moss_refine(dm, x):  # TextEmbedder.forward after its proj; text rope positions 0..n-1, as without references
-    pe = dm.rope(0, 0, x.shape[0], x.device)
-    x = x[None]
-    for block in dm.text_embedder.blocks:
-        x = block(x, pe)
-    return x[0]
-
-
-def _ig46_refine(dm, x):  # Ideogram 4 / 4.6: RMSNorm + linear projection directly into the DiT stream (no refiner blocks)
-    return dm.llm_cond_proj(dm.llm_cond_norm(x))
-
-
-# diffusion model class -> its prompt path
-H3_PATH = TextPath("MiniMax H3", "condition_proj", "token_refiner", lambda dm, x: dm.token_refiner(x), True, "minimax")
-TEXT_PATHS = {
-    "MiniMaxH3Model": H3_PATH,
-    # MiniMax-H3-Image: MiniMax's image fine-tune of the same stack without the audio stream. One family with the video
-    # model, so H3 dials load on it (operator, 2026-11-12: "same model. loras even work on it"; the day-night dial steered it at about 3x the video strength).
-    "MiniMaxH3ImageModel": H3_PATH,
-    # HyperFlow H3 Flash (VideoRebirthAI/hyperflow-h3-flash, loaded by ComfyUI-HyperFlow-Flash): the H3 stack with a two-time
-    # (t, r) time embedder and the same prompt path. H3 dials steered it on 2026-11-17 (one seed each: ink wash 2,
-    # day/night +1.5 and -1.5, an impact frame pulse at 4.5; motion +1.5 replaced the scene). Safetensors loader only tested.
-    "HyperFlowModel": H3_PATH,
-    "MOSSImage": TextPath("MOSS-Image", "text_embedder.proj", "text_embedder", _moss_refine, False, "moss_image"),
-    # txtfusion has no biased projection up front; txtmlp ends in a Linear, so a post dial equals a txtmlp.3 bias diff
-    "SingleStreamDiT": TextPath("Krea 2", None, "txtmlp", lambda dm, x: dm.txtmlp(dm.txtfusion(dm._unpack_context(x[None])))[0], False, "krea2"),
-    # llm_cond_norm has no bias and llm_cond_proj is the final biased Linear before text_mask, so a post dial equals a llm_cond_proj.bias diff
-    "Ideogram4Transformer2DModel": TextPath("Ideogram 4.6", None, "llm_cond_proj", _ig46_refine, False, "ideogram4"),
-}
+TEXT_PATHS = {name: family.text for name, family in families.BY_CLASS.items()}  # diffusion model class -> its prompt path
 DEFAULT_FAMILY = "MiniMax H3"  # dial files from before families were recorded
 NUISANCE_PAIRS = [
     "{subject}. ||| {subject}, seen on an ordinary afternoon in natural light.",
@@ -89,10 +56,7 @@ KEY_SUFFIX = {"pre": "diff_b", "post": "dials_shift"}  # file key: diffusion_mod
 
 
 def text_path(model):
-    path = TEXT_PATHS.get(type(model.model.diffusion_model).__name__)
-    if path is None:
-        raise ValueError(f"Dials support {', '.join(dict.fromkeys(p.family for p in TEXT_PATHS.values()))} so far, got {type(model.model.diffusion_model).__name__}")
-    return path
+    return families.of_model(model).text
 
 
 def is_still(model):  # an image model: one latent frame and no audio stream, so nothing for a time curve to vary over
@@ -720,11 +684,17 @@ def rack_hold_shift(rows, holds):
     return dict(holds[0][1], vec=shift.float()), "\n".join(lines)
 
 
-PICTURE_FRAMINGS = {
-    "content": "A video of the subject in <Picture 1>.",
-    "look": "A video with the colours, light and look of <Picture 1>.",
-    "bare": "A video of <Picture 1>.",
-}
+PICTURE_FRAMINGS = families.FAMILIES["MiniMax H3"].reader.framings  # the framing names are the same in every family
+
+
+def picture_item(picture, family):
+    """One [1, H, W, C] picture at the size the family's encoder reads references at; never enlarged."""
+    h, w = picture.shape[1:3]
+    if family.name == "MiniMax H3":
+        scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(w, h))
+    else:  # Ideogram 4.6 shrinks its own references to 1024 px on the long side
+        scale = min(1.0, 1024 / max(w, h))
+    return {"type": "image", "data": resize(picture, w * scale, h * scale)}
 
 
 def make_picture_dial(clip, model, pictures_a, pictures_b, prompts, name, debias=True, nuisance_dims=3):
@@ -734,12 +704,11 @@ def make_picture_dial(clip, model, pictures_a, pictures_b, prompts, name, debias
     The full vision/text sequence passes through the projection and refiner before pooling. Equal picture counts
     pair by index for agreement; unequal counts use B's mean minus A's mean without a pair-agreement estimate.
     """
+    family = families.of_model(model)
+    families.require(family, "pictures")
+
     def items(batches):
-        for pictures in batches:
-            h, w = pictures.shape[1:3]
-            scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(w, h))
-            for i in range(len(pictures)):
-                yield {"type": "image", "data": resize(pictures[i:i + 1], w * scale, h * scale)}
+        return [picture_item(pictures[i:i + 1], family) for pictures in batches for i in range(len(pictures))]
     return _make_reference_dial(clip, model, items(pictures_a), items(pictures_b), prompts, name,
                                 "pictures", debias, nuisance_dims)
 
@@ -777,37 +746,31 @@ def make_video_dial(clip, model, videos_a, videos_b, prompt, name, debias=True, 
 
 
 def _make_reference_dial(clip, model, items_a, items_b, prompts, name, source, debias, nuisance_dims):
-    path = text_path(model)
-    if path.family != "MiniMax H3":
-        raise ValueError(f"dials from {source} work on MiniMax H3 only (its encoder reads them); this model is {path.family}")
+    family = families.of_model(model)
+    families.require(family, source)
+    path = family.text
     dm = model.model.diffusion_model
-    proj, refiner = dm.get_submodule(path.pre), dm.get_submodule(path.post)
+    items_a, items_b = list(items_a), list(items_b)
+    nuisance = nuisance_pairs("") if debias else []
+    # everything through the encoder before the model loads, so the two never take turns on the card
+    read = {(p, i): family.reader.encode(clip, p, item) for i, item in enumerate(items_a + items_b) for p in prompts}
+    read.update({(t, None): family.reader.encode(clip, t) for t in dict.fromkeys(t for pair in nuisance for t in pair)})
     comfy.model_management.load_models_gpu([model])
     device = comfy.model_management.get_torch_device()
     dtype = model.model.get_dtype_inference()
+    proj = dm.get_submodule(path.pre) if path.pre else None
 
-    def encode(text, item=None):
-        kwargs = {} if item is None else {"minimax_ref_items": [item]}
-        ctx, extra = clip.encode_from_tokens_scheduled(clip.tokenize(text, **kwargs))[0]
-        ctx = ctx[0].to(device, dtype)
-        if item is None:
-            mask = torch.ones(ctx.shape[0], dtype=torch.bool, device=device)
-        else:
-            tags = extra.get("minimax_token_tags")
-            if tags is None:
-                raise ValueError("reference dial requires minimax_token_tags from the H3 text encoder")
-            tags = torch.as_tensor(tags, device=device)
-            mask = tags.reshape(-1) == 1
-            if not mask.any():
-                raise ValueError("reference dial needs at least one text token (minimax_token_tags == 1)")
-        return refiner(proj(ctx))[mask].float().mean(0)
+    def encode(text, i=None):
+        ctx, mask = read[(text, i)]
+        ctx = ctx.to(device, dtype)
+        return path.refine(dm, proj(ctx) if proj is not None else ctx)[mask.to(device)].float().mean(0)
 
-    a = torch.stack([torch.stack([encode(p, item) for p in prompts]).mean(0) for item in items_a])
-    b = torch.stack([torch.stack([encode(p, item) for p in prompts]).mean(0) for item in items_b])
+    means = [torch.stack([encode(p, i) for p in prompts]).mean(0) for i in range(len(items_a) + len(items_b))]
+    a, b = torch.stack(means[:len(items_a)]), torch.stack(means[len(items_a):])
     paired = len(a) == len(b)
     diffs = b - a if paired else None
     raw = diffs.mean(0) if paired else b.mean(0) - a.mean(0)
-    basis = nuisance_basis(nuisance_pairs(""), encode, nuisance_dims) if debias else None
+    basis = nuisance_basis(nuisance, encode, nuisance_dims) if debias else None
     vec = raw - basis @ (basis.T @ raw) if basis is not None else raw
     removed = 1 - float(vec.norm().square() / raw.norm().square().clamp_min(1e-12))
     agree = None
@@ -820,7 +783,7 @@ def _make_reference_dial(clip, model, items_a, items_b, prompts, name, source, d
                      "inject": "post_refiner", "debias_removed": f"{removed:.3f}" if debias else "off",
                      "calibrated": "False", "format": "ComfyUI-Dials v1", "source": source, "prompt": "\n".join(prompts),
                      f"n_{source}_a": len(a), f"n_{source}_b": len(b), "paired_by_index": paired,
-                     "token_pooling": "minimax_token_tags == 1"}}
+                     "token_pooling": "minimax_token_tags == 1" if family.name == "MiniMax H3" else "text rows after the picture"}}
     report = dial_label(dial) + f"; {source} A={len(a)}, B={len(b)}; text tokens only"
     if len(prompts) > 1:
         report += f"; {len(prompts)} framings averaged"

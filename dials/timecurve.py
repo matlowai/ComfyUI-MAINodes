@@ -31,7 +31,7 @@ from comfy.ldm.minimax.model import FRAME_PER_TOKEN
 from comfy.patcher_extension import WrappersMP
 from comfy_extras.nodes_minimax_h3 import AUDIO_LATENT_FPS, FPS
 
-from . import blocks, core, envelopes
+from . import blocks, core, envelopes, families
 
 WRAPPER_KEY = "mai_dial_timecurve"
 FEATURES = ("rms", "onset", "low", "mid", "high")
@@ -228,8 +228,7 @@ def attach_holds(model, hold_map):
 def apply_rack(model, rows, specs, curve_audio=None, hold_map=None, node_id=None, report=""):
     """rows [(label, dial, strength)] with their time specs, on a clone; hold_map: H3 Time Smear's hold_map_used JSON.
     Returns (report lines, UI data for the curves)."""
-    if core.text_path(model).family != "MiniMax H3":
-        raise ValueError("time curves support MiniMax H3 only (they blend video and audio latent frames); remove the row's time curve")
+    families.require(families.of_model(model), "time", "remove the row's time curve")
     if core.is_still(model):
         raise ValueError("time curves need a video model (the H3 image model makes one frame and no audio); remove the row's time curve")
     specs = [check_spec(s) for s in specs]

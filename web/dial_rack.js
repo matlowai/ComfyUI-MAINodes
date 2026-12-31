@@ -19,7 +19,9 @@ const EVIDENCE = ["creator", "one-seed", "multi-seed", "multi-scene"];
 const QUADRANTS = [[1, -1], [-1, -1], [1, 1], [-1, 1]];  // [x sign, y sign] of the map's quarters; ring labels go in the first drawn
 const side = (info, s) => (s < 0 ? info.neg : info.pos);
 const SWEEP_STEPS = [0.25, 0.5, 1];
-const BLOCKS = 50;  // MiniMax H3's DiT blocks, until a run reports the model's count
+// blocks per model family until a run reports the model's count (dials/families.py n_blocks; tests/test_dial_families.py compares them)
+const FAMILY_BLOCKS = { "MiniMax H3": 50, "Ideogram 4.6": 34, "MAGI-2": 40 };
+const RACK_FAMILY = { MAIDialRack: null, MAIDialMagi2Rack: "MAGI-2" };  // rack nodes; a rack for one family names it
 const BLOCK_PRESETS = [
   ["all", "every block: the plain post-refiner hook", () => true],
   ["none", "no block: the row adds nothing", () => false],
@@ -311,6 +313,8 @@ async function listDials(force) {
 
 // Follow MODEL wires and shared model metadata; no node-type guesses or filename-family rules here.
 export function connectedFamily(node) {
+  const own = RACK_FAMILY[node?.comfyClass ?? node?.type];
+  if (own) return own;
   const queue = [node], seen = new Set(), diffusion = new Set(["base", "sft", "finetune", "turbo_merge"]);
   while (queue.length) {
     const next = queue.shift();
@@ -1428,7 +1432,7 @@ class DialRackUI {
   }
 
   blocksEditor(r, name) {
-    const w = r.blocks ? [...r.blocks] : Array(this.node.properties?.dialBlocks || BLOCKS).fill(1), n = w.length;
+    const w = r.blocks ? [...r.blocks] : Array(FAMILY_BLOCKS[connectedFamily(this.node)] ?? this.node.properties?.dialBlocks ?? 50).fill(1), n = w.length;
     const box = this.el("div", { display: "flex", flexDirection: "column", gap: "4px", padding: "6px", background: "#1b1d23",
       border: "1px solid #2f323b", borderRadius: "4px" }, this.list);
     const bar = this.el("div", { display: "flex", gap: "4px", alignItems: "center", flexWrap: "wrap" }, box);
@@ -2160,7 +2164,7 @@ app.registerExtension({
     });
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== "MAIDialRack") return;
+    if (!(nodeData.name in RACK_FAMILY)) return;
     const created = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
       const r = created?.apply(this, arguments);

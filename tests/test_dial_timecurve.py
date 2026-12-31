@@ -229,7 +229,7 @@ def check_ui():
     assert presets.preset_rows([{"dial": "dials/x.safetensors", "strength": 1, "time": smooth}])[0]["time"] == smooth
     fails(lambda: presets.preset_rows([{"dial": "dials/x.safetensors", "strength": 1, "time": dict(smooth, smooth=2)}]), "smooth (rate smoothing)")
     inputs = nodes.DialRack.GET_SCHEMA().inputs
-    assert inputs[-2].id == "curve_audio" and inputs[-2].optional
+    assert inputs[-3].id == "curve_audio" and inputs[-3].optional
 
 
 def random_keys(rng, n):

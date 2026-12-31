@@ -11,7 +11,7 @@ import folder_paths
 import node_helpers
 from comfy_api.latest import io, ui
 
-from . import basins, blocks, core, envelopes, routes, timecurve, turbo_unclamp
+from . import basins, blocks, core, envelopes, families, regions, routes, timecurve, turbo_unclamp
 
 routes.install()
 
@@ -58,6 +58,10 @@ def row_dial(r, dials):
     return dial["meta"]["name"], dial
 
 
+def regions_on():
+    return [name for name in families.supporting("mask") if families.FAMILIES[name].classes]
+
+
 class DialRack(io.ComfyNode):
     """Pre rows use the single-dial chain; constant post rows become one shift summed in float64, so row order cannot
     change the output. Holds project that summed shift; envelopes shift cached text at each denoising call. A row with
@@ -83,6 +87,9 @@ class DialRack(io.ComfyNode):
                 io.String.Input("hold_map", optional=True, force_input=True,
                                 tooltip="De-rope: hold_map_used from H3 Time Smear. Time curves then follow real clip time in the "
                                         "stretched second pass; a clip with the real length samples as without it."),
+                io.Mask.Input("mask", optional=True,
+                              tooltip="Self-attention mask: only this part of the picture reads the rack's dials; the rest reads your prompt as "
+                                      "written. Grey is a partial effect. Chain racks for several regions. " + ", ".join(regions_on()) + "."),
             ],
             outputs=[io.Model.Output()],
             hidden=[io.Hidden.unique_id],
@@ -103,13 +110,16 @@ class DialRack(io.ComfyNode):
         return tuple(files)
 
     @classmethod
-    def execute(cls, model, rack, dials=None, curve_audio=None, hold_map=None) -> io.NodeOutput:
+    def execute(cls, model, rack, dials=None, curve_audio=None, hold_map=None, mask=None) -> io.NodeOutput:
         rows = json.loads(rack or "[]")
         if not isinstance(rows, list):
             raise ValueError("rack must be a JSON list of rows")
         active = [r for r in rows if r.get("on", True) and (r.get("hold") or float(r.get("strength", 0)) != 0)]
         if any(r.get("solo") for r in active):
             active = [r for r in active if r.get("solo")]
+        if mask is not None:
+            m, report = cls.masked(model, active, dials, mask)
+            return io.NodeOutput(m, ui=ui.PreviewText(report))
         if any(r.get("time") for r in active):
             return cls.timed(model, active, dials, curve_audio, hold_map)
         m, report = cls.apply_rows(model, active, dials)
@@ -156,6 +166,27 @@ class DialRack(io.ComfyNode):
         return m, report
 
     @classmethod
+    def masked(cls, model, active, dials, mask):
+        """Every row acts inside the mask only, through the model's self-attention (regions.py)."""
+        family = families.of_model(model)
+        families.require(family, "mask", "disconnect the rack's mask")
+        if any(r.get("time") or r.get("blocks") for r in active):
+            raise ValueError("a masked rack takes strengths, holds and step envelopes; put rows with a time curve or block strengths in a rack without a mask")
+        rows = [(*row_dial(r, dials), float(r.get("strength", 0))) for r in active]
+        for _, dial, _ in rows:
+            core.check_family(dial, family.text)
+        applied = [row for row, r in zip(rows, active) if not r.get("hold")]
+        holds = [row for row, r in zip(rows, active) if r.get("hold")]
+        specs = [r.get("envelope") for r in active if not r.get("hold")]
+        if holds and any(spec is not None for spec in specs):
+            raise ValueError("hold rows and step envelopes cannot share a rack; use constant rows without an envelope")
+        if not applied:
+            return model, core.rack_report(applied)
+        report = core.rack_report(applied) + ("\n" + core.rack_hold_shift(applied, holds)[1] if holds else "")
+        m = regions.add_regions(model, [regions.rack_region(applied, holds, specs, mask)])
+        return m, report + f"\nself-attention mask: {float(mask.float().mean()):.0%} of the picture reads these dials"
+
+    @classmethod
     def timed(cls, model, active, dials, curve_audio, hold_map):
         """Rows with a time curve blend over clip time (timecurve.py) on top of the model the other rows make."""
         timed = [r for r in active if r.get("time")]
@@ -194,6 +225,39 @@ class DialHoldMap(io.ComfyNode):
     @classmethod
     def execute(cls, model, hold_map) -> io.NodeOutput:
         return io.NodeOutput(timecurve.attach_holds(model, hold_map))
+
+
+class DialRegion(io.ComfyNode):
+    """The Ideogram counterpart of H3 Brick Dials' text rows: a second prompt mixed into the masked tokens' self-attention."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MAIDialRegion",
+            display_name="Dial Region Prompt (alpha)",
+            category="MAINodes/Dials",
+            description="A second prompt that only part of the picture reads, mixed in through self-attention. Your main prompt keeps the rest. "
+                        "For a dial in part of the picture, connect a mask to the Dial Rack instead. Works on " + ", ".join(regions_on()) + ".",
+            inputs=[
+                io.Model.Input("model"),
+                io.Conditioning.Input("conditioning", tooltip="The region's own prompt, from CLIP Text Encode. Write it as a whole picture that fits the main prompt."),
+                io.Mask.Input("mask", tooltip="Where the second prompt is read. Grey mixes the two."),
+                io.Float.Input("amount", default=1.0, min=0.0, max=1.0, step=0.05, tooltip="How much of the main prompt the region gives up. 1 = all of it inside the mask."),
+                io.Int.Input("first_block", default=0, min=0, max=99, advanced=True, tooltip="First model block that reads the second prompt."),
+                io.Int.Input("last_block", default=99, min=0, max=99, advanced=True, tooltip="Last model block that reads it (99 = through the end)."),
+            ],
+            outputs=[io.Model.Output()],
+        )
+
+    @classmethod
+    def execute(cls, model, conditioning, mask, amount=1.0, first_block=0, last_block=99) -> io.NodeOutput:
+        if amount == 0:
+            return io.NodeOutput(model, ui=ui.PreviewText("region prompt off (amount 0): model unchanged"))
+        prompt = conditioning[0][0][:1].detach().cpu()
+        region = regions.Region("region prompt", prompt=prompt, mask=mask, amount=amount, first=first_block, last=last_block)
+        m = regions.add_regions(model, [region])
+        return io.NodeOutput(m, ui=ui.PreviewText(f"region prompt: {prompt.shape[1]} tokens, read by {float(mask.float().mean()) * amount:.0%} of the picture, "
+                                                  f"blocks {first_block}-{last_block}"))
 
 
 class MakeDial(io.ComfyNode):
@@ -271,6 +335,26 @@ def load_picture_folder(name):
     return pictures
 
 
+def picture_sides(pictures_a, pictures_b, group_a, group_b, folder_a, folder_b):
+    """The two sides of a picture dial, each a list of IMAGE batches, from every way to give them."""
+    a = [p for p in [pictures_a, *(group_a or {}).values()] if p is not None]
+    b = [p for p in [pictures_b, *(group_b or {}).values()] if p is not None]
+    if folder_a != "none":
+        a += load_picture_folder(folder_a)
+    if folder_b != "none":
+        b += load_picture_folder(folder_b)
+    if not a or not b:
+        raise ValueError("Make Dial from Pictures needs pictures on both sides: connect pictures_a / group_a or pick folder_a, "
+                         "and the same for B")
+    return a, b
+
+
+def framed(family, framing, prompt):
+    """The sentences each picture is read through, in the words the family's encoder knows its pictures by."""
+    framings = family.reader.framings
+    return [prompt] if framing == "picture prompt" else [prompt, *framings.values()] if framing == "all averaged" else [framings[framing]]
+
+
 class MakeDialFromPictures(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -279,7 +363,8 @@ class MakeDialFromPictures(io.ComfyNode):
             display_name="Make Dial from Pictures (alpha)",
             category="MAINodes/Dials",
             description="Turn the difference between two groups of pictures into a dial: negative strength moves toward group A, "
-                        "positive toward group B. Match the pictures so only one thing changes. Open the node's help for a guide.",
+                        "positive toward group B. Match the pictures so only one thing changes. Works on "
+                        + ", ".join(n for n in families.supporting("pictures") if families.FAMILIES[n].classes) + ". Open the node's help for a guide.",
             inputs=[
                 io.Clip.Input("clip"),
                 io.Model.Input("model"),
@@ -289,7 +374,8 @@ class MakeDialFromPictures(io.ComfyNode):
                                tooltip="Group B as an image batch; equal counts pair by index for the agreement report."),
                 io.String.Input("prompt", display_name="picture prompt", default="A video in the style and content of <Picture 1>.", advanced=True,
                                 tooltip="Your own sentence each picture is read through, used when framing is 'picture prompt'; <Picture 1> stands "
-                                        "for the picture. Naming the kind of subject helps, e.g. 'A video of the animal in <Picture 1>.'"),
+                                        "for the picture. Naming the kind of subject helps, e.g. 'A video of the animal in <Picture 1>.' On Ideogram "
+                                        "say 'the image above' instead of <Picture 1>."),
                 io.String.Input("name", default="my_picture_dial", tooltip="Saved as models/loras/dials/<name>.safetensors (empty = don't save)."),
                 io.Boolean.Input("debias", default=True, advanced=True,
                                  tooltip="Project out the same generic wording directions used by Make Dial."),
@@ -318,17 +404,10 @@ class MakeDialFromPictures(io.ComfyNode):
         info = info_from(**info)
         if name:
             core.check_dial_name(name)
-        a = [p for p in [pictures_a, *(group_a or {}).values()] if p is not None]
-        b = [p for p in [pictures_b, *(group_b or {}).values()] if p is not None]
-        if folder_a != "none":
-            a += load_picture_folder(folder_a)
-        if folder_b != "none":
-            b += load_picture_folder(folder_b)
-        if not a or not b:
-            raise ValueError("Make Dial from Pictures needs pictures on both sides: connect pictures_a / group_a or pick folder_a, "
-                             "and the same for B")
-        framings = core.PICTURE_FRAMINGS
-        prompts = [prompt] if framing == "picture prompt" else [prompt, *framings.values()] if framing == "all averaged" else [framings[framing]]
+        a, b = picture_sides(pictures_a, pictures_b, group_a, group_b, folder_a, folder_b)
+        family = families.of_model(model)
+        families.require(family, "pictures")
+        prompts = framed(family, framing, prompt)
         dial, report = core.make_picture_dial(clip, model, a, b, prompts, name or "unsaved",
                                               debias=debias, nuisance_dims=nuisance_dims)
         if name:
@@ -632,17 +711,21 @@ class BasinDialRack(io.ComfyNode):
         return io.NodeOutput(m, ui=ui.PreviewText(report))
 
 
+from . import magi2_nodes  # noqa: E402 (it builds on the nodes above)
+
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
 for _cls in (
     DialRack,
     DialHoldMap,
+    DialRegion,
     MakeDial,
     MakeDialFromPictures,
     MakeDialFromVideos,
     CombineDials,
     TurboUnclamp,
     BasinDialRack,
+    *magi2_nodes.NODES,
 ):
     _schema = _cls.GET_SCHEMA()
     NODE_CLASS_MAPPINGS[_schema.node_id] = _cls

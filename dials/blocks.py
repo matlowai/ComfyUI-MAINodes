@@ -5,10 +5,13 @@ that stream later. A row's profile w[0..n-1] is how much of the dial (times the 
 into block i: before block i the rack adds (w_i - w_{i-1}) * strength * v to the text span, w_{-1} = 0, through
 ModelPatcher ("double_block", i) patches. All ones is the plain hook (everything enters before block 0). A drop to
 0 after block k subtracts the dial there, but blocks up to k have already read it.
+
+H3 takes the delta through its own block patches. Other single-stream families (families.py: blocks, text_rows) take it
+through forward pre-hooks on their blocks, set for the duration of one diffusion-model call.
 """
 from comfy.patcher_extension import WrappersMP
 
-from . import core, envelopes
+from . import core, envelopes, families
 
 
 class BlockShift:
@@ -55,23 +58,81 @@ def with_shifts(transformer_options, shifts):
     return options
 
 
+def call_options(args, kwargs):
+    """The transformer_options of a diffusion-model call, whatever the family's argument order."""
+    return kwargs["transformer_options"] if "transformer_options" in kwargs else next(a for a in reversed(args) if isinstance(a, dict))
+
+
+def hooked(family, shifts, executor, args, kwargs):
+    """Run one diffusion-model call (x, timestep, context, ...) with each block's delta added to its text rows."""
+    dm, context = executor.class_obj, args[2] if len(args) > 2 else kwargs.get("context")
+    if context is None:  # an image-only unconditional pass has no text to steer
+        return executor(*args, **kwargs)
+    if call_options(args, kwargs).get("mai_dial_regions"):
+        raise ValueError("block strengths and a self-attention mask cannot share a model yet; remove the block profile or the mask")
+    first, last = family.text_rows(dm, context, kwargs)
+
+    def add(shift):
+        def pre(module, inputs):
+            h = inputs[0].clone()
+            h[:, first:last] += shift.to(device=h.device, dtype=h.dtype)
+            return (h, *inputs[1:])
+        return pre
+    layers = dm.get_submodule(family.blocks)
+    handles = [layers[i].register_forward_pre_hook(add(shift)) for i, shift in shifts.items()]
+    try:
+        return executor(*args, **kwargs)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+class BlockHooks:
+    """Diffusion-model wrapper with constant block deltas, for families without H3's block patches."""
+
+    def __init__(self, family, shifts):
+        self.family, self.shifts = family, shifts
+
+    def __call__(self, executor, *args, **kwargs):
+        return hooked(self.family, self.shifts, executor, args, kwargs)
+
+    def to(self, device_or_dtype):
+        if not isinstance(device_or_dtype, str) and hasattr(device_or_dtype, "type"):
+            self.shifts = {i: s.to(device_or_dtype) for i, s in self.shifts.items()}
+        return self
+
+
 class BlockEnvelopeForward(envelopes.EnvelopeForward):
     def __init__(self, rows, sigmas, profiles):
         super().__init__(rows, sigmas)
         self.profiles = profiles
 
+
+class HookedEnvelopeForward(BlockEnvelopeForward):
+    def __init__(self, rows, sigmas, profiles, family):
+        super().__init__(rows, sigmas, profiles)
+        self.family = family
+
+    def __call__(self, executor, *args, **kwargs):
+        rows = [(dial, s) for (_, dial, _), s in zip(self.rows, self.strengths(call_options(args, kwargs)))]
+        return hooked(self.family, block_shifts(rows, self.profiles), executor, args, kwargs)
+
+
+class PatchedEnvelopeForward(BlockEnvelopeForward):
     def __call__(self, executor, x, timestep, context, transformer_options, **kwargs):
         rows = [(dial, s) for (_, dial, _), s in zip(self.rows, self.strengths(transformer_options))]
         return executor(x, timestep, context, with_shifts(transformer_options, block_shifts(rows, self.profiles)), **kwargs)
 
 
 class BlockEnvelopeSampler(envelopes.EnvelopeSampler):
-    def __init__(self, rows, profiles, node_id=None, report=""):
+    def __init__(self, rows, profiles, node_id=None, report="", family=families.FAMILIES["MiniMax H3"]):
         super().__init__(rows, node_id, report)
-        self.profiles = profiles
+        self.profiles, self.family = profiles, family
 
     def compile(self, sigmas, model):
-        return BlockEnvelopeForward(self.rows, sigmas, self.profiles)
+        if self.family.name == "MiniMax H3":
+            return PatchedEnvelopeForward(self.rows, sigmas, self.profiles)
+        return HookedEnvelopeForward(self.rows, sigmas, self.profiles, self.family)
 
 
 def runs(w):
@@ -87,9 +148,9 @@ def runs(w):
 def apply_rack(model, rows, specs, profiles, holds=(), node_id=None, report=""):
     """rows [(label, dial, strength)] with their envelopes and block profiles (None = all ones); pre rows keep the
     single-dial chain. Returns the report lines for the profiles."""
-    if core.text_path(model).family != "MiniMax H3":
-        raise ValueError("block strengths support MiniMax H3 only; remove the row's block profile")
-    n = len(model.model.diffusion_model.blocks)
+    family = families.of_model(model)
+    families.require(family, "blocks", "remove the row's block profile")
+    n = len(model.model.diffusion_model.get_submodule(family.blocks))
     post, weights = [], []
     for (label, dial, strength), spec, w in zip(rows, specs, profiles):
         if dial["mode"] != "post":
@@ -107,9 +168,12 @@ def apply_rack(model, rows, specs, profiles, holds=(), node_id=None, report=""):
     text = "\n".join([f"block strengths over {n} model blocks:"] + [f"  {label}: {runs(w)}" for (label, *_), w in zip(post, weights)])
     if any(spec is not None for spec in specs):
         model.add_wrapper_with_key(WrappersMP.SAMPLER_SAMPLE, envelopes.WRAPPER_KEY,
-                                   BlockEnvelopeSampler(post, weights, node_id, report + "\n" + text))
+                                   BlockEnvelopeSampler(post, weights, node_id, report + "\n" + text, family))
         return text + "\nenvelopes: sampled strengths appear here when sampling starts"
     basis = core.hold_basis([d["vec"].double() for _, d, _ in holds], None) if holds else None
+    if family.name != "MiniMax H3":
+        model.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "mai_dial_blocks", BlockHooks(family, block_shifts([(d, s) for _, d, s, _ in post], weights, basis)))
+        return text
     dit = model.model_options["transformer_options"].get("patches_replace", {}).get("dit", {})
     for i, shift in block_shifts([(d, s) for _, d, s, _ in post], weights, basis).items():
         model.set_model_patch_replace(BlockShift(shift, dit.get(("double_block", i))), "dit", "double_block", i)
