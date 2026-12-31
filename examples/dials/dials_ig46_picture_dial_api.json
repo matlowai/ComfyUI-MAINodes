@@ -280,14 +280,14 @@
     0
    ],
    "filename_prefix": "dials_ig46_picture_dial",
-   "provider": "",
-   "system_version": "",
+   "provider": "Ideogram",
+   "system_version": "Ideogram 4.6",
    "ai_action": "auto",
    "embed_workflow": true
   },
   "class_type": "MAIImageOut",
   "_meta": {
-   "title": "Save"
+   "title": "Save (signed)"
   }
  }
 }

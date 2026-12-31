@@ -1,0 +1,706 @@
+{
+ "id": "daedb687-a64c-5e52-bfc4-30694635931d",
+ "revision": 0,
+ "last_node_id": 10,
+ "last_link_id": 10,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "MAGI2LoadModel",
+   "title": "Load MAGI-2",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    380,
+    330
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "model",
+     "type": "MAGI2_MODEL",
+     "links": [
+      1
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAGI2LoadModel"
+   },
+   "widgets_values": [
+    "w4a8_sharded",
+    6.0,
+    "Auto (Detect GPU)",
+    0.0,
+    64,
+    1024,
+    true,
+    true,
+    true,
+    "",
+    "Auto",
+    "Auto",
+    false
+   ],
+   "widgets_values_named": {
+    "model": "w4a8_sharded",
+    "ram_gb": 6.0,
+    "vram_preset": "Auto (Detect GPU)",
+    "vram_cache_gb": 0.0,
+    "experts_per_batch": 64,
+    "token_chunk": 1024,
+    "prefetch": true,
+    "fast_grouped_mm": true,
+    "direct_io": true,
+    "model_path_override": "",
+    "progressive_experts_dir": "Auto",
+    "progressive_bpw": "Auto",
+    "keep_in_ram": false
+   }
+  },
+  {
+   "id": 2,
+   "type": "MAGI2W4A8TextEncode",
+   "title": "Second prompt: only his face reads it",
+   "pos": [
+    420,
+    0
+   ],
+   "size": [
+    440,
+    420
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "references",
+     "type": "MAGI2_REF_SPEC",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "cond",
+     "type": "MAGI2_COND",
+     "links": [
+      2
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAGI2W4A8TextEncode"
+   },
+   "widgets_values": [
+    "auto",
+    "Medium close-up, no camera movement. Anime style, clean cel-shaded colours: a handsome muscular boxer in his late twenties with spiky silver hair stands in an empty boxing gym under one bright lamp, guard down, smirking at the camera. After a moment a red boxing glove swings in fast from the right edge of the frame and slams hard into his face. His head snaps to the left and his whole face splits into a dense web of thick jagged glowing cracks like shattered prismatic glass, every crack blazing a different neon rainbow colour, red, orange, yellow, green, cyan, blue and magenta, psychedelic light bursting out of his skin, and he staggers back, stunned. Quiet room, then one single loud, heavy smack as the punch lands, then quiet again. No music or speech.",
+    ""
+   ],
+   "widgets_values_named": {
+    "text_encoder": "auto",
+    "prompt": "Medium close-up, no camera movement. Anime style, clean cel-shaded colours: a handsome muscular boxer in his late twenties with spiky silver hair stands in an empty boxing gym under one bright lamp, guard down, smirking at the camera. After a moment a red boxing glove swings in fast from the right edge of the frame and slams hard into his face. His head snaps to the left and his whole face splits into a dense web of thick jagged glowing cracks like shattered prismatic glass, every crack blazing a different neon rainbow colour, red, orange, yellow, green, cyan, blue and magenta, psychedelic light bursting out of his skin, and he staggers back, stunned. Quiet room, then one single loud, heavy smack as the punch lands, then quiet again. No music or speech.",
+    "tokenizer_dir": ""
+   }
+  },
+  {
+   "id": 3,
+   "type": "MAIDialMagi2Region",
+   "title": "Region prompt: follows the face, fires on the smack",
+   "pos": [
+    900,
+    0
+   ],
+   "size": [
+    460,
+    330
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MAGI2_MODEL",
+     "link": 1
+    },
+    {
+     "name": "cond",
+     "type": "MAGI2_COND",
+     "link": 2
+    },
+    {
+     "name": "mask",
+     "type": "MASK",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "MAGI2_MODEL",
+     "type": "MAGI2_MODEL",
+     "links": [
+      3
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIDialMagi2Region"
+   },
+   "widgets_values": [
+    1.0,
+    "keep",
+    0,
+    39,
+    "face, cheek",
+    true,
+    0.55
+   ],
+   "widgets_values_named": {
+    "amount": 1.0,
+    "audio": "keep",
+    "first_block": 0,
+    "last_block": 39,
+    "follow_words": "face, cheek",
+    "on_sound": true,
+    "fade": 0.55
+   }
+  },
+  {
+   "id": 4,
+   "type": "MAGI2W4A8TextEncode",
+   "title": "Main prompt",
+   "pos": [
+    1560,
+    330
+   ],
+   "size": [
+    520,
+    260
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "references",
+     "type": "MAGI2_REF_SPEC",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "cond",
+     "type": "MAGI2_COND",
+     "links": [
+      4
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAGI2W4A8TextEncode"
+   },
+   "widgets_values": [
+    "auto",
+    "Medium close-up, no camera movement. Anime style, clean cel-shaded colours: a handsome muscular boxer in his late twenties with spiky silver hair stands in an empty boxing gym under one bright lamp, guard down, smirking at the camera. After a moment a red boxing glove swings in fast from the right edge of the frame and slams hard into his face. His head snaps to the left, his cheek ripples, sweat flies, and he staggers back, stunned. Quiet room, then one single loud, heavy smack as the punch lands, then quiet again. No music or speech.",
+    ""
+   ],
+   "widgets_values_named": {
+    "text_encoder": "auto",
+    "prompt": "Medium close-up, no camera movement. Anime style, clean cel-shaded colours: a handsome muscular boxer in his late twenties with spiky silver hair stands in an empty boxing gym under one bright lamp, guard down, smirking at the camera. After a moment a red boxing glove swings in fast from the right edge of the frame and slams hard into his face. His head snaps to the left, his cheek ripples, sweat flies, and he staggers back, stunned. Quiet room, then one single loud, heavy smack as the punch lands, then quiet again. No music or speech.",
+    "tokenizer_dir": ""
+   }
+  },
+  {
+   "id": 5,
+   "type": "MAGI2EmptyLatent",
+   "title": "Size and length",
+   "pos": [
+    1560,
+    640
+   ],
+   "size": [
+    320,
+    190
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "first_frame",
+     "type": "IMAGE",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "vae",
+     "type": "VAE",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "guide_audio",
+     "type": "AUDIO",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "latent",
+     "type": "MAGI2_LATENT",
+     "links": [
+      5
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAGI2EmptyLatent"
+   },
+   "widgets_values": [
+    832,
+    480,
+    3.08,
+    25.0,
+    1,
+    "auto"
+   ],
+   "widgets_values_named": {
+    "width": 832,
+    "height": 480,
+    "seconds": 3.08,
+    "fps": 25.0,
+    "batch_size": 1,
+    "vae_name": "auto"
+   }
+  },
+  {
+   "id": 6,
+   "type": "MAGI2Sampler",
+   "title": "Sampler (keep speed_mode on Exact)",
+   "pos": [
+    2140,
+    0
+   ],
+   "size": [
+    380,
+    480
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MAGI2_MODEL",
+     "link": 3
+    },
+    {
+     "name": "positive",
+     "type": "MAGI2_COND",
+     "link": 4
+    },
+    {
+     "name": "latent_image",
+     "type": "MAGI2_LATENT",
+     "link": 5
+    },
+    {
+     "name": "sampler",
+     "type": "SAMPLER",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "sigmas",
+     "type": "SIGMAS",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "ref_latents",
+     "type": "MAGI2_REF_LATENTS",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "samples",
+     "type": "MAGI2_SAMPLES",
+     "links": [
+      6
+     ]
+    },
+    {
+     "name": "report",
+     "type": "STRING",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAGI2Sampler"
+   },
+   "widgets_values": [
+    20261231,
+    "fixed",
+    16,
+    "unipc2_bh2_shifted",
+    "magi2_shifted",
+    "Exact",
+    true,
+    8,
+    7.0,
+    3.0,
+    "Default",
+    30.0,
+    0,
+    false,
+    "Flash H8",
+    "Off",
+    false
+   ],
+   "widgets_values_named": {
+    "seed": 20261231,
+    "control_after_generate": "fixed",
+    "steps": 16,
+    "sampler_name": "unipc2_bh2_shifted",
+    "scheduler": "magi2_shifted",
+    "speed_mode": "Exact",
+    "live_metrics": true,
+    "top_k": 8,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "attention_backend": "Default",
+    "spark_keep_percent": 30.0,
+    "preview_step": 0,
+    "save_resume_checkpoint": false,
+    "spark_warmup": "Flash H8",
+    "grow": "Off",
+    "show_simulations": false
+   }
+  },
+  {
+   "id": 7,
+   "type": "MAGI2Decode",
+   "title": "Decode",
+   "pos": [
+    2560,
+    0
+   ],
+   "size": [
+    300,
+    190
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "samples",
+     "type": "MAGI2_SAMPLES",
+     "link": 6
+    },
+    {
+     "name": "vae",
+     "type": "VAE",
+     "link": null,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": [
+      7
+     ]
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "links": [
+      8
+     ]
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "links": [
+      9
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAGI2Decode"
+   },
+   "widgets_values": [
+    "auto",
+    "auto",
+    -1,
+    "",
+    0
+   ],
+   "widgets_values_named": {
+    "video_decoder": "auto",
+    "audio_decoder": "auto",
+    "tile_size": -1,
+    "audio_stats_override": "",
+    "clip_index": 0
+   }
+  },
+  {
+   "id": 8,
+   "type": "CreateVideo",
+   "title": "Picture + sound",
+   "pos": [
+    2560,
+    240
+   ],
+   "size": [
+    300,
+    110
+   ],
+   "flags": {},
+   "order": 7,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 7
+    },
+    {
+     "name": "audio",
+     "type": "AUDIO",
+     "link": 8,
+     "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 9,
+     "widget": {
+      "name": "fps"
+     }
+    }
+   ],
+   "outputs": [
+    {
+     "name": "VIDEO",
+     "type": "VIDEO",
+     "links": [
+      10
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CreateVideo"
+   },
+   "widgets_values": [
+    30.0,
+    "auto",
+    "sRGB",
+    "auto",
+    "none"
+   ],
+   "widgets_values_named": {
+    "fps": 30.0,
+    "bit_depth": "auto",
+    "color_space": "sRGB",
+    "chroma_subsampling": "auto",
+    "codec": "none"
+   }
+  },
+  {
+   "id": 9,
+   "type": "MAIVideoOutVideo",
+   "title": "Save (signed)",
+   "pos": [
+    2560,
+    500
+   ],
+   "size": [
+    480,
+    560
+   ],
+   "flags": {},
+   "order": 8,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "link": 10
+    }
+   ],
+   "outputs": [
+    {
+     "name": "video",
+     "type": "VIDEO",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIVideoOutVideo"
+   },
+   "widgets_values": [
+    "video/dials_magi2_punch_follow",
+    "auto",
+    "auto",
+    "auto",
+    "Sand.ai",
+    "MAGI-2",
+    "auto",
+    true
+   ],
+   "widgets_values_named": {
+    "filename_prefix": "video/dials_magi2_punch_follow",
+    "format": "auto",
+    "format.codec": "auto",
+    "codec": "auto",
+    "provider": "Sand.ai",
+    "system_version": "MAGI-2",
+    "ai_action": "auto",
+    "embed_workflow": true
+   }
+  },
+  {
+   "id": 10,
+   "type": "Note",
+   "title": "Read me",
+   "pos": [
+    0,
+    -300
+   ],
+   "size": [
+    900,
+    250
+   ],
+   "flags": {},
+   "order": 9,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "properties": {},
+   "widgets_values": [
+    "ALPHA, under active development. Needs the MAGI-2-ComfyUI node pack (github.com/alisson-anjos/MAGI-2-ComfyUI) and its models; pick your model file in Load MAGI-2.\n\nThe second prompt appears on his face at the moment the punch lands, and stays on it as his head snaps round. No mask to draw and no timing to set.\n\n- follow_words: words from your MAIN prompt (here face, cheek). The model's own attention finds them.\n- on_sound: switches on when the clip's own sound hits, then fades over fade seconds. Ask for one clear sound in the main prompt; music or a noisy room can confuse it. The console says what it found.\n- Write the second prompt as the same scene, changing only what should look different.\n\nIt runs the first 3 steps to find the face and the hit, then starts again from the same noise.\n\nSaves are signed (C2PA Content Credentials) and marked as AI-generated by MAI Video Out. If you load another model, change provider and system_version on the save node."
+   ]
+  }
+ ],
+ "links": [
+  [
+   1,
+   1,
+   0,
+   3,
+   0,
+   "MAGI2_MODEL"
+  ],
+  [
+   2,
+   2,
+   0,
+   3,
+   1,
+   "MAGI2_COND"
+  ],
+  [
+   3,
+   3,
+   0,
+   6,
+   0,
+   "MAGI2_MODEL"
+  ],
+  [
+   4,
+   4,
+   0,
+   6,
+   1,
+   "MAGI2_COND"
+  ],
+  [
+   5,
+   5,
+   0,
+   6,
+   2,
+   "MAGI2_LATENT"
+  ],
+  [
+   6,
+   6,
+   0,
+   7,
+   0,
+   "MAGI2_SAMPLES"
+  ],
+  [
+   7,
+   7,
+   0,
+   8,
+   0,
+   "IMAGE"
+  ],
+  [
+   8,
+   7,
+   1,
+   8,
+   1,
+   "AUDIO"
+  ],
+  [
+   9,
+   7,
+   2,
+   8,
+   2,
+   "FLOAT"
+  ],
+  [
+   10,
+   8,
+   0,
+   9,
+   0,
+   "VIDEO"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 0.6,
+   "offset": [
+    60,
+    360
+   ]
+  }
+ },
+ "version": 0.4
+}

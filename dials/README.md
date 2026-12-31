@@ -226,6 +226,7 @@ the de-roped clip before it is saved. Same layout as ComfyUI-Dials' `dials_pika_
 | Ideogram 4.6 Picture Dial | [dials_ig46_picture_dial.json](../examples/dials/dials_ig46_picture_dial.json) | [api](../examples/dials/dials_ig46_picture_dial_api.json) | A day / night dial made from 3 picture pairs ([pictures](../examples/dials/pictures/): copy them to `input/`), rack at +6 |
 | Ideogram 4.6 Masked Dial | [dials_ig46_masked_dial.json](../examples/dials/dials_ig46_masked_dial.json) | [api](../examples/dials/dials_ig46_masked_dial_api.json) | A derelict dial on the left half only: one cottage falls apart, the other keeps its walls and roof (a little leaks into its window and door) |
 | MAGI-2 Masked Dial (alpha) | [dials_magi2_masked_dial.json](../examples/dials/dials_magi2_masked_dial.json) | [api](../examples/dials/dials_magi2_masked_dial_api.json) | The same on video, 640x352, 2 s; needs the MAGI-2-ComfyUI pack |
+| MAGI-2 Punch (alpha) | [dials_magi2_punch_follow.json](../examples/dials/dials_magi2_punch_follow.json) | [api](../examples/dials/dials_magi2_punch_follow_api.json) | A second prompt that finds his face, fires on the smack of a punch and follows his head: no mask to draw, no timing to set |
 | MAGI-2 Ink Pulse (alpha) | [dials_magi2_ink_pulse.json](../examples/dials/dials_magi2_ink_pulse.json) | [api](../examples/dials/dials_magi2_ink_pulse_api.json) | An impact-frame dial that switches on for half a second as two katanas meet, 832x480, 5 s |
 
 Model filenames are the plain names ComfyUI-Dials uses; pick your local files in the loaders. The picture example's
@@ -322,28 +323,73 @@ Default or Flash H8 (MAGI-2). These stop with an error. Tests: `tests/test_dial_
 ## MAGI-2
 
 > **Early and under active development.** Try it, expect rough edges, and please report what breaks. Node inputs, defaults and
-> saved racks may still change. Everything below was seen on 1 seed: 640x352, 25 frames and 8 steps, unless noted.
->
-> | | so far |
-> |---|---|
-> | dial from prompts, whole clip | works: night and derelict at +2 |
-> | mask, or a second prompt in part of the video | works for things that belong to one object (one cottage of two turned to brick, or derelict). The rest of the scene still shifts a little, and scene light such as night spreads everywhere |
-> | dial from pictures | weak: day/night at +2 barely changed the clip; higher strengths not tried yet |
-> | dial from videos, block strengths, step envelopes, audio-driven curves | built and tested on CPU, not judged in renders |
-> | clip-time curves | a half-second ink pulse on a sword clash landed on the hit and came back clean (832x480, 5 s, 16 steps, strength 4.5, on all steps). Lighting is harder: a night dial switched on halfway through a 2 s clip changed the whole clip |
+> saved racks may still change. Everything below was seen on 1 seed per scene.
 
-A clip-time curve can run two ways, set by `"method"` in the row's `time`. **attention** (default) lets each moment read the dialled prompt as
-much as the curve says and adds no model calls; the ink pulse took 1.15x the time of the clip without a dial. **blend** is H3's way, two
-predictions mixed per latent frame, at 1.9x; it kept the opening pose closer to the clip without a dial. The curve editor offers both as **fast** and **blend**. A curve on MAGI-2 is on for every step unless `"steps"` says otherwise. Example:
-[dials_magi2_ink_pulse.json](../examples/dials/dials_magi2_ink_pulse.json); clips on the [Dials page](https://matlowai.github.io/ComfyUI-Dials/magi2.html).
+Needs the [MAGI-2-ComfyUI](https://github.com/alisson-anjos/MAGI-2-ComfyUI) pack and its models (non-commercial licence). Clips:
+[Dials on MAGI-2](https://matlowai.github.io/ComfyUI-Dials/magi2.html).
 
-*MAGI-2 Load Model → **MAGI-2 Dial Rack** → MAGI-2 Sampler.* Make dials with **MAGI-2 Make Dial**: it runs only the text encoder and
+### Which tool for what
+
+| you want | use | start from |
+|---|---|---|
+| to change the look of the whole clip | **MAGI-2 Make Dial** + **MAGI-2 Dial Rack** | any workflow below, without the mask |
+| the look to switch on for a moment you choose | the same, with a **time curve** on the rack's row | [ink pulse](../examples/dials/dials_magi2_ink_pulse.json) |
+| to draw something specific on one thing, and have it follow | **MAGI-2 Dial Region Prompt** with `follow_words` | [punch](../examples/dials/dials_magi2_punch_follow.json) |
+| that to fire on a hit in the clip's own sound | the same, with `on_sound` | [punch](../examples/dials/dials_magi2_punch_follow.json) |
+| a dial or a second prompt in a fixed area | connect a `mask` to the rack or the region prompt | [masked dial](../examples/dials/dials_magi2_masked_dial.json) |
+
+### A second prompt that follows something and fires on a sound
+
+*MAGI-2 Load Model → **MAGI-2 Dial Region Prompt** → MAGI-2 Sampler*, with a second MAGI-2 Text Encode on `cond`.
+
+1. Write the **main prompt** as usual. Name the thing to follow ("slams hard into his **face**") and, for `on_sound`, ask for one clear
+   sound ("one single loud, heavy smack ... No music or speech").
+2. Copy it into the **second prompt** and change only what should look different ("his whole face splits into a web of glowing cracks").
+3. Type the words into **follow_words** (`face, cheek`). They must be in the main prompt.
+4. Turn on **on_sound** if it should wait for the hit, and set **fade** (seconds). Leave it off to have it on all the time.
+5. Render. The console says what was found, e.g. `follows face, cheek; sound hits at 1.37 s`, or that there was no clear hit.
+
+You can use `on_sound` without words (the whole picture reacts) and add a `mask` to keep it inside an area. It works by running the first 3 steps
+once, reading the model's attention to your words and the jump in its rough sound, then starting again from the same noise. Tested on one
+scene; music, crowds and several people in frame are likely to confuse it.
+
+### A look that switches on for a moment
+
+Click the time curve on a rack row, or load the ink pulse workflow. Render once with the row off to find the moment, then put the pulse there.
+In the curve editor pick **fast** (default) or **blend**:
+
+| | render time, 5 s at 832x480, 16 steps | |
+|---|---|---|
+| no dial | 11 min 51 s | |
+| fast | 13 min 35 s (1.15x) | each moment reads the dialled prompt as much as the curve says; no extra model calls |
+| blend | 22 min 53 s (1.9x) | H3's way, two predictions mixed per latent frame; stayed closer to the clip without the dial |
+
+A curve on MAGI-2 is on for every step unless `"steps"` says otherwise.
+
+### What to expect
+
+- **Dials from two sentences** work: night, derelict, impact frame at +2 to +4.5. More strength can move the action: a crack dial at +10 made a
+  punch land 0.3 s earlier than without it.
+- **In a small mask, a dial can vanish; a second prompt is the safer choice.** Three crack dials went through the same face mask. Two showed (a
+  violet burst at +7, glowing swirls at +4); the third, with long wording, drew nothing at +8 although it filled the frame without a mask. The face
+  gave its text about 2 % of its attention at +4 and at +8, against 5 % for the violet one. Not understood yet. If a dial does nothing in a
+  mask, try shorter wording before more strength. A second prompt through the same mask drew the cracks as written.
+- **Masks keep objects, not light.** One cottage of two turned to brick or fell apart; night on half the frame darkened all of it.
+- **Dials from pictures** are weak so far (day/night at +2 barely showed). From videos, block strengths, step envelopes and music-driven
+  curves are built and tested on CPU, not judged in renders.
+
+### Making dials, and limits
+
+**MAGI-2 Make Dial** runs only the text encoder and
 reads one small matrix from the checkpoint, so the 482B video model is never loaded. **From Pictures** and **From Videos** go through
 the same encoder's own picture and video input; call them `figure_1` and `video_1` in your own sentence.
 
-The rack needs one prompt, `batch_size` 1, `speed_mode` Exact and no resume checkpoint, and says so otherwise. If the sampler ever
+The rack and the region prompt need one prompt, `batch_size` 1, `speed_mode` Exact and no resume checkpoint, and say so otherwise. If the sampler ever
 takes a path the dials are not on, the run stops instead of returning a video without them. The pack's files are not changed;
 its functions are wrapped in memory, and a model without a rack runs the pack's own code.
+
+**Saving:** the example workflows save through **MAI Video Out** and **MAI Image Out**, which sign the file (C2PA Content Credentials) and mark it as
+AI-generated. If you load another model, change `provider` and `system_version` on the save node. See [California's AI labelling law and the signed save nodes](../docs/CALIFORNIA_AI_DISCLOSURE.md).
 
 ## Adding a model
 

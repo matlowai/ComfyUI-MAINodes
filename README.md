@@ -14,6 +14,12 @@ Custom nodes for MiniMax H3 video. Three parts:
 Around them: a video compare player, low-VRAM nodes for 16 to 24 GB cards,
 and research nodes marked `(alpha)`.
 
+> **In California, or sharing AI video there? Save with MAI Video Out / MAI Image Out.** California's AI Transparency Act wants AI-made media to
+> carry a hidden label: who provides the system, which model, when, a unique ID, and that AI made or altered it. More of it starts on
+> **January 1, 2027**, for sites that offer models and for large platforms. These two nodes write that label into your file and sign it (C2PA), on by default and on your own
+> computer, and our example workflows use them. Use them in place of Save Video and Save Image, and fill in `provider` and `system_version`. They help with the
+> labelling; they do not make a service compliant on their own. **[Who it applies to, how to use it, and its limits](docs/CALIFORNIA_AI_DISCLOSURE.md)**
+
 ![baseline vs inject 0.70 vs inject 0.50](assets/kitsune_threeway.gif)
 
 The baseline (left) smears the aerial spin; the two de-roped versions keep
@@ -145,6 +151,8 @@ simple Load/Apply Dial nodes, is [ComfyUI-Dials](https://github.com/matlowai/Com
 | **Works with de-rope** | a hold-map link keeps time curves in real clip time through a de-rope run |
 | **Other models** | the same nodes detect MOSS-Image (works, about 2-4x H3's strengths) and Krea 2 (partial); dial files remember their model family |
 | **Turbo Unclamp & Basin Rack** | `MAIDialTurboUnclamp` breaks few-step Turbo mode collapse on Step 1 via `mean_clamp` (`M`), on-the-fly rank pruning & Step-1 Quality Grafting; `MAIDialBasinRack` steers locked-seed 2D spatial/style basins across 8 DiT families (MOSS, MiniMax-H3/Image, Krea 2, Ideogram 4.6, Z-Image, Qwen-Image 2.1, LTX-2.5 AV, FLUX.2-Klein-9B). Weights & 10 workflows in [`examples/dials/`](examples/dials/) and the [Turbo Shrink HF Collection](https://huggingface.co/collections/MATLOWAI/turbo-shrink-sub-1mb-loras-basins-and-55s-hd-de-smear-6b207df9ac43f1c2ca2d461a) |
+| **MAGI-2 (early alpha)** | dials, masks and time curves on the [MAGI-2-ComfyUI](https://github.com/alisson-anjos/MAGI-2-ComfyUI) pack, and a second prompt that follows a face and fires on the sound of a punch; [how to](dials/README.md#magi-2), [clips](https://matlowai.github.io/ComfyUI-Dials/magi2.html) |
+| **Ideogram 4.6** | dials from your own pictures, and dials or second prompts in part of the picture ([how to](dials/README.md#self-attention-masks)) |
 | **Examples and help** | a Simple front door (Render Preset, Dial Rack, one blueprint; core-only and KJNodes variants) and Pika H3 Flex + de-rope workflows for the rack, picture dials (folders, two pictures, groups) and prompt sets in [`examples/dials/`](examples/dials/); Node Info guides on the Dial Rack, Make Dial from Pictures, Render Preset and H3 De-rope Sigmas |
 
 **Honest limits.** Dials are alpha. Strengths are starting points measured on Pika H3 Flex's 6-step schedule, mostly
@@ -204,6 +212,8 @@ existing installs.
   [`docs/NEWS.md`](docs/NEWS.md); open questions in [`ROADMAP.md`](ROADMAP.md).
 
 ## Signed saves
+
+Why this exists, in plain words: [California's AI labelling law and the signed save nodes](docs/CALIFORNIA_AI_DISCLOSURE.md).
 
 **Sharing an export without its ComfyUI workflow?** Turn off `embed_workflow` on MAI Video Out, MAI Video Out (VIDEO) or MAI Image Out. It defaults to on for existing workflows. ComfyUI’s `--disable-metadata` and Snap’s metadata-off mode still take precedence.
 

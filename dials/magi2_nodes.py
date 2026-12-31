@@ -4,7 +4,7 @@ import json
 
 from comfy_api.latest import io, ui
 
-from . import core, families, magi2, nodes, regions, timecurve
+from . import core, families, follow, magi2, nodes, regions, timecurve, words
 
 Model = io.Custom("MAGI2_MODEL")
 Cond = io.Custom("MAGI2_COND")
@@ -119,20 +119,35 @@ class Magi2DialRegion(io.ComfyNode):
             inputs=[
                 Model.Input("model"),
                 Cond.Input("cond", tooltip="The region's own prompt, from MAGI-2 Text Encode. Write it as a whole scene that fits the main prompt."),
-                io.Mask.Input("mask", tooltip="Where the second prompt is read: one picture, or a clip of masks. Grey mixes the two."),
+                io.Mask.Input("mask", optional=True, tooltip="Where the second prompt is read: one picture, or a clip of masks. Grey mixes the two. "
+                                                             "Optional when follow_words or on_sound is used; with them, both must agree."),
                 io.Float.Input("amount", default=1.0, min=0.0, max=1.0, step=0.05, tooltip="How much of the main prompt the region gives up."),
                 io.Combo.Input("audio", options=["keep", "follow"], default="keep", tooltip="keep = the sound reads the main prompt; follow = the second one."),
                 io.Int.Input("first_block", default=0, min=0, max=39, advanced=True, tooltip="First model block that reads the second prompt."),
                 io.Int.Input("last_block", default=39, min=0, max=39, advanced=True, tooltip="Last model block that reads it."),
+                io.String.Input("follow_words", default="", optional=True,
+                                tooltip="Words from your main prompt, e.g. face, cheek. The second prompt stays on them as they move. The model's own "
+                                        f"attention finds them: {follow.SCOUT_STEPS} extra steps, then sampling starts again."),
+                io.Boolean.Input("on_sound", default=False, optional=True,
+                                 tooltip="The second prompt switches on when the clip's own sound hits (a punch, a clash) and fades after it."),
+                io.Float.Input("fade", default=.55, min=.05, max=5., step=.05, optional=True, tooltip="on_sound: how slowly it fades, in seconds."),
             ],
             outputs=[Model.Output()],
         )
 
     @classmethod
-    def execute(cls, model, cond, mask, amount=1.0, audio="keep", first_block=0, last_block=39) -> io.NodeOutput:
+    def execute(cls, model, cond, mask=None, amount=1.0, audio="keep", first_block=0, last_block=39, follow_words="", on_sound=False, fade=.55) -> io.NodeOutput:
         if amount == 0:
             return io.NodeOutput(model, ui=ui.PreviewText("region prompt off (amount 0): model unchanged"))
-        region = regions.Region("region prompt", prompt=cond["text"], mask=mask, amount=amount, first=first_block, last=last_block, options={"audio": audio == "follow"})
+        found = words.parse(follow_words)
+        if mask is None and not found and not on_sound:
+            raise ValueError("say where or when the second prompt is read: connect a mask, type follow_words, or turn on on_sound")
+        options = {"audio": audio == "follow", **({"follow": {"words": found, "sound": bool(on_sound), "fade": float(fade)}} if found or on_sound else {})}
+        region = regions.Region("region prompt", prompt=cond["text"], mask=mask, amount=amount, first=first_block, last=last_block, options=options)
+        if "follow" in options:
+            return io.NodeOutput(magi2.attach(model, added=[region]), ui=ui.PreviewText(
+                f"region prompt: {len(cond['text'])} tokens" + (f", follows {', '.join(found)}" if found else "") + (f", on when the sound hits, fades over {fade:g} s" if on_sound else "")
+                + f"; the sampler runs {follow.SCOUT_STEPS} steps to find out, then starts again (what it found is in the console)"))
         return io.NodeOutput(magi2.attach(model, added=[region]), ui=ui.PreviewText(
             f"region prompt: {len(cond['text'])} tokens, read by {float(mask.float().mean()) * amount:.0%} of the video, blocks {first_block}-{last_block}; sound: {audio}"))
 

@@ -104,6 +104,10 @@ live inside the generation; a V2V pass is too slow to be the main route.
       extra model call per distinct strength in the first k steps; warn in the editor for levels outside 0-1 until then.
 - [x] **Route 2 on Ideogram 4.6 and MAGI-2 (2026-12-31):** `regions.py`; masks, region prompts and MAGI-2's clip-time curves.
 - [ ] **Route 2 on H3:** the same two-copy bias in H3's packed layout, in place of route 1's second model call. Not started.
+- [x] **Follow words, fire on sound (MAGI-2, 2026-12-31):** `follow.py`, on the region prompt. Three scouting steps give the subject's place (attention to
+      its words) and the hit (jump in the guessed sound). One scene in renders. Next: other scenes, several hits, music; the same on the Dial Rack.
+- [ ] **Why some dials vanish in a small mask (MAGI-2):** the masked tokens gave one dial's text 2 % of their attention at strength 4 and at 8, another's 5 %.
+      A bias on the dialled copy's keys might fix it. Untested.
 - [ ] **MAGI-2 Turbo Unclamp and basins:** need its DMD2 turbo LoRAs on disk and a counterfactual pass. Not started.
 - [ ] **MAGI-2 and Ideogram probe banks**, so the dial editor and wheel work there. Not started.
 - [ ] **H3 Brick Dials: the `phrase` mask does nothing.** A row's `mask: {"kind": "phrase"}` is checked (`brick_dials/schema.py`) and

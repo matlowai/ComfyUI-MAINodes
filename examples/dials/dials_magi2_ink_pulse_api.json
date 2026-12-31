@@ -74,7 +74,7 @@
   },
   "class_type": "MAGI2W4A8TextEncode",
   "_meta": {
-   "title": "Prompt"
+   "title": "Main prompt"
   }
  },
  "5": {
@@ -175,12 +175,17 @@
     0
    ],
    "filename_prefix": "video/dials_magi2_ink_pulse",
-   "format": "mp4",
-   "codec": "auto"
+   "format": "auto",
+   "codec": "auto",
+   "provider": "Sand.ai",
+   "system_version": "MAGI-2",
+   "format.codec": "auto",
+   "ai_action": "auto",
+   "embed_workflow": true
   },
-  "class_type": "SaveVideo",
+  "class_type": "MAIVideoOutVideo",
   "_meta": {
-   "title": "Save"
+   "title": "Save (signed)"
   }
  }
 }

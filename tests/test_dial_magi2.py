@@ -14,7 +14,8 @@ Sequence.forward as the sampler does.
   6. the sampler wrapper: a bundle without dials runs the pack's code, wrong settings and bypassed steps stop the run;
   Runs on one thread: more threads round the masked attention differently (0.1 % in layer 0, bf16's own precision), and this tiny random
   model turns that into another choice of expert and a 4 % different output.
-  7. Make Dial: the feature-space arithmetic equals core's on the transformer's side; the rack node builds what the sampler reads.
+  7. follow_words and on_sound: three scouting steps without the region, then the run equals one given the found mask;
+  8. Make Dial: the feature-space arithmetic equals core's on the transformer's side; the rack node builds what the sampler reads.
 Exit code 0 = pass.
 """
 import importlib
@@ -29,6 +30,7 @@ from test_dial_rack import COMFY, core, torch
 magi2 = importlib.import_module("mai_dials.magi2")
 magi2_nodes = importlib.import_module("mai_dials.magi2_nodes")
 regions = importlib.import_module("mai_dials.regions")
+follow = importlib.import_module("mai_dials.follow")
 timecurve = importlib.import_module("mai_dials.timecurve")
 PACK = os.environ.get("MAGI2_PACK") or os.path.join(COMFY, "custom_nodes", "MAGI-2-ComfyUI")
 D = 5120
@@ -216,6 +218,47 @@ def main():
     fails(lambda: sample(masked, {"text": text}, batch_size=2), "one prompt and batch_size 1")
     fails(lambda: sample(masked, {"text": text}, attention_backend="Spark"), "Default or Flash H8")
     fails(lambda: rack(row(1), {"dial_0": {**dial, "meta": {"name": "h3"}}}), "was made for MiniMax H3; this model is MAGI-2")
+
+    # follow_words and on_sound: a scouting run, then the same clip again with the mask it found
+    log = []
+
+    def stepping(model_bundle, cond, steps=6, fps=12.5, batch_size=1, cache_mode="Off (Exact)", save_resume_checkpoint=False, local_seconds=None,
+                 attention_backend="Default", sigmas=None):
+        seq, g = sequence(cond["text"], audio=8), torch.Generator().manual_seed(1)
+        video, audio = torch.randn(48, *GRID, generator=g), torch.randn(8, 64, generator=g)
+        for i in range(steps):
+            t = 1 - i / steps
+            log.append((i, len(cond["text"])))
+            out = seq.forward(model, video, torch.full((3,), t), audio, t)
+        return torch.cat([o.flatten() for o in out])
+    pipeline.sample_latents = stepping
+    magi2.install()
+    sample = pipeline.sample_latents
+    cond, second = {"text": text, "prompt": "a face, his Face; surface"}, {"text": other}
+    offsets, magi2.prompt_offsets = magi2.prompt_offsets, lambda c: [(0, 1), (1, 6), (6, 7), (7, 11), (11, 16), (16, 17), (17, 25)]
+    node = lambda **kw: magi2_nodes.Magi2DialRegion.execute(model={"model_path": "x"}, cond=second, **kw).result[0]
+    try:
+        assert follow.word_rows(magi2.prompt_offsets(cond), cond["prompt"], ["face"]) == {"face": [1, 4]}, "whole words, any case"
+        seen, real = [], follow.mask
+        follow.mask = lambda *a: seen.append(real(*a)) or seen[-1]
+        out = sample(node(follow_words="face"), cond)
+        assert log == [(i, 7) for i in range(3)] + [(i, 11) for i in range(6)], f"three scouting steps on the plain prompt, then the whole run: {log}"
+        found = seen[0][0]
+        assert found.shape == GRID and 0 <= float(found.min()) and float(found.max()) <= 1 and magi2.RUN.get() is None
+        assert torch.equal(out, sample(node(mask=found), cond)), "the found mask is not what the second run used"
+        differ(out, sample({"model_path": "x"}, cond), "the second prompt through the found mask", 1e-4)
+        both = sample(node(follow_words="face", mask=black), cond)
+        assert float(seen[-1][0].max()) == 0 and torch.equal(both, sample(node(mask=black), cond)), "a given mask limits the found one"
+        assert "NO HIT" in (sample(node(on_sound=True), cond), seen[-1][1])[1], "a clip without a hit must say so"
+        fails(lambda: sample(node(follow_words="hand"), cond), "'hand' is not in the main prompt")
+        fails(lambda: sample(node(on_sound=True), cond, steps=3), "more than 3 sampling steps")
+        fails(node, "connect a mask, type follow_words")
+    finally:
+        magi2.prompt_offsets, follow.mask = offsets, real
+    quiet = torch.zeros(132, 64)
+    quiet[59:] = 1  # one jump, at row 59 of a 3.08 s clip
+    level, starts = follow.hits(quiet, 20, 25.0, 44100 / 1024, .55)
+    assert starts == [1.37] and level[:9].max() == 0 and level[9] == 1 and (level[10:].diff() <= 0).all() and level[-1] < .3, (starts, level)
 
     # Make Dial, on a projection small enough to check by hand
     weight = torch.randn(40, D, generator=noise)

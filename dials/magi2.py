@@ -13,6 +13,7 @@ returning a video without the dials.
 """
 import contextlib
 import contextvars
+import dataclasses
 import importlib
 import inspect
 
@@ -20,7 +21,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import core, envelopes, families, regions, timecurve
+from . import core, envelopes, families, follow, regions, timecurve
 
 FAMILY = families.FAMILIES["MAGI-2"]
 KEY = "mai_dials"
@@ -53,7 +54,7 @@ class Run:
         ends = np.cumsum([0] + [len(t) for t in self.texts]).tolist()
         self.copies = list(zip(ends[:-1], ends[1:]))  # rows of each copy inside the text
         self.seen, self.calls, self.layer, self.current = [], 0, 0, None
-        self.gates, self.handles = {}, []
+        self.gates, self.handles, self.tap = {}, [], None
 
     def step(self, t):
         """The step this diffusion time belongs to; a step that is repeated (out of memory) keeps its number."""
@@ -215,6 +216,15 @@ def install():
         }
         if any(refuse.values()):
             raise ValueError("MAGI-2 dials need " + "; ".join(k for k, bad in refuse.items() if bad))
+        fps, audio_fps = float(a["fps"]), 44100 / 1024
+        if any(r.options.get("follow") for r in spec.get("regions", [])):
+            if (int(a["steps"]) if a["sigmas"] is None else len(a["sigmas"]) - 1) <= follow.SCOUT_STEPS:
+                raise ValueError(f"follow_words and on_sound need more than {follow.SCOUT_STEPS} sampling steps")
+            spec = scouted(spec, cond, lambda s, tap: sample_with(s, call, tap), fps, audio_fps)
+        return sample_with(spec, call)
+
+    def sample_with(spec, call, tap=None):
+        a, cond = call.arguments, call.arguments["cond"]
         text = cond["text"]
         if text.shape[-1] != DIM:
             raise ValueError(f"MAGI-2 dials expect Qwen3.5-27B features of width {DIM}, got {tuple(text.shape)}")
@@ -222,11 +232,15 @@ def install():
         audio_fps = 44100 / 1024
         run = Run(spec, text, steps, float(a["fps"]), audio_fps)
         joined = torch.cat([t.to(text) for t in run.texts])
+        run.tap = tap
         a["cond"] = {**cond, "text": joined, "texts": [joined]}
         token = RUN.set(run)
         try:
             out = sample(*call.args, **call.kwargs)
+        except follow.Scouted:
+            return run.seq.grid
         finally:
+            a["cond"] = cond
             RUN.reset(token)
             run.close()
         if run.calls < steps:
@@ -246,7 +260,11 @@ def install():
         def predict(extra=None):
             self.text = kept[0]
             self.text = run.text(self, step, extra)
-            return forward(self, model, video, video_t, audio, audio_t)
+            out = forward(self, model, video, video_t, audio, audio_t)
+            if run.tap is not None and step + 1 >= run.tap.steps:
+                run.tap.sound = (audio - out[1] * audio_t).float().cpu()  # the clean sound guessed at this step
+                raise follow.Scouted
+            return out
         try:
             live = [(b, *run.blend_weights(b, self)) for b in run.blends if step < b["time"]["steps"]]
             live = [(b, v, a) for b, v, a in live if v.any() or a.any()]
@@ -264,6 +282,9 @@ def install():
 
     def attention_with_sinks(q, k, v, sinks, valid, *args, **kwargs):
         run = RUN.get()
+        if run is not None and run.tap is not None and run.tap.rows and run.now + 1 >= run.tap.steps:
+            start = run.seq.V + run.seq.A
+            run.tap.read(q, k, (0, run.seq.V), (start, start + run.copies[0][1]))
         bias = run.bias() if run is not None else None
         if bias is None:
             return attention(q, k, v, sinks, valid, *args, **kwargs)
@@ -275,6 +296,38 @@ def install():
     pipeline.sample_latents = sample_latents
     sequence.Sequence.forward = sequence_forward
     transformer.attention_with_sinks = attention_with_sinks
+
+
+def prompt_offsets(cond):
+    """(first, last) character of each token of the main prompt, by the pack's own tokenizer."""
+    from tokenizers import Tokenizer
+    pipeline, paths = backend("pipeline"), backend("paths")
+    folder = pipeline.find_tokenizer_dir(paths.resolve_asset("text_encoder", "auto"), paths.find_magi2_code_dir(), "")
+    offsets = Tokenizer.from_file(str(folder / "tokenizer.json")).encode(cond["prompt"], add_special_tokens=False).offsets
+    if not 0 <= len(cond["text"]) - len(offsets) <= 8:  # the encoder keeps a few closing tokens after the prompt
+        raise ValueError(f"follow_words could not line the prompt up with its features ({len(offsets)} tokens, {len(cond['text'])} rows); "
+                         "write the prompt as plain text")
+    return offsets
+
+
+def scouted(spec, cond, run, fps, audio_fps):
+    """The spec with every following region's mask filled in. run(spec, tap) samples until the tap has what it needs -> latent grid."""
+    regions_, wants = spec["regions"], [r.options.get("follow") for r in spec["regions"]]
+    words = list(dict.fromkeys(w for want in wants if want for w in want["words"]))
+    rows = follow.word_rows(prompt_offsets(cond), cond["prompt"], words) if words else {}
+    tap = follow.Tap(rows)
+    grid = run({**spec, "regions": [r for r, want in zip(regions_, wants) if not want]}, tap)
+    out = []
+    for r, want in zip(regions_, wants):
+        if want:
+            part = follow.Tap({w: rows[w] for w in want["words"]})
+            part.maps, part.blocks, part.sound = {w: tap.maps[w] for w in want["words"]}, tap.blocks, tap.sound
+            given = None if r.mask is None else regions.mask_tokens(r.mask, *grid)
+            m, note = follow.mask(part, want, grid, fps, audio_fps, given)
+            print(f"[MAGI-2 dials] {r.label}: {note}; reads {float(m.mean()):.1%} of the video", flush=True)
+            r = dataclasses.replace(r, mask=m, options={k: v for k, v in r.options.items() if k != "follow"})
+        out.append(r)
+    return {**spec, "regions": out}
 
 
 def attach(bundle, rows=(), added=(), blends=()):

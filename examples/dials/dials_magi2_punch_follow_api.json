@@ -1,0 +1,179 @@
+{
+ "1": {
+  "inputs": {
+   "model": "w4a8_sharded",
+   "ram_gb": 6.0,
+   "vram_preset": "Auto (Detect GPU)",
+   "vram_cache_gb": 0.0,
+   "experts_per_batch": 64,
+   "token_chunk": 1024,
+   "prefetch": true,
+   "fast_grouped_mm": true,
+   "direct_io": true,
+   "model_path_override": "",
+   "progressive_experts_dir": "Auto",
+   "progressive_bpw": "Auto",
+   "keep_in_ram": false
+  },
+  "class_type": "MAGI2LoadModel",
+  "_meta": {
+   "title": "Load MAGI-2"
+  }
+ },
+ "2": {
+  "inputs": {
+   "text_encoder": "auto",
+   "prompt": "Medium close-up, no camera movement. Anime style, clean cel-shaded colours: a handsome muscular boxer in his late twenties with spiky silver hair stands in an empty boxing gym under one bright lamp, guard down, smirking at the camera. After a moment a red boxing glove swings in fast from the right edge of the frame and slams hard into his face. His head snaps to the left and his whole face splits into a dense web of thick jagged glowing cracks like shattered prismatic glass, every crack blazing a different neon rainbow colour, red, orange, yellow, green, cyan, blue and magenta, psychedelic light bursting out of his skin, and he staggers back, stunned. Quiet room, then one single loud, heavy smack as the punch lands, then quiet again. No music or speech.",
+   "tokenizer_dir": ""
+  },
+  "class_type": "MAGI2W4A8TextEncode",
+  "_meta": {
+   "title": "Second prompt: only his face reads it"
+  }
+ },
+ "3": {
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "cond": [
+    "2",
+    0
+   ],
+   "follow_words": "face, cheek",
+   "on_sound": true,
+   "fade": 0.55,
+   "amount": 1.0,
+   "audio": "keep",
+   "first_block": 0,
+   "last_block": 39
+  },
+  "class_type": "MAIDialMagi2Region",
+  "_meta": {
+   "title": "Region prompt: follows the face, fires on the smack"
+  }
+ },
+ "4": {
+  "inputs": {
+   "text_encoder": "auto",
+   "prompt": "Medium close-up, no camera movement. Anime style, clean cel-shaded colours: a handsome muscular boxer in his late twenties with spiky silver hair stands in an empty boxing gym under one bright lamp, guard down, smirking at the camera. After a moment a red boxing glove swings in fast from the right edge of the frame and slams hard into his face. His head snaps to the left, his cheek ripples, sweat flies, and he staggers back, stunned. Quiet room, then one single loud, heavy smack as the punch lands, then quiet again. No music or speech.",
+   "tokenizer_dir": ""
+  },
+  "class_type": "MAGI2W4A8TextEncode",
+  "_meta": {
+   "title": "Main prompt"
+  }
+ },
+ "5": {
+  "inputs": {
+   "width": 832,
+   "height": 480,
+   "seconds": 3.08,
+   "fps": 25.0,
+   "batch_size": 1,
+   "vae_name": "auto"
+  },
+  "class_type": "MAGI2EmptyLatent",
+  "_meta": {
+   "title": "Size and length"
+  }
+ },
+ "6": {
+  "inputs": {
+   "model": [
+    "3",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "latent_image": [
+    "5",
+    0
+   ],
+   "seed": 20261231,
+   "steps": 16,
+   "sampler_name": "unipc2_bh2_shifted",
+   "scheduler": "magi2_shifted",
+   "speed_mode": "Exact",
+   "live_metrics": true,
+   "top_k": 8,
+   "video_shift": 7.0,
+   "audio_shift": 3.0,
+   "attention_backend": "Default",
+   "spark_keep_percent": 30.0,
+   "preview_step": 0,
+   "save_resume_checkpoint": false,
+   "spark_warmup": "Flash H8",
+   "grow": "Off",
+   "show_simulations": false
+  },
+  "class_type": "MAGI2Sampler",
+  "_meta": {
+   "title": "Sampler (keep speed_mode on Exact)"
+  }
+ },
+ "7": {
+  "inputs": {
+   "samples": [
+    "6",
+    0
+   ],
+   "video_decoder": "auto",
+   "audio_decoder": "auto",
+   "tile_size": -1,
+   "audio_stats_override": "",
+   "clip_index": 0
+  },
+  "class_type": "MAGI2Decode",
+  "_meta": {
+   "title": "Decode"
+  }
+ },
+ "8": {
+  "inputs": {
+   "images": [
+    "7",
+    0
+   ],
+   "audio": [
+    "7",
+    1
+   ],
+   "fps": [
+    "7",
+    2
+   ],
+   "bit_depth": "auto",
+   "color_space": "sRGB",
+   "chroma_subsampling": "auto",
+   "codec": "none"
+  },
+  "class_type": "CreateVideo",
+  "_meta": {
+   "title": "Picture + sound"
+  }
+ },
+ "9": {
+  "inputs": {
+   "video": [
+    "8",
+    0
+   ],
+   "filename_prefix": "video/dials_magi2_punch_follow",
+   "format": "auto",
+   "codec": "auto",
+   "provider": "Sand.ai",
+   "system_version": "MAGI-2",
+   "format.codec": "auto",
+   "ai_action": "auto",
+   "embed_workflow": true
+  },
+  "class_type": "MAIVideoOutVideo",
+  "_meta": {
+   "title": "Save (signed)"
+  }
+ }
+}
