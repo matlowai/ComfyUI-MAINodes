@@ -305,7 +305,7 @@ every picture token reads a mix of them set by the mask. The mix is made inside 
 and a white mask is the plain dial. Picture tokens still see each other, so light and mood spread a little past the edge.
 
 On MAGI-2 a mask can be a clip (one picture per frame, e.g. from SAM tracking; it is fitted to the video's length), and
-clip-time curves use the same mechanism by default, so they cost no extra model calls (not reliable yet, see [MAGI-2](#magi-2)). H3 has its own version of this: **H3 Brick Dials**
+clip-time curves use the same mechanism by default, so they cost no extra model calls (see [MAGI-2](#magi-2) for what has been seen). H3 has its own version of this: **H3 Brick Dials**
 ([docs/H3_BRICK_DIALS.md](../docs/H3_BRICK_DIALS.md)).
 
 **mask_words** on the Dial Rack (Ideogram 4.6, experimental) finds the mask from a word instead: type `face` and connect the
@@ -318,7 +318,7 @@ Default or Flash H8 (MAGI-2). These stop with an error. Tests: `tests/test_dial_
 ## MAGI-2
 
 > **Early and under active development.** Try it, expect rough edges, and please report what breaks. Node inputs, defaults and
-> saved racks may still change. Everything below was seen on 1 seed at 640x352, 25 frames and 8 steps.
+> saved racks may still change. Everything below was seen on 1 seed: 640x352, 25 frames and 8 steps, unless noted.
 >
 > | | so far |
 > |---|---|
@@ -326,7 +326,11 @@ Default or Flash H8 (MAGI-2). These stop with an error. Tests: `tests/test_dial_
 > | mask, or a second prompt in part of the video | works for things that belong to one object (one cottage of two turned to brick, or derelict). The rest of the scene still shifts a little, and scene light such as night spreads everywhere |
 > | dial from pictures | weak: day/night at +2 barely changed the clip; higher strengths not tried yet |
 > | dial from videos, block strengths, step envelopes, audio-driven curves | built and tested on CPU, not judged in renders |
-> | clip-time curves | not reliable yet: a night dial switched on halfway through a 2 s clip changed the whole clip. A second way (`"method": "blend"` in the row's `time`, as on H3, one more model call per step) is being tested |
+> | clip-time curves | a half-second ink pulse on a sword clash landed on the hit and came back clean (832x480, 5 s, 16 steps, strength 4.5, on all steps). Lighting is harder: a night dial switched on halfway through a 2 s clip changed the whole clip |
+
+A clip-time curve can run two ways, set by `"method"` in the row's `time`. **attention** (default) lets each moment read the dialled prompt as
+much as the curve says and adds no model calls; the ink pulse took 1.15x the time of the clip without a dial. **blend** is H3's way, two
+predictions mixed per latent frame, at 1.9x; it kept the opening pose closer to the clip without a dial. Set `"steps"` to the sampler's step count for a pulse.
 
 *MAGI-2 Load Model → **MAGI-2 Dial Rack** → MAGI-2 Sampler.* Make dials with **MAGI-2 Make Dial**: it runs only the text encoder and
 reads one small matrix from the checkpoint, so the 482B video model is never loaded. **From Pictures** and **From Videos** go through
