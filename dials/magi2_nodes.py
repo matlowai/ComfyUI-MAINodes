@@ -67,7 +67,7 @@ class Magi2DialRack(io.ComfyNode):
 
         applied = [x[1:] for x in plain]
         report = core.rack_report([x[1:] for x in plain + timed])
-        added, out = [], []
+        added, out, blends = [], [], []
         specs = [r.get("envelope") for r, *_ in plain]
         if holds and applied:
             combined, text = core.rack_hold_shift(applied, holds)
@@ -90,11 +90,20 @@ class Magi2DialRack(io.ComfyNode):
                 if curve_audio is None:
                     raise ValueError("an audio-driven time curve needs the music: connect it to the rack's curve_audio input")
                 features = timecurve.audio_features(curve_audio)
-            for (_, label, dial, s), spec in zip(timed, checked):
-                added += magi2.time_regions(label, dial["vec"], s, spec, features, mask)
-            report += "\ntime curves (through self-attention, no extra model calls):" + "".join(
-                f"\n  {label}: {spec['type']} curve, first {spec['steps']} steps, audio {spec['audio']}" for (_, label, *_), spec in zip(timed, checked))
-        return io.NodeOutput(magi2.attach(model, out, added), ui=ui.PreviewText(report))
+            methods = [r["time"].get("method", "attention") for r, *_ in timed]
+            if any(m not in ("attention", "blend") for m in methods):
+                raise ValueError("time curve method must be 'attention' (no extra model calls) or 'blend' (H3's way, one more model call per step)")
+            if mask is not None and "blend" in methods:
+                raise ValueError("a time curve with method 'blend' takes no mask; use method 'attention' or remove the mask")
+            for (_, label, dial, s), spec, method in zip(timed, checked, methods):
+                if method == "attention":
+                    added += magi2.time_regions(label, dial["vec"], s, spec, features, mask)
+            blends = magi2.time_blends([(dial["vec"], s, spec) for (_, _, dial, s), spec, m in zip(timed, checked, methods) if m == "blend"], features)
+            report += "\ntime curves:" + "".join(
+                f"\n  {label}: {spec['type']} curve, first {spec['steps']} steps, audio {spec['audio']}, "
+                + ("two predictions blended (one more model call per step)" if m == "blend" else "through self-attention (no extra model calls)")
+                for (_, label, *_), spec, m in zip(timed, checked, methods))
+        return io.NodeOutput(magi2.attach(model, out, added, blends), ui=ui.PreviewText(report))
 
 
 class Magi2DialRegion(io.ComfyNode):

@@ -47,7 +47,7 @@ class Run:
     options may hold time (a checked time-curve spec), features (its audio features) and audio (the audio tokens read the copy too)."""
 
     def __init__(self, spec, text, steps, fps, audio_fps):
-        self.rows, self.regions = spec.get("rows", []), spec.get("regions", [])
+        self.rows, self.regions, self.blends = spec.get("rows", []), spec.get("regions", []), spec.get("blends", [])
         self.steps, self.fps, self.audio_fps = steps, fps, audio_fps
         self.texts = [text] + [text if r.prompt is None else r.prompt for r in self.regions]
         ends = np.cumsum([0] + [len(t) for t in self.texts]).tolist()
@@ -67,9 +67,11 @@ class Run:
     def strength(self, row, step):
         return row["strength"] * (1.0 if row.get("curve") is None else float(row["curve"](self.at(step))))
 
-    def text(self, seq, step):
+    def text(self, seq, step, extra=None):
         out = seq.text.float().clone()
         end = self.copies[-1][1]
+        if extra is not None:
+            out[:end] += extra.to(out)
         for row in self.rows:
             first = 1.0 if row.get("blocks") is None else row["blocks"][0]
             out[:end] += (self.strength(row, step) * first * row["vec"]).to(out)
@@ -111,10 +113,22 @@ class Run:
         """The region's clip-time curve as gates: the mean over each latent frame's pictures, and the value at each audio row."""
         f = timecurve.curve_fn(region.options["time"], seconds, region.options.get("features"))
         side, top = region.options.get("side", 1), region.options.get("top", 1.0)
-        gate = lambda t: np.clip(side * np.asarray(f(np.asarray(t, dtype=np.float64))) / top, 0, 1)
+        return self.on_grid(lambda t: np.clip(side * np.asarray(f(np.asarray(t, dtype=np.float64))) / top, 0, 1), frames, audio)
+
+    def on_grid(self, f, frames, audio):
         pictures = [range(1)] + [range(1 + 4 * i, 5 + 4 * i) for i in range(frames - 1)]
-        video = [float(np.mean(gate([p / self.fps for p in r]))) for r in pictures]
-        return torch.tensor(video, dtype=torch.float32), torch.as_tensor(gate((np.arange(audio) + .5) / self.audio_fps), dtype=torch.float32)
+        video = [float(np.mean(f([p / self.fps for p in r]))) for r in pictures]
+        return torch.tensor(video, dtype=torch.float32), torch.as_tensor(f((np.arange(audio) + .5) / self.audio_fps), dtype=torch.float32)
+
+    def blend_weights(self, blend, seq):
+        """M of a two-branch row on this latent grid: (per latent frame, per audio row), not limited to 0..1."""
+        key = (id(blend), seq.grid, seq.A)
+        if key not in self.gates:
+            spec, frames = blend["time"], seq.grid[0]
+            f = timecurve.curve_fn(spec, (1 + (frames - 1) * 4) / self.fps, blend.get("features"))
+            video, audio = self.on_grid(lambda t: np.asarray(f(np.asarray(t, dtype=np.float64)), dtype=np.float64), frames, seq.A)
+            self.gates[key] = video, torch.zeros_like(audio) if spec["audio"] == "protect" else audio
+        return self.gates[key]
 
     def bias(self):
         """(query channels, key channels) for the running layer, or None when nothing is masked here."""
@@ -185,17 +199,18 @@ def install():
 
     def sample_latents(model_bundle, cond, *args, **kwargs):
         spec = model_bundle.get(KEY)
-        if not spec or not (spec.get("rows") or spec.get("regions")):
+        if not spec or not (spec.get("rows") or spec.get("regions") or spec.get("blends")):
             return sample(model_bundle, cond, *args, **kwargs)
         call = inspect.signature(sample).bind(model_bundle, cond, *args, **kwargs)
         call.apply_defaults()
         a = call.arguments
         masked = bool(spec.get("regions"))
+        timed = masked or bool(spec.get("blends"))
         refuse = {
             "one prompt and batch_size 1": len(cond.get("texts") or [0]) > 1 or int(a["batch_size"]) > 1,
             "speed_mode Exact": a["cache_mode"] != "Off (Exact)",
             "save_resume_checkpoint off": bool(a["save_resume_checkpoint"]),
-            "no Long Video node when a mask, region prompt or time curve is used": masked and bool(a["local_seconds"]),
+            "no Long Video node when a mask, region prompt or time curve is used": timed and bool(a["local_seconds"]),
             "attention_backend Default or Flash H8 when a mask, region prompt or time curve is used": masked and a["attention_backend"] not in ("Default", "Flash H8"),
         }
         if any(refuse.values()):
@@ -226,9 +241,24 @@ def install():
         step = run.step(float(video_t.max()))
         run.begin(model, self, step)
         kept = self.text, self.coords
-        self.text, self.coords = run.text(self, step), run.coords(self)
-        try:
+        self.coords = run.coords(self)
+
+        def predict(extra=None):
+            self.text = kept[0]
+            self.text = run.text(self, step, extra)
             return forward(self, model, video, video_t, audio, audio_t)
+        try:
+            live = [(b, *run.blend_weights(b, self)) for b in run.blends if step < b["time"]["steps"]]
+            live = [(b, v, a) for b, v, a in live if v.any() or a.any()]
+            if len(live) == 1 and bool((live[0][1] == 1).all()) and bool((live[0][2] == 1).all()):
+                return predict(live[0][0]["shift"])
+            base = predict()
+            out = list(base)
+            for b, v, a in live:
+                dialled = predict(b["shift"])
+                for i, m in enumerate((v[None, :, None, None], a[:, None])):
+                    out[i] = out[i] + m.to(base[i]) * (dialled[i] - base[i])
+            return tuple(out)
         finally:
             self.text, self.coords = kept
 
@@ -247,14 +277,24 @@ def install():
     transformer.attention_with_sinks = attention_with_sinks
 
 
-def attach(bundle, rows=(), added=()):
+def attach(bundle, rows=(), added=(), blends=()):
     """A copy of a MAGI2_MODEL bundle with these rows and regions on top of the ones it has."""
     install()
     old = bundle.get(KEY) or {}
-    spec = {"rows": [*old.get("rows", []), *rows], "regions": [*old.get("regions", []), *added]}
+    spec = {"rows": [*old.get("rows", []), *rows], "regions": [*old.get("regions", []), *added],
+            "blends": [*old.get("blends", []), *blends]}
     if len(spec["regions"]) > regions.MAX_REGIONS:
         raise ValueError(f"at most {regions.MAX_REGIONS} masked dials, region prompts and time-curve rows on one model, got {len(spec['regions'])}")
     return {**bundle, KEY: spec}
+
+
+def time_blends(rows, features=None):
+    """Clip-time rows (vec, strength, spec) as H3 runs them (timecurve.py): at each step the model also predicts with the dial on
+    the whole prompt, and v = v0 + M(t) * (v_dial - v0) per latent frame. One more model call per step for each distinct curve."""
+    groups = {}
+    for vec, strength, spec in rows:
+        groups.setdefault(repr(spec), (spec, []))[1].append(vec.double() * strength)
+    return [{"shift": sum(shifts).float(), "time": spec, "features": features} for spec, shifts in groups.values()]
 
 
 def time_regions(label, vec, strength, spec, features=None, mask=None):

@@ -10,6 +10,7 @@ Sequence.forward as the sampler does.
   3. a region prompt on a white mask equals rendering that prompt; references keep their place;
   4. block strengths: all ones equals the plain dial; a late start differs;
   5. clip-time curves: a curve of 1 equals the dial, 0 equals none, 2 equals twice the strength, -1 the opposite; frames split;
+     with method "blend" (H3's two predictions) exactly: frames and sound before the switch equal no dial, after it the dial;
   6. the sampler wrapper: a bundle without dials runs the pack's code, wrong settings and bypassed steps stop the run;
   Runs on one thread: more threads round the masked attention differently (0.1 % in layer 0, bf16's own precision), and this tiny random
   model turns that into another choice of expert and a 4 % different output.
@@ -178,6 +179,27 @@ def main():
     differ(b[2], a[2], "a curve that starts later, last frame", .01)
     assert len(rack(row(1, time=keys([[0, -1], [1, 1]])), ins)["regions"]) == 2
     fails(lambda: rack(row(1, time={"type": "audio"}), ins), "needs the music")
+
+    # method "blend": v0 + M (v_dial - v0) on whole predictions
+    blend = lambda s, points, **kw: rack(row(s, time=keys(points, method="blend", **kw)), ins)
+    split = lambda out: (out[:48 * 72].reshape(48, 3, 4, 6), out[48 * 72:])
+    close(forward(model, text, blend(2, [[0, 1]])), dialled, "a blended curve of 1", 1e-6)
+    close(forward(model, text, blend(2, [[0, 0]])), base, "a blended curve of 0", 1e-6)
+    close(forward(model, text, blend(2, [[0, .25]])), base + .25 * (dialled - base), "a blended curve of 0.25", 1e-5)
+    close(forward(model, text, blend(2, [[0, 1]]), step=2), forward(model, text, step=2), "a blended curve after its last step", 1e-6)
+    late = [[0, 0], [.5, 1]]  # 9 pictures: latent frame 0 = picture 0, 1 = pictures 1-4 (0.08-0.32 s), 2 = 5-8; the switch is at 0.36 s
+    v, a_ = split(forward(model, text, blend(2, late, interp="step")))
+    (v0, a0), (v1, a1) = split(base), split(dialled)
+    close(v[:, :2], v0[:, :2], "blended frames before the switch", 1e-6)
+    close(v[:, 2], v1[:, 2], "blended frames after the switch", 1e-5)
+    late_audio = (torch.arange(8) + .5) / (44100 / 1024) >= .36
+    close(a_.reshape(8, 64), torch.where(late_audio[:, None], a1.reshape(8, 64), a0.reshape(8, 64)), "blended sound follows", 1e-5)
+    close(split(forward(model, text, blend(2, late, interp="step", audio="protect")))[1], a0, "protected sound", 1e-6)
+    two = rack(row(1, time=keys(late, method="blend")) + row(1, time=keys(late, method="blend")), ins)
+    assert len(two["blends"]) == 1 and not two["regions"], "rows with the same curve share one branch"
+    close(forward(model, text, two), forward(model, text, blend(2, late)), "two rows of 1 against one of 2", 1e-5)
+    fails(lambda: rack(row(1, time=keys(late, method="blend")), ins, mask=left), "takes no mask")
+    fails(lambda: rack(row(1, time=keys(late, method="x")), ins), "must be 'attention'")
 
     calls = []
     fake = lambda model_bundle, cond, steps=4, fps=12.5, batch_size=1, cache_mode="Off (Exact)", save_resume_checkpoint=False, local_seconds=None, \
