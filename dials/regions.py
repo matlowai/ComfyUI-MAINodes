@@ -153,7 +153,7 @@ class Ideogram4Regions:
             length = rows[-1][1] + (refs.shape[1] if refs is not None else 0) + image.shape[1]
             gates = torch.stack([gate(r, *grid, i, options, batch) for i, r in enumerate(regions)])  # [regions, batch, tokens]
             if words.TAP in options:
-                options[words.TAP]["grid"] = grid
+                options[words.TAP].grid = grid
             call.update(rows=rows, length=length, tokens=image.shape[1], gates=gates, bias={})
             return original(dm, torch.cat(copies, 1), refs, image, t, torch.cat([*at, positions[n:]]),
                             None if text_mask is None else torch.cat(masks, 1), grid, transformer_options=transformer_options)
@@ -187,12 +187,12 @@ class Ideogram4Regions:
             scale = dim ** -0.5
             tap = options.get(words.TAP)
             if tap is not None:
-                step = min(range(len(tap["sigmas"])), key=lambda i: abs(tap["sigmas"][i] - float(options["sigmas"].flatten()[0])))
+                step = min(range(len(tap.sigmas)), key=lambda i: abs(tap.sigmas[i] - float(options["sigmas"].flatten()[0])))
                 kinds = options.get("cond_or_uncond") or [0]
                 keep = [i for i in range(b) if kinds[i * len(kinds) // b] == 0]
-                for (word, (first, last)), (start, _) in zip(tap["words"], call["rows"][1:]):
+                for (word, (first, last)), (start, _) in zip(tap.words, call["rows"][1:]):
                     if keep:
-                        tap["maps"][(word, step, kw["transformer_options"]["block_index"])] = words.share_of_word(
+                        tap.maps[(word, step, kw["transformer_options"]["block_index"])] = words.share_of_word(
                             q[keep], k[keep], call["rows"][0], (start + first, start + last), (length - call["tokens"], length), scale).mean(0).cpu()
             extra_q, extra_k = bias(kw["transformer_options"]["block_index"], q.device, torch.float32)
             extra = extra_q.shape[-1]

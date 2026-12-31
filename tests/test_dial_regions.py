@@ -19,6 +19,7 @@ import json
 import test_dial_models as models
 from test_dial_models import comfy, core, fails, nodes, torch
 from comfy.ldm.ideogram4.model import Ideogram4Transformer2DModel
+from comfy.patcher_extension import copy_nested_dicts
 
 regions = importlib.import_module("mai_dials.regions")
 SIGMAS = torch.tensor([1., .8, .5, .2, 0.])
@@ -41,7 +42,7 @@ def call(m, clip, step=1, text="a dog at night", pad=False, refs=False, cond=(0,
         ctx = torch.cat((ctx, torch.zeros_like(ctx[:, :1])), 1)
         mask = torch.ones(ctx.shape[:2], dtype=torch.long)
         mask[:, -1] = 0
-    options = {**m.model_options["transformer_options"], "wrappers": m.wrappers, "sample_sigmas": SIGMAS,
+    options = {**copy_nested_dicts(m.model_options["transformer_options"]), "wrappers": m.wrappers, "sample_sigmas": SIGMAS,
                "sigmas": SIGMAS[step:step + 1], "cond_or_uncond": list(cond)}
     kw = {"ref_latents": [torch.randn(1, 4, 4, 4, generator=torch.Generator().manual_seed(4))]} if refs else {}
     x = torch.randn(1, 4, 4, 6, generator=torch.Generator().manual_seed(9)).expand(len(cond), -1, -1, -1)

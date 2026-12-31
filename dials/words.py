@@ -18,6 +18,13 @@ TAP = "mai_dial_tap"  # transformer_options: where a scouting run leaves its map
 LAST = {}             # the last scouting run's maps, for inspection: {"grid", "maps": {(word, step, block): [tokens]}}
 
 
+class Tap:
+    """What a scouting run collects. An object, not a dict: ComfyUI copies the dicts in transformer_options for every call."""
+
+    def __init__(self, found, sigmas):
+        self.words, self.sigmas, self.maps, self.grid = found, sigmas, {}, None
+
+
 def word_prompt(clip, word):
     """-> (features [1, rows, dim], (first, last) rows of the word itself), read inside a short carrier sentence."""
     carrier = "A picture of the"
@@ -75,18 +82,20 @@ class Scout:
             return executor(guider, sigmas, extra_args, callback, noise, *args, **kwargs)
         n = max(1, min(SCOUT_STEPS, len(sigmas) - 2))
         plain = dataclasses.replace(regions[0], terms=[], mask=None, amount=0.0, words={}, first=0, last=10 ** 6)
-        tap = {"words": [(w, rows) for w, (_, rows) in found.items()], "maps": {}, "sigmas": sigmas[:-1].tolist()}
+        tap = Tap([(w, rows) for w, (_, rows) in found.items()], sigmas[:-1].tolist())
 
         def call(changes):
             return {**extra_args, "model_options": {**extra_args["model_options"], "transformer_options": {**options, **changes}}}
         scouts = [dataclasses.replace(plain, label=w, prompt=features) for w, (features, _) in found.items()]
         executor(guider, sigmas[:n + 1], call({self.key: scouts, TAP: tap}), None, noise.clone(), *args, **kwargs)
         LAST.clear()
-        LAST.update(grid=tap["grid"], maps=tap["maps"])
+        if not tap.maps:
+            raise RuntimeError("the scouting run read no attention: something replaced the model's own attention, or the prompt is empty")
+        LAST.update(grid=tap.grid, maps=tap.maps)
         masks = {}
         for w in found:
-            maps = [m for (word, _, block), m in tap["maps"].items() if word == w and (BLOCKS is None or block in BLOCKS)]
-            masks[w] = to_mask(torch.stack(maps).mean(0).reshape(tap["grid"]))
+            maps = [m for (word, _, block), m in tap.maps.items() if word == w and (BLOCKS is None or block in BLOCKS)]
+            masks[w] = to_mask(torch.stack(maps).mean(0).reshape(tap.grid))
         filled = []
         for r in regions:
             if r.words:
