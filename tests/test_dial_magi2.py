@@ -178,6 +178,8 @@ def main():
     close(b[:1], a[:1], "a curve that starts later, first frame")
     differ(b[2], a[2], "a curve that starts later, last frame", .01)
     assert len(rack(row(1, time=keys([[0, -1], [1, 1]])), ins)["regions"]) == 2
+    free = rack(row(2, time={"type": "keys", "points": [[0, 1]]}), ins)
+    close(forward(model, text, free, step=3), forward(model, text + 2 * vec, step=3), "a curve without steps is on to the last one")
     fails(lambda: rack(row(1, time={"type": "audio"}), ins), "needs the music")
 
     # method "blend": v0 + M (v_dial - v0) on whole predictions

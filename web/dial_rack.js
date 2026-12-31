@@ -65,6 +65,10 @@ const TIME_HELP = "Strength over clip time: for the first k steps the model runs
   "two per latent frame (about 1/6 s), v = v0 + M(t)·(v_dial − v0), M times the row strength; the dial is off after step k. " +
   "Each blended step costs one more model call. Audio: follow uses the same curve on the soundtrack, protect keeps the " +
   "soundtrack undialled.";
+const TIME_HELP_MAGI2 = "Strength over clip time. fast: each moment reads the dialled prompt as much as the curve says, with no extra model calls. " +
+  "blend: H3's way, two predictions mixed per latent frame; about twice the render time, and it stays a little closer to the clip " +
+  "without the dial. The dial is off after step k: keep k at the sampler's steps or more. Audio: follow uses the same curve on the " +
+  "soundtrack, protect keeps the soundtrack undialled.";
 const TIME_KEYS = [
   ["off → on", "0 for the first half, 1 for the second", [[0, 0], [0.5, 1]], "step"],
   ["on → off", "1 for the first half, 0 for the second", [[0, 1], [0.5, 0]], "step"],
@@ -1480,7 +1484,10 @@ class DialRackUI {
   }
 
   timeEditor(r, name, mini) {
-    const spec = r.time || { type: "keys", points: [[0, 0], [0.5, 1]], unit: "normalized", interp: "step", steps: 2, audio: "follow" };
+    const magi = RACK_FAMILY[this.node.comfyClass ?? this.node.type] === "MAGI-2";
+    // H3 pays one model call per blended step, so 2; MAGI-2's fast way is free, so every step
+    const spec = r.time || { type: "keys", points: [[0, 0], [0.5, 1]], unit: "normalized", interp: "step", steps: magi ? 50 : 2, audio: "follow" };
+    const kept = () => ({ steps: spec.steps, audio: spec.audio, ...(spec.method ? { method: spec.method } : {}) });
     const seconds = this.clipSeconds();
     const box = this.el("div", { display: "flex", flexDirection: "column", gap: "4px", padding: "6px", background: "#1b1d23",
       border: "1px solid #2f323b", borderRadius: "4px" }, this.list);
@@ -1505,13 +1512,15 @@ class DialRackUI {
     select(bar, [["off", "off"], ["keys", "keyframes"], ["audio", "audio-driven"]], r.time ? spec.type : "off",
       "off: constant over the clip (today's dial); keyframes: points over the clip; audio-driven: a feature of the music on curve_audio", (v) => {
         if (v === "off") delete r.time;
-        else r.time = v === "keys" ? { type: "keys", points: [[0, 0], [0.5, 1]], unit: "normalized", interp: "step", steps: spec.steps, audio: spec.audio }
-          : { type: "audio", feature: "onset", ...SHAPING, invert: false, steps: spec.steps, audio: spec.audio };
+        else r.time = v === "keys" ? { type: "keys", points: [[0, 0], [0.5, 1]], unit: "normalized", interp: "step", ...kept() }
+          : { type: "audio", feature: "onset", ...SHAPING, invert: false, ...kept() };
         this.curve = null;
         save();
       });
     if (r.time) {
-      number(bar, "steps", spec.steps ?? 2, "k: how many first sampling steps blend the two branches; the dial is off after", (v) => { spec.steps = Math.max(1, Math.round(v)); }, { step: 1, min: 1, max: 50 });
+      if (magi) select(bar, [["attention", "fast"], ["blend", "blend (2x time)"]], spec.method || "attention", TIME_HELP_MAGI2,
+        (v) => { if (v === "attention") delete spec.method; else spec.method = v; save(); });
+      number(bar, "steps", spec.steps ?? (magi ? 50 : 2), magi ? "k: the dial is on for the first k sampling steps; 50 covers them all" : "k: how many first sampling steps blend the two branches; the dial is off after", (v) => { spec.steps = Math.max(1, Math.round(v)); }, { step: 1, min: 1, max: 50 });
       select(bar, [["follow", "audio: follow"], ["protect", "audio: protect"]], spec.audio || "follow",
         "follow: the soundtrack gets the same curve; protect: the soundtrack comes from the undialled branch (M_audio = 0)", (v) => { spec.audio = v; save(); });
       number(bar, "clip s", +seconds.toFixed(2), "clip length the editor draws, in seconds; a run sets it to the sampled clip",
@@ -1525,7 +1534,7 @@ class DialRackUI {
       const text = await navigator.clipboard?.readText?.().catch(() => null);
       const v = parseTime(text) || parseTime(curveClipboard);
       if (!v) return this.showPresetMessage("Paste: no time curve on the clipboard; use Copy on a curve, or copy a [[time, M], ...] list.");
-      r.time = Array.isArray(v) ? { ...(r.time?.type === "keys" ? r.time : { type: "keys", unit: "normalized", interp: "linear", steps: 2, audio: "follow" }), points: v } : v;
+      r.time = Array.isArray(v) ? { ...(r.time?.type === "keys" ? r.time : { type: "keys", unit: "normalized", interp: "linear", ...kept() }), points: v } : v;
       this.curve = null;
       save();
     }, { padding: "1px 6px", marginLeft: r.time ? "" : "auto" });
@@ -1549,14 +1558,14 @@ class DialRackUI {
         for (const [a, , v] of frameCurve(spec, seconds, this.curveAudio)) {
           if (points.at(-1)?.[1] !== Math.round(v * 100) / 100) points.push([Math.round(a * 1e4) / 1e4, Math.round(v * 100) / 100]);
         }
-        r.time = { type: "keys", points, unit: "seconds", interp: "step", steps: spec.steps, audio: spec.audio };
+        r.time = { type: "keys", points, unit: "seconds", interp: "step", ...kept() };
         save();
       }, { padding: "1px 6px", marginLeft: "auto" });
       const canvas = this.el("canvas", { display: "block", width: "100%", height: "90px" }, box);
       requestAnimationFrame(() => drawTime(canvas, spec, seconds, this.curveAudio, canvas.clientWidth || 400, 90));
       canvas.title = "amber: M per video latent frame; blue: the curve; grey: the music on curve_audio (after a run)";
     }
-    this.el("div", { color: "#888", fontSize: "11px" }, box, TIME_HELP);
+    this.el("div", { color: "#888", fontSize: "11px" }, box, magi ? TIME_HELP_MAGI2 : TIME_HELP);
   }
 
   // keyframes on a canvas: click adds, drag moves, double/right-click deletes; points, fields and JSON stay in sync.
@@ -2062,7 +2071,7 @@ class DialRackUI {
         strip.disabled = true; strip.style.opacity = "0.4";
         strip.title = "Hold rows remove the whole direction; block strengths apply to strength rows.";
       }
-      const clip = this.button(row, "", "clip: strength over the clip's time (click to draw a curve). " + TIME_HELP,
+      const clip = this.button(row, "", "clip: strength over the clip's time (click to draw a curve). " + (RACK_FAMILY[this.node.comfyClass ?? this.node.type] ? TIME_HELP_MAGI2 : TIME_HELP),
         () => { this.timeEditing = this.timeEditing === i ? null : i; this.curve = null; this.render(); },
         Object.assign({ padding: "1px 4px", width: "60px" }, this.timeEditing === i ? { background: "#3b3220", borderColor: "#ffc145", color: "#ffc145" } : {}));
       const mini = this.el("canvas", { display: "block", width: "50px", height: "12px" }, clip);

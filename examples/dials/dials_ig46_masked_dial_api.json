@@ -1,0 +1,245 @@
+{
+ "1": {
+  "inputs": {
+   "unet_name": "ig4/ideogram_4.6_bf16.safetensors",
+   "weight_dtype": "default"
+  },
+  "class_type": "UNETLoader",
+  "_meta": {
+   "title": "Load Ideogram 4.6 Dev (BF16)"
+  }
+ },
+ "2": {
+  "inputs": {
+   "clip_name": "ig4/qwen3vl_8b_bf16.safetensors",
+   "type": "ideogram4",
+   "device": "default"
+  },
+  "class_type": "CLIPLoader",
+  "_meta": {
+   "title": "Load Qwen3-VL-8B (Ideogram 4)"
+  }
+ },
+ "3": {
+  "inputs": {
+   "vae_name": "flux2-vae.safetensors"
+  },
+  "class_type": "VAELoader",
+  "_meta": {
+   "title": "Load Flux2 VAE"
+  }
+ },
+ "4": {
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "model": [
+    "1",
+    0
+   ],
+   "pairs": "{subject}, freshly painted, clean and well kept. ||| {subject}, old and derelict, with crumbling walls, peeling paint and a collapsed roof.",
+   "subjects": "A white cottage\nA wooden barn\nA garden shed\nA stone farmhouse\nA small chapel\nA boathouse",
+   "name": "my_ig46_derelict",
+   "evidence": "unknown",
+   "useful": 0.0,
+   "overcook": 0.0
+  },
+  "class_type": "MAIDialMake",
+  "_meta": {
+   "title": "Make a well kept / derelict dial"
+  }
+ },
+ "5": {
+  "inputs": {
+   "value": 0.0,
+   "width": 1024,
+   "height": 1024
+  },
+  "class_type": "SolidMask",
+  "_meta": {
+   "title": "Mask: nothing (black)"
+  }
+ },
+ "6": {
+  "inputs": {
+   "value": 1.0,
+   "width": 512,
+   "height": 1024
+  },
+  "class_type": "SolidMask",
+  "_meta": {
+   "title": "Mask: left half (white)"
+  }
+ },
+ "7": {
+  "inputs": {
+   "destination": [
+    "5",
+    0
+   ],
+   "source": [
+    "6",
+    0
+   ],
+   "x": 0,
+   "y": 0,
+   "operation": "add"
+  },
+  "class_type": "MaskComposite",
+  "_meta": {
+   "title": "Left half only (or load your own mask)"
+  }
+ },
+ "8": {
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "rack": "[{\"on\": true, \"input\": \"dial_0\", \"strength\": 3, \"solo\": false}]",
+   "mask": [
+    "7",
+    0
+   ],
+   "dials.dial_0": [
+    "4",
+    0
+   ]
+  },
+  "class_type": "MAIDialRack",
+  "_meta": {
+   "title": "Dial Rack: acts only inside the mask"
+  }
+ },
+ "9": {
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "Two identical small white cottages side by side in a green meadow on a clear summer day, one on the left and one on the right, a wooden fence between them, photograph."
+  },
+  "class_type": "CLIPTextEncode",
+  "_meta": {
+   "title": "Prompt"
+  }
+ },
+ "10": {
+  "inputs": {
+   "noise_seed": 11
+  },
+  "class_type": "RandomNoise",
+  "_meta": {
+   "title": "Seed"
+  }
+ },
+ "11": {
+  "inputs": {
+   "model": [
+    "8",
+    0
+   ],
+   "conditioning": [
+    "9",
+    0
+   ]
+  },
+  "class_type": "BasicGuider",
+  "_meta": {
+   "title": "Guider (CFG 1)"
+  }
+ },
+ "12": {
+  "inputs": {
+   "sampler_name": "euler"
+  },
+  "class_type": "KSamplerSelect",
+  "_meta": {
+   "title": "Sampler: euler"
+  }
+ },
+ "13": {
+  "inputs": {
+   "steps": 12,
+   "width": 1024,
+   "height": 1024,
+   "mu": 1.25,
+   "std": 2.25,
+   "alpha": 0.25
+  },
+  "class_type": "Ideogram4Scheduler",
+  "_meta": {
+   "title": "12-step schedule"
+  }
+ },
+ "14": {
+  "inputs": {
+   "width": 1024,
+   "height": 1024,
+   "batch_size": 1
+  },
+  "class_type": "EmptyFlux2LatentImage",
+  "_meta": {
+   "title": "1024 x 1024"
+  }
+ },
+ "15": {
+  "inputs": {
+   "noise": [
+    "10",
+    0
+   ],
+   "guider": [
+    "11",
+    0
+   ],
+   "sampler": [
+    "12",
+    0
+   ],
+   "sigmas": [
+    "13",
+    0
+   ],
+   "latent_image": [
+    "14",
+    0
+   ]
+  },
+  "class_type": "SamplerCustomAdvanced",
+  "_meta": {
+   "title": "Sampler"
+  }
+ },
+ "16": {
+  "inputs": {
+   "samples": [
+    "15",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "class_type": "VAEDecode",
+  "_meta": {
+   "title": "Decode"
+  }
+ },
+ "17": {
+  "inputs": {
+   "images": [
+    "16",
+    0
+   ],
+   "filename_prefix": "dials_ig46_masked_dial"
+  },
+  "class_type": "MAIImageOut",
+  "_meta": {
+   "title": "Save"
+  }
+ }
+}

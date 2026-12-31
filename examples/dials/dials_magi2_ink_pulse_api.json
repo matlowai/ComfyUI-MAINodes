@@ -1,0 +1,142 @@
+{
+ "1": {
+  "inputs": {
+   "model": "w4a8_sharded",
+   "ram_gb": 6.0
+  },
+  "class_type": "MAGI2LoadModel",
+  "_meta": {
+   "title": "Load MAGI-2"
+  }
+ },
+ "2": {
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "pairs": "{subject}, drawn with normal colours and soft shading. ||| {subject}, drawn as a stark black-and-white inverted impact frame with heavy ink lines.",
+   "subjects": "A young woman in a long coat on a stone rooftop\nAn old man in a grey robe in a library\nA knight in plate armour in a castle courtyard\nA woman in a forest clearing\nA man in a jacket on a city street at night\nA traveller in a cloak on a desert dune\nA monk on a mountain temple terrace\nA woman in an apron in a small kitchen",
+   "name": "my_magi2_impact",
+   "evidence": "unknown",
+   "useful": 0.0,
+   "overcook": 0.0
+  },
+  "class_type": "MAIDialMagi2Make",
+  "_meta": {
+   "title": "Make an impact-frame dial"
+  }
+ },
+ "3": {
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "rack": "[{\"on\": true, \"input\": \"dial_0\", \"strength\": 4.5, \"solo\": false, \"time\": {\"type\": \"keys\", \"unit\": \"seconds\", \"interp\": \"step\", \"smooth\": 0, \"steps\": 16, \"audio\": \"protect\", \"points\": [[0, 0], [1.76, 1], [2.26, 0]]}}]",
+   "dials.dial_0": [
+    "2",
+    0
+   ]
+  },
+  "class_type": "MAIDialMagi2Rack",
+  "_meta": {
+   "title": "MAGI-2 Dial Rack: a half-second pulse"
+  }
+ },
+ "4": {
+  "inputs": {
+   "text_encoder": "auto",
+   "prompt": "Fixed wide shot, no camera movement. Anime style, clean cel-shaded colours: two strikingly beautiful swordswomen in their late twenties, in elegant samurai garb of dark embroidered silk kimono and hakama, long black hair tied high, face each other in a bamboo grove at dusk, katanas drawn. They stand still for a moment, then both rush forward and their katanas clash hard in the middle of the frame with a bright flash of sparks, and they hold the blade lock, pushing against each other. A sharp ring of steel on steel, then wind in the bamboo. No music or speech."
+  },
+  "class_type": "MAGI2W4A8TextEncode",
+  "_meta": {
+   "title": "Prompt"
+  }
+ },
+ "5": {
+  "inputs": {
+   "width": 832,
+   "height": 480,
+   "seconds": 5.16,
+   "fps": 25.0,
+   "batch_size": 1
+  },
+  "class_type": "MAGI2EmptyLatent",
+  "_meta": {
+   "title": "Size and length"
+  }
+ },
+ "6": {
+  "inputs": {
+   "model": [
+    "3",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "latent_image": [
+    "5",
+    0
+   ],
+   "seed": 20261117,
+   "steps": 16,
+   "sampler_name": "unipc2_bh2_shifted",
+   "scheduler": "magi2_shifted",
+   "speed_mode": "Exact"
+  },
+  "class_type": "MAGI2Sampler",
+  "_meta": {
+   "title": "Sampler (keep speed_mode on Exact)"
+  }
+ },
+ "7": {
+  "inputs": {
+   "samples": [
+    "6",
+    0
+   ]
+  },
+  "class_type": "MAGI2Decode",
+  "_meta": {
+   "title": "Decode"
+  }
+ },
+ "8": {
+  "inputs": {
+   "images": [
+    "7",
+    0
+   ],
+   "audio": [
+    "7",
+    1
+   ],
+   "fps": [
+    "7",
+    2
+   ]
+  },
+  "class_type": "CreateVideo",
+  "_meta": {
+   "title": "Picture + sound"
+  }
+ },
+ "9": {
+  "inputs": {
+   "video": [
+    "8",
+    0
+   ],
+   "filename_prefix": "video/dials_magi2_ink_pulse",
+   "format": "mp4",
+   "codec": "auto"
+  },
+  "class_type": "SaveVideo",
+  "_meta": {
+   "title": "Save"
+  }
+ }
+}

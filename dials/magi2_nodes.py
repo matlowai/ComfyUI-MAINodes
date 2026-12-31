@@ -84,7 +84,8 @@ class Magi2DialRack(io.ComfyNode):
             added.append(region)
             report += f"\nself-attention mask: {float(mask.float().mean()):.0%} of the video reads these dials; sound: {mask_audio}"
         if timed:
-            checked = [timecurve.check_spec(r["time"]) for r, *_ in timed]
+            # H3 defaults to 2 steps because each costs a model call; here the default method costs none, so all steps
+            checked = [timecurve.check_spec({"steps": 10 ** 6, **r["time"]}) for r, *_ in timed]
             features = None
             if any(s["type"] == "audio" for s in checked):
                 if curve_audio is None:
@@ -100,7 +101,7 @@ class Magi2DialRack(io.ComfyNode):
                     added += magi2.time_regions(label, dial["vec"], s, spec, features, mask)
             blends = magi2.time_blends([(dial["vec"], s, spec) for (_, _, dial, s), spec, m in zip(timed, checked, methods) if m == "blend"], features)
             report += "\ntime curves:" + "".join(
-                f"\n  {label}: {spec['type']} curve, first {spec['steps']} steps, audio {spec['audio']}, "
+                f"\n  {label}: {spec['type']} curve, {'all' if spec['steps'] >= 10 ** 6 else 'first ' + str(spec['steps'])} steps, audio {spec['audio']}, "
                 + ("two predictions blended (one more model call per step)" if m == "blend" else "through self-attention (no extra model calls)")
                 for (_, label, *_), spec, m in zip(timed, checked, methods))
         return io.NodeOutput(magi2.attach(model, out, added, blends), ui=ui.PreviewText(report))

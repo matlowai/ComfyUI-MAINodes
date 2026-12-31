@@ -1,0 +1,968 @@
+{
+ "id": "742a6df7-4a53-57e7-a6dc-181dda928b7c",
+ "revision": 0,
+ "last_node_id": 18,
+ "last_link_id": 18,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "UNETLoader",
+   "title": "Load Ideogram 4.6 Dev (BF16)",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    360,
+    110
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "MODEL",
+     "type": "MODEL",
+     "links": [
+      2,
+      5
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "UNETLoader"
+   },
+   "widgets_values": [
+    "ig4/ideogram_4.6_bf16.safetensors",
+    "default"
+   ],
+   "widgets_values_named": {
+    "unet_name": "ig4/ideogram_4.6_bf16.safetensors",
+    "weight_dtype": "default"
+   }
+  },
+  {
+   "id": 2,
+   "type": "CLIPLoader",
+   "title": "Load Qwen3-VL-8B (Ideogram 4)",
+   "pos": [
+    0,
+    160
+   ],
+   "size": [
+    360,
+    130
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "CLIP",
+     "type": "CLIP",
+     "links": [
+      1,
+      8
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CLIPLoader"
+   },
+   "widgets_values": [
+    "ig4/qwen3vl_8b_bf16.safetensors",
+    "ideogram4",
+    "default"
+   ],
+   "widgets_values_named": {
+    "clip_name": "ig4/qwen3vl_8b_bf16.safetensors",
+    "type": "ideogram4",
+    "device": "default"
+   }
+  },
+  {
+   "id": 3,
+   "type": "VAELoader",
+   "title": "Load Flux2 VAE",
+   "pos": [
+    0,
+    340
+   ],
+   "size": [
+    360,
+    80
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "VAE",
+     "type": "VAE",
+     "links": [
+      17
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "VAELoader"
+   },
+   "widgets_values": [
+    "flux2-vae.safetensors"
+   ],
+   "widgets_values_named": {
+    "vae_name": "flux2-vae.safetensors"
+   }
+  },
+  {
+   "id": 4,
+   "type": "MAIDialMake",
+   "title": "Make a well kept / derelict dial",
+   "pos": [
+    400,
+    0
+   ],
+   "size": [
+    420,
+    440
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": 1
+    },
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 2
+    }
+   ],
+   "outputs": [
+    {
+     "name": "dial",
+     "type": "DIAL",
+     "links": [
+      7
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIDialMake"
+   },
+   "widgets_values": [
+    "{subject}, freshly painted, clean and well kept. ||| {subject}, old and derelict, with crumbling walls, peeling paint and a collapsed roof.",
+    "A white cottage\nA wooden barn\nA garden shed\nA stone farmhouse\nA small chapel\nA boathouse",
+    "my_ig46_derelict",
+    "post_refiner (hook)",
+    true,
+    3,
+    "",
+    "",
+    "",
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    "unknown",
+    "",
+    "comfy/models/loras"
+   ],
+   "widgets_values_named": {
+    "pairs": "{subject}, freshly painted, clean and well kept. ||| {subject}, old and derelict, with crumbling walls, peeling paint and a collapsed roof.",
+    "subjects": "A white cottage\nA wooden barn\nA garden shed\nA stone farmhouse\nA small chapel\nA boathouse",
+    "name": "my_ig46_derelict",
+    "inject": "post_refiner (hook)",
+    "debias": true,
+    "nuisance_dims": 3,
+    "description": "",
+    "negative_label": "",
+    "positive_label": "",
+    "useful": 0.0,
+    "overcook": 0.0,
+    "negative_useful": 0.0,
+    "negative_overcook": 0.0,
+    "evidence": "unknown",
+    "pipeline": "",
+    "folder": "comfy/models/loras"
+   }
+  },
+  {
+   "id": 5,
+   "type": "SolidMask",
+   "title": "Mask: nothing (black)",
+   "pos": [
+    400,
+    500
+   ],
+   "size": [
+    300,
+    110
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": [
+      3
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SolidMask"
+   },
+   "widgets_values": [
+    0.0,
+    1024,
+    1024
+   ],
+   "widgets_values_named": {
+    "value": 0.0,
+    "width": 1024,
+    "height": 1024
+   }
+  },
+  {
+   "id": 6,
+   "type": "SolidMask",
+   "title": "Mask: left half (white)",
+   "pos": [
+    400,
+    660
+   ],
+   "size": [
+    300,
+    110
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": [
+      4
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SolidMask"
+   },
+   "widgets_values": [
+    1.0,
+    512,
+    1024
+   ],
+   "widgets_values_named": {
+    "value": 1.0,
+    "width": 512,
+    "height": 1024
+   }
+  },
+  {
+   "id": 7,
+   "type": "MaskComposite",
+   "title": "Left half only (or load your own mask)",
+   "pos": [
+    740,
+    500
+   ],
+   "size": [
+    300,
+    150
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "destination",
+     "type": "MASK",
+     "link": 3
+    },
+    {
+     "name": "source",
+     "type": "MASK",
+     "link": 4
+    }
+   ],
+   "outputs": [
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": [
+      6
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MaskComposite"
+   },
+   "widgets_values": [
+    0,
+    0,
+    "add"
+   ],
+   "widgets_values_named": {
+    "x": 0,
+    "y": 0,
+    "operation": "add"
+   }
+  },
+  {
+   "id": 8,
+   "type": "MAIDialRack",
+   "title": "Dial Rack: acts only inside the mask",
+   "pos": [
+    860,
+    0
+   ],
+   "size": [
+    640,
+    260
+   ],
+   "flags": {},
+   "order": 7,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 5
+    },
+    {
+     "name": "curve_audio",
+     "type": "AUDIO",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "hold_map",
+     "type": "STRING",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "mask",
+     "type": "MASK",
+     "link": 6,
+     "shape": 7
+    },
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "dials.dial_0",
+     "type": "DIAL",
+     "link": 7,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "MODEL",
+     "type": "MODEL",
+     "links": [
+      9
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIDialRack"
+   },
+   "widgets_values": [
+    "[{\"on\": true, \"input\": \"dial_0\", \"strength\": 3, \"solo\": false}]",
+    "",
+    ""
+   ],
+   "widgets_values_named": {
+    "rack": "[{\"on\": true, \"input\": \"dial_0\", \"strength\": 3, \"solo\": false}]",
+    "mask_words": ""
+   }
+  },
+  {
+   "id": 9,
+   "type": "CLIPTextEncode",
+   "title": "Prompt",
+   "pos": [
+    1560,
+    330
+   ],
+   "size": [
+    500,
+    150
+   ],
+   "flags": {},
+   "order": 8,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": 8
+    }
+   ],
+   "outputs": [
+    {
+     "name": "CONDITIONING",
+     "type": "CONDITIONING",
+     "links": [
+      10
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CLIPTextEncode"
+   },
+   "widgets_values": [
+    "Two identical small white cottages side by side in a green meadow on a clear summer day, one on the left and one on the right, a wooden fence between them, photograph."
+   ],
+   "widgets_values_named": {
+    "text": "Two identical small white cottages side by side in a green meadow on a clear summer day, one on the left and one on the right, a wooden fence between them, photograph."
+   }
+  },
+  {
+   "id": 10,
+   "type": "RandomNoise",
+   "title": "Seed",
+   "pos": [
+    1560,
+    520
+   ],
+   "size": [
+    300,
+    90
+   ],
+   "flags": {},
+   "order": 9,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "NOISE",
+     "type": "NOISE",
+     "links": [
+      11
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "RandomNoise"
+   },
+   "widgets_values": [
+    11,
+    "fixed"
+   ],
+   "widgets_values_named": {
+    "noise_seed": 11
+   }
+  },
+  {
+   "id": 11,
+   "type": "BasicGuider",
+   "title": "Guider (CFG 1)",
+   "pos": [
+    2120,
+    170
+   ],
+   "size": [
+    300,
+    60
+   ],
+   "flags": {},
+   "order": 10,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 9
+    },
+    {
+     "name": "conditioning",
+     "type": "CONDITIONING",
+     "link": 10
+    }
+   ],
+   "outputs": [
+    {
+     "name": "GUIDER",
+     "type": "GUIDER",
+     "links": [
+      12
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "BasicGuider"
+   },
+   "widgets_values": [],
+   "widgets_values_named": {}
+  },
+  {
+   "id": 12,
+   "type": "KSamplerSelect",
+   "title": "Sampler: euler",
+   "pos": [
+    1880,
+    520
+   ],
+   "size": [
+    300,
+    70
+   ],
+   "flags": {},
+   "order": 11,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "SAMPLER",
+     "type": "SAMPLER",
+     "links": [
+      13
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "KSamplerSelect"
+   },
+   "widgets_values": [
+    "euler"
+   ],
+   "widgets_values_named": {
+    "sampler_name": "euler"
+   }
+  },
+  {
+   "id": 13,
+   "type": "Ideogram4Scheduler",
+   "title": "12-step schedule",
+   "pos": [
+    1560,
+    650
+   ],
+   "size": [
+    300,
+    180
+   ],
+   "flags": {},
+   "order": 12,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "SIGMAS",
+     "type": "SIGMAS",
+     "links": [
+      14
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "Ideogram4Scheduler"
+   },
+   "widgets_values": [
+    12,
+    1024,
+    1024,
+    1.25,
+    2.25,
+    0.25
+   ],
+   "widgets_values_named": {
+    "steps": 12,
+    "width": 1024,
+    "height": 1024,
+    "mu": 1.25,
+    "std": 2.25,
+    "alpha": 0.25
+   }
+  },
+  {
+   "id": 14,
+   "type": "EmptyFlux2LatentImage",
+   "title": "1024 x 1024",
+   "pos": [
+    1880,
+    650
+   ],
+   "size": [
+    300,
+    110
+   ],
+   "flags": {},
+   "order": 13,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "LATENT",
+     "type": "LATENT",
+     "links": [
+      15
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "EmptyFlux2LatentImage"
+   },
+   "widgets_values": [
+    1024,
+    1024,
+    1
+   ],
+   "widgets_values_named": {
+    "width": 1024,
+    "height": 1024,
+    "batch_size": 1
+   }
+  },
+  {
+   "id": 15,
+   "type": "SamplerCustomAdvanced",
+   "title": "Sampler",
+   "pos": [
+    2120,
+    0
+   ],
+   "size": [
+    300,
+    120
+   ],
+   "flags": {},
+   "order": 14,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "noise",
+     "type": "NOISE",
+     "link": 11
+    },
+    {
+     "name": "guider",
+     "type": "GUIDER",
+     "link": 12
+    },
+    {
+     "name": "sampler",
+     "type": "SAMPLER",
+     "link": 13
+    },
+    {
+     "name": "sigmas",
+     "type": "SIGMAS",
+     "link": 14
+    },
+    {
+     "name": "latent_image",
+     "type": "LATENT",
+     "link": 15
+    }
+   ],
+   "outputs": [
+    {
+     "name": "output",
+     "type": "LATENT",
+     "links": [
+      16
+     ]
+    },
+    {
+     "name": "denoised_output",
+     "type": "LATENT",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SamplerCustomAdvanced"
+   },
+   "widgets_values": [],
+   "widgets_values_named": {}
+  },
+  {
+   "id": 16,
+   "type": "VAEDecode",
+   "title": "Decode",
+   "pos": [
+    2120,
+    280
+   ],
+   "size": [
+    300,
+    60
+   ],
+   "flags": {},
+   "order": 15,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "samples",
+     "type": "LATENT",
+     "link": 16
+    },
+    {
+     "name": "vae",
+     "type": "VAE",
+     "link": 17
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      18
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "VAEDecode"
+   },
+   "widgets_values": [],
+   "widgets_values_named": {}
+  },
+  {
+   "id": 17,
+   "type": "MAIImageOut",
+   "title": "Save",
+   "pos": [
+    2460,
+    0
+   ],
+   "size": [
+    420,
+    460
+   ],
+   "flags": {},
+   "order": 16,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 18
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIImageOut"
+   },
+   "widgets_values": [
+    "dials_ig46_masked_dial",
+    "",
+    "",
+    "auto",
+    true
+   ],
+   "widgets_values_named": {
+    "filename_prefix": "dials_ig46_masked_dial",
+    "provider": "",
+    "system_version": "",
+    "ai_action": "auto",
+    "embed_workflow": true
+   }
+  },
+  {
+   "id": 18,
+   "type": "Note",
+   "title": "Read me",
+   "pos": [
+    0,
+    -300
+   ],
+   "size": [
+    900,
+    250
+   ],
+   "flags": {},
+   "order": 17,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "properties": {},
+   "widgets_values": [
+    "ALPHA. A dial in one part of the picture, through the model's own self-attention (one extra copy of the prompt, no second pass).\n\nWhite in the mask reads the dial, black reads your prompt as written, grey is in between. Here the left cottage turns derelict and the right one stays.\n\nUse any mask: Load Image (as Mask), SAM, or paint one. Things that belong to one object stay inside the mask; light and weather spread. To try a word instead of a mask, disconnect the mask, type e.g. face into mask_words and connect clip (experimental: faces work, coats barely)."
+   ]
+  }
+ ],
+ "links": [
+  [
+   1,
+   2,
+   0,
+   4,
+   0,
+   "CLIP"
+  ],
+  [
+   2,
+   1,
+   0,
+   4,
+   1,
+   "MODEL"
+  ],
+  [
+   3,
+   5,
+   0,
+   7,
+   0,
+   "MASK"
+  ],
+  [
+   4,
+   6,
+   0,
+   7,
+   1,
+   "MASK"
+  ],
+  [
+   5,
+   1,
+   0,
+   8,
+   0,
+   "MODEL"
+  ],
+  [
+   6,
+   7,
+   0,
+   8,
+   3,
+   "MASK"
+  ],
+  [
+   7,
+   4,
+   0,
+   8,
+   5,
+   "DIAL"
+  ],
+  [
+   8,
+   2,
+   0,
+   9,
+   0,
+   "CLIP"
+  ],
+  [
+   9,
+   8,
+   0,
+   11,
+   0,
+   "MODEL"
+  ],
+  [
+   10,
+   9,
+   0,
+   11,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   11,
+   10,
+   0,
+   15,
+   0,
+   "NOISE"
+  ],
+  [
+   12,
+   11,
+   0,
+   15,
+   1,
+   "GUIDER"
+  ],
+  [
+   13,
+   12,
+   0,
+   15,
+   2,
+   "SAMPLER"
+  ],
+  [
+   14,
+   13,
+   0,
+   15,
+   3,
+   "SIGMAS"
+  ],
+  [
+   15,
+   14,
+   0,
+   15,
+   4,
+   "LATENT"
+  ],
+  [
+   16,
+   15,
+   0,
+   16,
+   0,
+   "LATENT"
+  ],
+  [
+   17,
+   3,
+   0,
+   16,
+   1,
+   "VAE"
+  ],
+  [
+   18,
+   16,
+   0,
+   17,
+   0,
+   "IMAGE"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 0.6,
+   "offset": [
+    60,
+    360
+   ]
+  }
+ },
+ "version": 0.4
+}

@@ -223,6 +223,10 @@ the de-roped clip before it is saved. Same layout as ComfyUI-Dials' `dials_pika_
 | Prompt set | [dials_prompt_set_pika_derope.json](../examples/dials/dials_prompt_set_pika_derope.json) | [api](../examples/dials/dials_prompt_set_pika_derope_api.json) | Make Dial with weighted `+`/`-` prompt lines (night rain, neon, mist vs bright midday) wired into the rack at +1 |
 | Ideogram 4.6 Concept Rack | [dials_ig46_concept_rack.json](../examples/dials/dials_ig46_concept_rack.json) | [api](../examples/dials/dials_ig46_concept_rack_api.json) | Ideogram 4.6 5-step Native Graft (`MAIDialTurboUnclamp`) + `MAIDialRack` with `dials/ig46_sinister.safetensors` (+2.5); bypass Turbo Unclamp for 12-step Native |
 | Ideogram 4.6 Basins | [dials_ig46_native_graft_5s_basins.json](../examples/dials/dials_ig46_native_graft_5s_basins.json) | [api](../examples/dials/dials_ig46_native_graft_5s_basins_api.json) | Ideogram 4.6 5-step Native Graft + Early Spatial and Late Style `MAIDialBasinRack` nodes |
+| Ideogram 4.6 Picture Dial | [dials_ig46_picture_dial.json](../examples/dials/dials_ig46_picture_dial.json) | [api](../examples/dials/dials_ig46_picture_dial_api.json) | A day / night dial made from 3 picture pairs ([pictures](../examples/dials/pictures/): copy them to `input/`), rack at +6 |
+| Ideogram 4.6 Masked Dial | [dials_ig46_masked_dial.json](../examples/dials/dials_ig46_masked_dial.json) | [api](../examples/dials/dials_ig46_masked_dial_api.json) | A derelict dial on the left half only: one cottage falls apart, the other stays |
+| MAGI-2 Masked Dial (alpha) | [dials_magi2_masked_dial.json](../examples/dials/dials_magi2_masked_dial.json) | [api](../examples/dials/dials_magi2_masked_dial_api.json) | The same on video, 640x352, 2 s; needs the MAGI-2-ComfyUI pack |
+| MAGI-2 Ink Pulse (alpha) | [dials_magi2_ink_pulse.json](../examples/dials/dials_magi2_ink_pulse.json) | [api](../examples/dials/dials_magi2_ink_pulse_api.json) | An impact-frame dial that switches on for half a second as two katanas meet, 832x480, 5 s |
 
 Model filenames are the plain names ComfyUI-Dials uses; pick your local files in the loaders. The picture example's
 folder loader is KJNodes' Load Images From Folder; put your own matched A and B pictures in two folders.
@@ -330,7 +334,8 @@ Default or Flash H8 (MAGI-2). These stop with an error. Tests: `tests/test_dial_
 
 A clip-time curve can run two ways, set by `"method"` in the row's `time`. **attention** (default) lets each moment read the dialled prompt as
 much as the curve says and adds no model calls; the ink pulse took 1.15x the time of the clip without a dial. **blend** is H3's way, two
-predictions mixed per latent frame, at 1.9x; it kept the opening pose closer to the clip without a dial. Set `"steps"` to the sampler's step count for a pulse.
+predictions mixed per latent frame, at 1.9x; it kept the opening pose closer to the clip without a dial. The curve editor offers both as **fast** and **blend**. A curve on MAGI-2 is on for every step unless `"steps"` says otherwise. Example:
+[dials_magi2_ink_pulse.json](../examples/dials/dials_magi2_ink_pulse.json); clips on the [Dials page](https://matlowai.github.io/ComfyUI-Dials/magi2.html).
 
 *MAGI-2 Load Model → **MAGI-2 Dial Rack** → MAGI-2 Sampler.* Make dials with **MAGI-2 Make Dial**: it runs only the text encoder and
 reads one small matrix from the checkpoint, so the 482B video model is never loaded. **From Pictures** and **From Videos** go through

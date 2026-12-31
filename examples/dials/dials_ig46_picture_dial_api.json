@@ -1,0 +1,279 @@
+{
+ "1": {
+  "inputs": {
+   "unet_name": "ig4/ideogram_4.6_bf16.safetensors",
+   "weight_dtype": "default"
+  },
+  "class_type": "UNETLoader",
+  "_meta": {
+   "title": "Load Ideogram 4.6 Dev (BF16)"
+  }
+ },
+ "2": {
+  "inputs": {
+   "clip_name": "ig4/qwen3vl_8b_bf16.safetensors",
+   "type": "ideogram4",
+   "device": "default"
+  },
+  "class_type": "CLIPLoader",
+  "_meta": {
+   "title": "Load Qwen3-VL-8B (Ideogram 4)"
+  }
+ },
+ "3": {
+  "inputs": {
+   "vae_name": "flux2-vae.safetensors"
+  },
+  "class_type": "VAELoader",
+  "_meta": {
+   "title": "Load Flux2 VAE"
+  }
+ },
+ "4": {
+  "inputs": {
+   "image": "dial_farmhouse_day.jpg"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "day: farmhouse"
+  }
+ },
+ "5": {
+  "inputs": {
+   "image": "dial_farmhouse_night.jpg"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "night: farmhouse"
+  }
+ },
+ "6": {
+  "inputs": {
+   "image": "dial_street_day.jpg"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "day: street"
+  }
+ },
+ "7": {
+  "inputs": {
+   "image": "dial_street_night.jpg"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "night: street"
+  }
+ },
+ "8": {
+  "inputs": {
+   "image": "dial_harbour_day.jpg"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "day: harbour"
+  }
+ },
+ "9": {
+  "inputs": {
+   "image": "dial_harbour_night.jpg"
+  },
+  "class_type": "LoadImage",
+  "_meta": {
+   "title": "night: harbour"
+  }
+ },
+ "10": {
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "model": [
+    "1",
+    0
+   ],
+   "name": "my_ig46_day_night",
+   "framing": "look",
+   "negative_label": "day",
+   "positive_label": "night",
+   "evidence": "unknown",
+   "useful": 0.0,
+   "overcook": 0.0,
+   "group_a.a0": [
+    "4",
+    0
+   ],
+   "group_b.b0": [
+    "5",
+    0
+   ],
+   "group_a.a1": [
+    "6",
+    0
+   ],
+   "group_b.b1": [
+    "7",
+    0
+   ],
+   "group_a.a2": [
+    "8",
+    0
+   ],
+   "group_b.b2": [
+    "9",
+    0
+   ]
+  },
+  "class_type": "MAIDialMakeFromPictures",
+  "_meta": {
+   "title": "Make a day / night dial from 3 picture pairs"
+  }
+ },
+ "11": {
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "rack": "[{\"on\": true, \"input\": \"dial_0\", \"strength\": 6, \"solo\": false}]",
+   "dials.dial_0": [
+    "10",
+    0
+   ]
+  },
+  "class_type": "MAIDialRack",
+  "_meta": {
+   "title": "Dial Rack: + is night, - is day"
+  }
+ },
+ "12": {
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "A lighthouse on a rocky coast with a small red car parked beside it, photograph."
+  },
+  "class_type": "CLIPTextEncode",
+  "_meta": {
+   "title": "Prompt"
+  }
+ },
+ "13": {
+  "inputs": {
+   "noise_seed": 21
+  },
+  "class_type": "RandomNoise",
+  "_meta": {
+   "title": "Seed"
+  }
+ },
+ "14": {
+  "inputs": {
+   "model": [
+    "11",
+    0
+   ],
+   "conditioning": [
+    "12",
+    0
+   ]
+  },
+  "class_type": "BasicGuider",
+  "_meta": {
+   "title": "Guider (CFG 1)"
+  }
+ },
+ "15": {
+  "inputs": {
+   "sampler_name": "euler"
+  },
+  "class_type": "KSamplerSelect",
+  "_meta": {
+   "title": "Sampler: euler"
+  }
+ },
+ "16": {
+  "inputs": {
+   "steps": 12,
+   "width": 1024,
+   "height": 1024,
+   "mu": 1.25,
+   "std": 2.25,
+   "alpha": 0.25
+  },
+  "class_type": "Ideogram4Scheduler",
+  "_meta": {
+   "title": "12-step schedule"
+  }
+ },
+ "17": {
+  "inputs": {
+   "width": 1024,
+   "height": 1024,
+   "batch_size": 1
+  },
+  "class_type": "EmptyFlux2LatentImage",
+  "_meta": {
+   "title": "1024 x 1024"
+  }
+ },
+ "18": {
+  "inputs": {
+   "noise": [
+    "13",
+    0
+   ],
+   "guider": [
+    "14",
+    0
+   ],
+   "sampler": [
+    "15",
+    0
+   ],
+   "sigmas": [
+    "16",
+    0
+   ],
+   "latent_image": [
+    "17",
+    0
+   ]
+  },
+  "class_type": "SamplerCustomAdvanced",
+  "_meta": {
+   "title": "Sampler"
+  }
+ },
+ "19": {
+  "inputs": {
+   "samples": [
+    "18",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "class_type": "VAEDecode",
+  "_meta": {
+   "title": "Decode"
+  }
+ },
+ "20": {
+  "inputs": {
+   "images": [
+    "19",
+    0
+   ],
+   "filename_prefix": "dials_ig46_picture_dial"
+  },
+  "class_type": "MAIImageOut",
+  "_meta": {
+   "title": "Save"
+  }
+ }
+}

@@ -1,0 +1,1158 @@
+{
+ "id": "8badd1ca-7ab3-5acb-936e-a99f8464adc1",
+ "revision": 0,
+ "last_node_id": 21,
+ "last_link_id": 21,
+ "nodes": [
+  {
+   "id": 1,
+   "type": "UNETLoader",
+   "title": "Load Ideogram 4.6 Dev (BF16)",
+   "pos": [
+    0,
+    0
+   ],
+   "size": [
+    360,
+    110
+   ],
+   "flags": {},
+   "order": 0,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "MODEL",
+     "type": "MODEL",
+     "links": [
+      2,
+      9
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "UNETLoader"
+   },
+   "widgets_values": [
+    "ig4/ideogram_4.6_bf16.safetensors",
+    "default"
+   ],
+   "widgets_values_named": {
+    "unet_name": "ig4/ideogram_4.6_bf16.safetensors",
+    "weight_dtype": "default"
+   }
+  },
+  {
+   "id": 2,
+   "type": "CLIPLoader",
+   "title": "Load Qwen3-VL-8B (Ideogram 4)",
+   "pos": [
+    0,
+    160
+   ],
+   "size": [
+    360,
+    130
+   ],
+   "flags": {},
+   "order": 1,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "CLIP",
+     "type": "CLIP",
+     "links": [
+      1,
+      11
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CLIPLoader"
+   },
+   "widgets_values": [
+    "ig4/qwen3vl_8b_bf16.safetensors",
+    "ideogram4",
+    "default"
+   ],
+   "widgets_values_named": {
+    "clip_name": "ig4/qwen3vl_8b_bf16.safetensors",
+    "type": "ideogram4",
+    "device": "default"
+   }
+  },
+  {
+   "id": 3,
+   "type": "VAELoader",
+   "title": "Load Flux2 VAE",
+   "pos": [
+    0,
+    340
+   ],
+   "size": [
+    360,
+    80
+   ],
+   "flags": {},
+   "order": 2,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "VAE",
+     "type": "VAE",
+     "links": [
+      20
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "VAELoader"
+   },
+   "widgets_values": [
+    "flux2-vae.safetensors"
+   ],
+   "widgets_values_named": {
+    "vae_name": "flux2-vae.safetensors"
+   }
+  },
+  {
+   "id": 4,
+   "type": "LoadImage",
+   "title": "day: farmhouse",
+   "pos": [
+    0,
+    480
+   ],
+   "size": [
+    280,
+    330
+   ],
+   "flags": {},
+   "order": 3,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      3
+     ]
+    },
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadImage"
+   },
+   "widgets_values": [
+    "dial_farmhouse_day.jpg",
+    "image"
+   ],
+   "widgets_values_named": {
+    "image": "dial_farmhouse_day.jpg"
+   }
+  },
+  {
+   "id": 5,
+   "type": "LoadImage",
+   "title": "night: farmhouse",
+   "pos": [
+    0,
+    860
+   ],
+   "size": [
+    280,
+    330
+   ],
+   "flags": {},
+   "order": 4,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      4
+     ]
+    },
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadImage"
+   },
+   "widgets_values": [
+    "dial_farmhouse_night.jpg",
+    "image"
+   ],
+   "widgets_values_named": {
+    "image": "dial_farmhouse_night.jpg"
+   }
+  },
+  {
+   "id": 6,
+   "type": "LoadImage",
+   "title": "day: street",
+   "pos": [
+    300,
+    480
+   ],
+   "size": [
+    280,
+    330
+   ],
+   "flags": {},
+   "order": 5,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      5
+     ]
+    },
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadImage"
+   },
+   "widgets_values": [
+    "dial_street_day.jpg",
+    "image"
+   ],
+   "widgets_values_named": {
+    "image": "dial_street_day.jpg"
+   }
+  },
+  {
+   "id": 7,
+   "type": "LoadImage",
+   "title": "night: street",
+   "pos": [
+    300,
+    860
+   ],
+   "size": [
+    280,
+    330
+   ],
+   "flags": {},
+   "order": 6,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      6
+     ]
+    },
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadImage"
+   },
+   "widgets_values": [
+    "dial_street_night.jpg",
+    "image"
+   ],
+   "widgets_values_named": {
+    "image": "dial_street_night.jpg"
+   }
+  },
+  {
+   "id": 8,
+   "type": "LoadImage",
+   "title": "day: harbour",
+   "pos": [
+    600,
+    480
+   ],
+   "size": [
+    280,
+    330
+   ],
+   "flags": {},
+   "order": 7,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      7
+     ]
+    },
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadImage"
+   },
+   "widgets_values": [
+    "dial_harbour_day.jpg",
+    "image"
+   ],
+   "widgets_values_named": {
+    "image": "dial_harbour_day.jpg"
+   }
+  },
+  {
+   "id": 9,
+   "type": "LoadImage",
+   "title": "night: harbour",
+   "pos": [
+    600,
+    860
+   ],
+   "size": [
+    280,
+    330
+   ],
+   "flags": {},
+   "order": 8,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      8
+     ]
+    },
+    {
+     "name": "MASK",
+     "type": "MASK",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "LoadImage"
+   },
+   "widgets_values": [
+    "dial_harbour_night.jpg",
+    "image"
+   ],
+   "widgets_values_named": {
+    "image": "dial_harbour_night.jpg"
+   }
+  },
+  {
+   "id": 10,
+   "type": "MAIDialMakeFromPictures",
+   "title": "Make a day / night dial from 3 picture pairs",
+   "pos": [
+    400,
+    0
+   ],
+   "size": [
+    420,
+    440
+   ],
+   "flags": {},
+   "order": 9,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": 1
+    },
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 2
+    },
+    {
+     "name": "pictures_a",
+     "type": "IMAGE",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "pictures_b",
+     "type": "IMAGE",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "group_a.a0",
+     "type": "IMAGE",
+     "link": 3,
+     "shape": 7
+    },
+    {
+     "name": "group_b.b0",
+     "type": "IMAGE",
+     "link": 4,
+     "shape": 7
+    },
+    {
+     "name": "group_a.a1",
+     "type": "IMAGE",
+     "link": 5,
+     "shape": 7
+    },
+    {
+     "name": "group_b.b1",
+     "type": "IMAGE",
+     "link": 6,
+     "shape": 7
+    },
+    {
+     "name": "group_a.a2",
+     "type": "IMAGE",
+     "link": 7,
+     "shape": 7
+    },
+    {
+     "name": "group_b.b2",
+     "type": "IMAGE",
+     "link": 8,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "dial",
+     "type": "DIAL",
+     "links": [
+      10
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIDialMakeFromPictures"
+   },
+   "widgets_values": [
+    "A video in the style and content of <Picture 1>.",
+    "my_ig46_day_night",
+    true,
+    3,
+    "",
+    "day",
+    "night",
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    "unknown",
+    "",
+    "look",
+    "none",
+    "none"
+   ],
+   "widgets_values_named": {
+    "prompt": "A video in the style and content of <Picture 1>.",
+    "name": "my_ig46_day_night",
+    "debias": true,
+    "nuisance_dims": 3,
+    "description": "",
+    "negative_label": "day",
+    "positive_label": "night",
+    "useful": 0.0,
+    "overcook": 0.0,
+    "negative_useful": 0.0,
+    "negative_overcook": 0.0,
+    "evidence": "unknown",
+    "pipeline": "",
+    "framing": "look",
+    "folder_a": "none",
+    "folder_b": "none"
+   }
+  },
+  {
+   "id": 11,
+   "type": "MAIDialRack",
+   "title": "Dial Rack: + is night, - is day",
+   "pos": [
+    860,
+    0
+   ],
+   "size": [
+    640,
+    260
+   ],
+   "flags": {},
+   "order": 10,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 9
+    },
+    {
+     "name": "curve_audio",
+     "type": "AUDIO",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "hold_map",
+     "type": "STRING",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "mask",
+     "type": "MASK",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": null,
+     "shape": 7
+    },
+    {
+     "name": "dials.dial_0",
+     "type": "DIAL",
+     "link": 10,
+     "shape": 7
+    }
+   ],
+   "outputs": [
+    {
+     "name": "MODEL",
+     "type": "MODEL",
+     "links": [
+      12
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIDialRack"
+   },
+   "widgets_values": [
+    "[{\"on\": true, \"input\": \"dial_0\", \"strength\": 6, \"solo\": false}]",
+    "",
+    ""
+   ],
+   "widgets_values_named": {
+    "rack": "[{\"on\": true, \"input\": \"dial_0\", \"strength\": 6, \"solo\": false}]",
+    "mask_words": ""
+   }
+  },
+  {
+   "id": 12,
+   "type": "CLIPTextEncode",
+   "title": "Prompt",
+   "pos": [
+    1560,
+    330
+   ],
+   "size": [
+    500,
+    150
+   ],
+   "flags": {},
+   "order": 11,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "clip",
+     "type": "CLIP",
+     "link": 11
+    }
+   ],
+   "outputs": [
+    {
+     "name": "CONDITIONING",
+     "type": "CONDITIONING",
+     "links": [
+      13
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "CLIPTextEncode"
+   },
+   "widgets_values": [
+    "A lighthouse on a rocky coast with a small red car parked beside it, photograph."
+   ],
+   "widgets_values_named": {
+    "text": "A lighthouse on a rocky coast with a small red car parked beside it, photograph."
+   }
+  },
+  {
+   "id": 13,
+   "type": "RandomNoise",
+   "title": "Seed",
+   "pos": [
+    1560,
+    520
+   ],
+   "size": [
+    300,
+    90
+   ],
+   "flags": {},
+   "order": 12,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "NOISE",
+     "type": "NOISE",
+     "links": [
+      14
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "RandomNoise"
+   },
+   "widgets_values": [
+    21,
+    "fixed"
+   ],
+   "widgets_values_named": {
+    "noise_seed": 21
+   }
+  },
+  {
+   "id": 14,
+   "type": "BasicGuider",
+   "title": "Guider (CFG 1)",
+   "pos": [
+    2120,
+    170
+   ],
+   "size": [
+    300,
+    60
+   ],
+   "flags": {},
+   "order": 13,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "model",
+     "type": "MODEL",
+     "link": 12
+    },
+    {
+     "name": "conditioning",
+     "type": "CONDITIONING",
+     "link": 13
+    }
+   ],
+   "outputs": [
+    {
+     "name": "GUIDER",
+     "type": "GUIDER",
+     "links": [
+      15
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "BasicGuider"
+   },
+   "widgets_values": [],
+   "widgets_values_named": {}
+  },
+  {
+   "id": 15,
+   "type": "KSamplerSelect",
+   "title": "Sampler: euler",
+   "pos": [
+    1880,
+    520
+   ],
+   "size": [
+    300,
+    70
+   ],
+   "flags": {},
+   "order": 14,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "SAMPLER",
+     "type": "SAMPLER",
+     "links": [
+      16
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "KSamplerSelect"
+   },
+   "widgets_values": [
+    "euler"
+   ],
+   "widgets_values_named": {
+    "sampler_name": "euler"
+   }
+  },
+  {
+   "id": 16,
+   "type": "Ideogram4Scheduler",
+   "title": "12-step schedule",
+   "pos": [
+    1560,
+    650
+   ],
+   "size": [
+    300,
+    180
+   ],
+   "flags": {},
+   "order": 15,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "SIGMAS",
+     "type": "SIGMAS",
+     "links": [
+      17
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "Ideogram4Scheduler"
+   },
+   "widgets_values": [
+    12,
+    1024,
+    1024,
+    1.25,
+    2.25,
+    0.25
+   ],
+   "widgets_values_named": {
+    "steps": 12,
+    "width": 1024,
+    "height": 1024,
+    "mu": 1.25,
+    "std": 2.25,
+    "alpha": 0.25
+   }
+  },
+  {
+   "id": 17,
+   "type": "EmptyFlux2LatentImage",
+   "title": "1024 x 1024",
+   "pos": [
+    1880,
+    650
+   ],
+   "size": [
+    300,
+    110
+   ],
+   "flags": {},
+   "order": 16,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [
+    {
+     "name": "LATENT",
+     "type": "LATENT",
+     "links": [
+      18
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "EmptyFlux2LatentImage"
+   },
+   "widgets_values": [
+    1024,
+    1024,
+    1
+   ],
+   "widgets_values_named": {
+    "width": 1024,
+    "height": 1024,
+    "batch_size": 1
+   }
+  },
+  {
+   "id": 18,
+   "type": "SamplerCustomAdvanced",
+   "title": "Sampler",
+   "pos": [
+    2120,
+    0
+   ],
+   "size": [
+    300,
+    120
+   ],
+   "flags": {},
+   "order": 17,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "noise",
+     "type": "NOISE",
+     "link": 14
+    },
+    {
+     "name": "guider",
+     "type": "GUIDER",
+     "link": 15
+    },
+    {
+     "name": "sampler",
+     "type": "SAMPLER",
+     "link": 16
+    },
+    {
+     "name": "sigmas",
+     "type": "SIGMAS",
+     "link": 17
+    },
+    {
+     "name": "latent_image",
+     "type": "LATENT",
+     "link": 18
+    }
+   ],
+   "outputs": [
+    {
+     "name": "output",
+     "type": "LATENT",
+     "links": [
+      19
+     ]
+    },
+    {
+     "name": "denoised_output",
+     "type": "LATENT",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "SamplerCustomAdvanced"
+   },
+   "widgets_values": [],
+   "widgets_values_named": {}
+  },
+  {
+   "id": 19,
+   "type": "VAEDecode",
+   "title": "Decode",
+   "pos": [
+    2120,
+    280
+   ],
+   "size": [
+    300,
+    60
+   ],
+   "flags": {},
+   "order": 18,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "samples",
+     "type": "LATENT",
+     "link": 19
+    },
+    {
+     "name": "vae",
+     "type": "VAE",
+     "link": 20
+    }
+   ],
+   "outputs": [
+    {
+     "name": "IMAGE",
+     "type": "IMAGE",
+     "links": [
+      21
+     ]
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "VAEDecode"
+   },
+   "widgets_values": [],
+   "widgets_values_named": {}
+  },
+  {
+   "id": 20,
+   "type": "MAIImageOut",
+   "title": "Save",
+   "pos": [
+    2460,
+    0
+   ],
+   "size": [
+    420,
+    460
+   ],
+   "flags": {},
+   "order": 19,
+   "mode": 0,
+   "inputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "link": 21
+    }
+   ],
+   "outputs": [
+    {
+     "name": "images",
+     "type": "IMAGE",
+     "links": []
+    }
+   ],
+   "properties": {
+    "Node name for S&R": "MAIImageOut"
+   },
+   "widgets_values": [
+    "dials_ig46_picture_dial",
+    "",
+    "",
+    "auto",
+    true
+   ],
+   "widgets_values_named": {
+    "filename_prefix": "dials_ig46_picture_dial",
+    "provider": "",
+    "system_version": "",
+    "ai_action": "auto",
+    "embed_workflow": true
+   }
+  },
+  {
+   "id": 21,
+   "type": "Note",
+   "title": "Read me",
+   "pos": [
+    0,
+    -300
+   ],
+   "size": [
+    900,
+    250
+   ],
+   "flags": {},
+   "order": 20,
+   "mode": 0,
+   "inputs": [],
+   "outputs": [],
+   "properties": {},
+   "widgets_values": [
+    "ALPHA. A dial made from your own pictures, for Ideogram 4.6.\n\n1. Copy the six pictures from examples/dials/pictures/ into ComfyUI/input, or load your own pairs: same framing, only one thing different.\n2. Pick your model files in the three loaders.\n3. Drag the slider: +6 is night, -6 is day. Picture dials need more strength than text dials here (about 6 with framing 'look', 9 with 'content', where a text dial needs 3).\n\nThe dial is saved as models/loras/dials/my_ig46_day_night.safetensors, so later you can load it in any rack."
+   ]
+  }
+ ],
+ "links": [
+  [
+   1,
+   2,
+   0,
+   10,
+   0,
+   "CLIP"
+  ],
+  [
+   2,
+   1,
+   0,
+   10,
+   1,
+   "MODEL"
+  ],
+  [
+   3,
+   4,
+   0,
+   10,
+   4,
+   "IMAGE"
+  ],
+  [
+   4,
+   5,
+   0,
+   10,
+   5,
+   "IMAGE"
+  ],
+  [
+   5,
+   6,
+   0,
+   10,
+   6,
+   "IMAGE"
+  ],
+  [
+   6,
+   7,
+   0,
+   10,
+   7,
+   "IMAGE"
+  ],
+  [
+   7,
+   8,
+   0,
+   10,
+   8,
+   "IMAGE"
+  ],
+  [
+   8,
+   9,
+   0,
+   10,
+   9,
+   "IMAGE"
+  ],
+  [
+   9,
+   1,
+   0,
+   11,
+   0,
+   "MODEL"
+  ],
+  [
+   10,
+   10,
+   0,
+   11,
+   5,
+   "DIAL"
+  ],
+  [
+   11,
+   2,
+   0,
+   12,
+   0,
+   "CLIP"
+  ],
+  [
+   12,
+   11,
+   0,
+   14,
+   0,
+   "MODEL"
+  ],
+  [
+   13,
+   12,
+   0,
+   14,
+   1,
+   "CONDITIONING"
+  ],
+  [
+   14,
+   13,
+   0,
+   18,
+   0,
+   "NOISE"
+  ],
+  [
+   15,
+   14,
+   0,
+   18,
+   1,
+   "GUIDER"
+  ],
+  [
+   16,
+   15,
+   0,
+   18,
+   2,
+   "SAMPLER"
+  ],
+  [
+   17,
+   16,
+   0,
+   18,
+   3,
+   "SIGMAS"
+  ],
+  [
+   18,
+   17,
+   0,
+   18,
+   4,
+   "LATENT"
+  ],
+  [
+   19,
+   18,
+   0,
+   19,
+   0,
+   "LATENT"
+  ],
+  [
+   20,
+   3,
+   0,
+   19,
+   1,
+   "VAE"
+  ],
+  [
+   21,
+   19,
+   0,
+   20,
+   0,
+   "IMAGE"
+  ]
+ ],
+ "groups": [],
+ "config": {},
+ "extra": {
+  "ds": {
+   "scale": 0.6,
+   "offset": [
+    60,
+    360
+   ]
+  }
+ },
+ "version": 0.4
+}
