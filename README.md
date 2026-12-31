@@ -205,6 +205,10 @@ existing installs.
 
 ## Signed saves
 
+**Sharing an export without its ComfyUI workflow?** Turn off `embed_workflow` on MAI Video Out, MAI Video Out (VIDEO) or MAI Image Out. It defaults to on for existing workflows. ComfyUI’s `--disable-metadata` and Snap’s metadata-off mode still take precedence.
+
+This controls the embedded prompt, workflow and extra tags from this save. Off also suppresses source container tags in ComfyUI’s standard video copy path. C2PA signing stays independent and can still include public provider, system and model labels. It does not clear job history or sanitize arbitrary metadata already present in imported media. Check the file before sharing. On the frame-based MAI Video Out, turn off `write_meta` separately if you also want to skip the `.meta.json` sidecar. A connected hold map and a signing failure can still produce their own files.
+
 [Check a saved file in MATLOWAI Verify](https://huggingface.co/spaces/MATLOWAI/verify) or use the local CLI below. Local file checks in the browser accept media up to 128 MiB. A public URL check contacts the source website. Verification can check the signed file and show reported labels. It cannot determine which model actually ran.
 
 MAI Video Out signs the final MP4 after encoding and audio muxing. Its VIDEO-input variant preserves ComfyUI Save Video settings. MAI Image Out signs PNGs. Draft MP4s, Compare and Seed Hunter previews, RelayVSR exports and the built-in Snap private and vault saves use the same signer. Vault media is signed in memory before encryption. Separate Snap installations and unrelated save nodes are outside this pack.

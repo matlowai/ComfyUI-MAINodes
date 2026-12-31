@@ -266,6 +266,37 @@ class SignedSaves(unittest.TestCase):
         video._mai_relay_system = "sensitive"
         self.assertEqual(provenance.video_options(video, opts), opts)
 
+    def test_embed_workflow_is_optional_and_honors_global_disable(self):
+        kind, options = provenance.workflow_option()
+        self.assertEqual(kind, "BOOLEAN")
+        self.assertIs(options["default"], True)
+        tags = {"prompt": "private", "workflow": "private", "extension_tag": "private"}
+        for requested, disabled in [(True, False), (False, False), (False, True), (True, True)]:
+            encoding = {"metadata": tags, "codec": "h264"}
+            with patch.object(provenance, "metadata_enabled", return_value=not disabled):
+                provenance.video_metadata(encoding, requested)
+            self.assertEqual(encoding["codec"], "h264")
+            if requested and not disabled:
+                self.assertIs(encoding["metadata"], tags)
+            else:
+                self.assertEqual(list(encoding["metadata"].items()), [])
+                for key in tags:
+                    self.assertIn(key, encoding["metadata"])
+        self.assertEqual(len(tags), 3)
+
+    def test_core_metadata_copy_does_not_inherit_tags(self):
+        from types import SimpleNamespace
+        try:
+            from comfy_api.latest._input_impl.video_types import write_output_metadata
+        except ImportError:
+            self.skipTest("ComfyUI container metadata helper unavailable")
+        src = SimpleNamespace(metadata={"prompt": "private", "workflow": "private", "custom": "private"})
+        dst = SimpleNamespace(metadata={})
+        enc = {"metadata": {"prompt": "current"}}
+        provenance.video_metadata(enc, False)
+        write_output_metadata(src, dst, enc["metadata"])
+        self.assertEqual(dst.metadata, {})
+
     def test_intentional_defaults_are_quiet(self):
         path = self.home / "quiet.png"
         Image.new("RGB", (16, 16)).save(path)

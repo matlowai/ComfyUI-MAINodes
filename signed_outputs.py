@@ -17,13 +17,15 @@ from . import mai_provenance as provenance
 class _VideoSink:
     """Let Comfy choose encoder settings, including dynamic combo defaults."""
 
-    def __init__(self, video, signing):
+    def __init__(self, video, signing, embed_workflow=True):
+        self.embed_workflow = embed_workflow
         self.video, self.signing = video, signing
 
     def get_dimensions(self):
         return self.video.get_dimensions()
 
     def save_to(self, path, **encoding):
+        provenance.video_metadata(encoding, self.embed_workflow)
         self.path, self.status = provenance.save_video(self.video, path, self.signing, **encoding)
 
 
@@ -59,14 +61,15 @@ class MAIVideoOutVideo(SaveVideo):
             io.String.Input("system_version", default="", optional=True),
             io.Combo.Input("ai_action", options=list(provenance.ACTIONS),
                            optional=True, tooltip=provenance.ACTION_HELP),
+            io.Boolean.Input("embed_workflow", optional=True, default=True, tooltip=provenance.WORKFLOW_HELP),
         ])
         return schema
 
     @classmethod
-    def execute(cls, video, provider="", system_version="", ai_action="auto", **kwargs):
+    def execute(cls, video, provider="", system_version="", ai_action="auto", embed_workflow=True, **kwargs):
         sink = _VideoSink(video, dict(provider=provider, system_version=system_version,
                                      ai_action=ai_action, prompt=cls.hidden.prompt,
-                                     node_id=cls.hidden.unique_id))
+                                     node_id=cls.hidden.unique_id), embed_workflow)
         return video_result(super().execute(video=sink, **kwargs), video, sink)
 
 
@@ -75,17 +78,18 @@ class MAIImageOut(nodes.SaveImage):
     def INPUT_TYPES(cls):
         schema = super().INPUT_TYPES()
         schema.setdefault("optional", {}).update(provenance.options())
+        schema["optional"]["embed_workflow"] = provenance.workflow_option()
         schema.setdefault("hidden", {})["unique_id"] = "UNIQUE_ID"
         return schema
 
     def save_images(self, images, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None,
-                    unique_id=None, **options):
+                    unique_id=None, embed_workflow=True, **options):
         # Match core SaveImage's pixel rounding, metadata and counter semantics.
         # Encode each frame once in staging so observers never see an unsigned PNG.
         full, prefix, counter, sub, _ = folder_paths.get_save_image_path(
             filename_prefix + self.prefix_append, self.output_dir, images[0].shape[1], images[0].shape[0])
         meta = None
-        if provenance.metadata_enabled():
+        if embed_workflow and provenance.metadata_enabled():
             meta = PngInfo()
             if prompt is not None:
                 meta.add_text("prompt", json.dumps(prompt))

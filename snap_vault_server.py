@@ -172,12 +172,14 @@ class MAISaveImageVault(nodes.SaveImage):
     def INPUT_TYPES(cls):
         schema = super().INPUT_TYPES()
         schema["optional"] = provenance.options()
+        schema["optional"]["embed_workflow"] = provenance.workflow_option()
         schema.setdefault("hidden", {})["unique_id"] = "UNIQUE_ID"
         return schema
 
     DESCRIPTION = "Saves the images encrypted with their recipe inside (Snap's vault, for private takes where privacy is on)."
 
-    def save_images(self, images, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None, unique_id=None, **options):
+    def save_images(self, images, filename_prefix="ComfyUI", prompt=None, extra_pnginfo=None, unique_id=None,
+                    embed_workflow=True, **options):
         options = provenance.media_options(images, options)
         marks = run_marks()
         full, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix + self.prefix_append, self.output_dir, images[0].shape[1], images[0].shape[0])
@@ -185,7 +187,7 @@ class MAISaveImageVault(nodes.SaveImage):
         for n, image in enumerate(images):
             img = Image.fromarray(np.clip(255. * image.cpu().numpy(), 0, 255).astype(np.uint8))
             meta = None
-            if not args.disable_metadata and marks.get("metadata") is not False:
+            if embed_workflow and not args.disable_metadata and marks.get("metadata") is not False:
                 meta = PngInfo()
                 if prompt is not None:
                     meta.add_text("prompt", json.dumps(prompt))
@@ -225,7 +227,8 @@ def seal_media(path, buf, marks, options):
 class Sealing:
     """The video a vault twin saves: save_to renders into memory, then writes a container at the path."""
 
-    def __init__(self, video, marks, **options):
+    def __init__(self, video, marks, embed_workflow=True, **options):
+        self.embed_workflow = embed_workflow and marks.get("metadata") is not False
         self.options = options
         self.video, self.marks = video, marks
 
@@ -234,6 +237,7 @@ class Sealing:
 
     def save_to(self, path, **kw):
         buf = io.BytesIO()
+        provenance.video_metadata(kw, self.embed_workflow)
         self.video.save_to(buf, **kw)
         self.path, self.status = seal_media(path, buf, self.marks, self.options)
 
@@ -262,13 +266,14 @@ class MAISaveVideoVault(SaveVideo):
             cio.String.Input("system_version", default="", optional=True),
             cio.Combo.Input("ai_action", options=list(provenance.ACTIONS),
                             optional=True, tooltip=provenance.ACTION_HELP),
+            cio.Boolean.Input("embed_workflow", optional=True, default=True, tooltip=provenance.WORKFLOW_HELP),
         ])
         schema.node_id, schema.display_name = "MAISaveVideoVault", "Save Video (kept encrypted)"
         schema.description = "Saves the video encrypted with its recipe inside (Snap's vault, for private takes where privacy is on)."
         return schema
 
     @classmethod
-    def execute(cls, video, **kwargs):
+    def execute(cls, video, embed_workflow=True, **kwargs):
         marks = run_marks()
         original = video
         if marks.get("metadata") is False:
@@ -277,7 +282,7 @@ class MAISaveVideoVault(SaveVideo):
                 video = untagged(video)
         options = {k: kwargs.pop(k) for k in provenance.options() if k in kwargs}
         # Sign plaintext in Sealing. Never pass the encrypted file to a media signer.
-        sealed = Sealing(video, marks, prompt=cls.hidden.prompt, node_id=cls.hidden.unique_id,
+        sealed = Sealing(video, marks, embed_workflow=embed_workflow, prompt=cls.hidden.prompt, node_id=cls.hidden.unique_id,
                          **provenance.video_options(original, options))
         out = super().execute(video=sealed, **kwargs)
         return video_result(out, video, sealed)
@@ -287,7 +292,8 @@ class MAIVideoOutVault(MAIVideoOut):
     DESCRIPTION = "MAI Video Out kept encrypted, its meta.json and hold map too (Snap's vault, for private takes where privacy is on); no draft preview."
 
     def save(self, images, fps, filename_prefix, codec="h264", crf=18, audio=None, hold_map="", notes="", write_meta=True,
-             draft_preview=False, latent=None, draft_vae_name="taeh3", prompt=None, extra_pnginfo=None, unique_id=None, **options):
+             draft_preview=False, latent=None, draft_vae_name="taeh3", prompt=None, extra_pnginfo=None, unique_id=None,
+             embed_workflow=True, **options):
         marks, t0 = run_marks(), time.time()
         if marks.get("metadata") is False:
             prompt, extra_pnginfo, write_meta = None, None, False
@@ -295,12 +301,12 @@ class MAIVideoOutVault(MAIVideoOut):
         full, filename, counter, subfolder, _ = folder_paths.get_save_image_path(filename_prefix, folder_paths.get_output_directory(), w, h)
         file = f"{filename}_{counter:05}_.mp4"
         metadata = {}
-        if provenance.metadata_enabled():
+        if embed_workflow and provenance.metadata_enabled():
             metadata.update(extra_pnginfo or {})
             if prompt is not None:
                 metadata["prompt"] = prompt
         video = InputImpl.VideoFromComponents(Types.VideoComponents(images=images, audio=audio, frame_rate=Fraction(fps)))
-        sealed = Sealing(video, marks, prompt=prompt, node_id=unique_id, **provenance.media_options(images, options))
+        sealed = Sealing(video, marks, embed_workflow=embed_workflow, prompt=prompt, node_id=unique_id, **provenance.media_options(images, options))
         sealed.save_to(os.path.join(full, file), format=Types.VideoContainer("mp4"), codec=Types.VideoCodec(codec), metadata=metadata or None, crf=crf)
         file = sealed.path.name
         base, sidecars, meta = str(sealed.path.with_suffix(""))[:-1], {}, {}

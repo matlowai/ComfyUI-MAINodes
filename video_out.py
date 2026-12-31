@@ -114,6 +114,7 @@ class MAIVideoOut:
             "draft_vae_name": ("STRING", {"default": "taeh3",
                                "tooltip": "file stem under models/vae_approx used for the draft"}),
             **provenance.options(),
+            "embed_workflow": provenance.workflow_option(),
         }, "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}}
 
     RETURN_TYPES = ("STRING", "STRING")
@@ -124,7 +125,7 @@ class MAIVideoOut:
 
     def save(self, images, fps, filename_prefix, codec="h264", crf=18, audio=None, hold_map="",
              notes="", write_meta=True, draft_preview=False, latent=None, draft_vae_name="taeh3",
-             prompt=None, extra_pnginfo=None, unique_id=None, **options):
+             prompt=None, extra_pnginfo=None, unique_id=None, embed_workflow=True, **options):
         import folder_paths
         from comfy_api.latest import InputImpl, Types
         t0 = time.time()
@@ -136,7 +137,7 @@ class MAIVideoOut:
         video = InputImpl.VideoFromComponents(
             Types.VideoComponents(images=images, audio=audio, frame_rate=Fraction(fps)))
         metadata = {}
-        if provenance.metadata_enabled():
+        if embed_workflow and provenance.metadata_enabled():
             metadata.update(extra_pnginfo or {})
             if prompt is not None:
                 metadata["prompt"] = prompt

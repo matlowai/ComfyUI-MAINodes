@@ -330,6 +330,32 @@ def public_notes(notes):
     return notes
 
 
+WORKFLOW_HELP = ("Embed the ComfyUI prompt, workflow and extra tags in the saved file. "
+                 "Off leaves C2PA signing and separate sidecars unchanged. "
+                 "Global and Snap privacy settings take precedence.")
+
+
+def workflow_option():
+    return ("BOOLEAN", {"default": True, "tooltip": WORKFLOW_HELP})
+
+
+class _NoWorkflowTags(dict):
+    """Suppress inherited ComfyUI tags during core VIDEO remux and transcode.
+
+    Core copies each source key unless the caller overrides it, then serializes
+    the caller's items. Shadow all source keys without emitting replacement
+    tags. Extra workflow data can have arbitrary names.
+    """
+    def __contains__(self, key):
+        return True
+
+
+def video_metadata(encoding, embed_workflow):
+    if not embed_workflow or not metadata_enabled():
+        # encoding is local to this save. Never mutate the prompt or input media.
+        encoding["metadata"] = _NoWorkflowTags()
+
+
 def metadata_enabled():
     try:
         from comfy.cli_args import args
