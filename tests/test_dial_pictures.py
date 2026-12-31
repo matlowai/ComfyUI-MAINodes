@@ -12,6 +12,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 from unittest.mock import patch
 import zlib
 
@@ -135,6 +136,17 @@ class PictureDialTests(unittest.TestCase):
                     prompts=[PROMPT], name="pictures_test", debias=False, nuisance_dims=3)
         args.update(kwargs)
         return core.make_picture_dial(**args)
+
+    def test_reading_in_small_batches_changes_nothing(self):
+        args = dict(prompts=[PROMPT, "A video of <Picture 1>."], debias=True)
+        whole, report = self.make(**args)
+        loads, load = [], comfy.model_management.load_models_gpu
+        with unittest.mock.patch.object(core, "READ_BYTES", 0), \
+                unittest.mock.patch.object(comfy.model_management, "load_models_gpu", lambda *a, **k: loads.append(1) or load(*a, **k)):
+            split, split_report = self.make(**args)
+        self.assertEqual(len(loads), 5)  # after each of the four pictures, then the wording pairs
+        self.assertTrue(torch.equal(whole["vec"], split["vec"]))
+        self.assertEqual(report, split_report)
 
     def test_full_sequence_then_text_pooling_and_index_agreement(self):
         dial, report = self.make()

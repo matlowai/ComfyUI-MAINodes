@@ -708,7 +708,7 @@ def make_picture_dial(clip, model, pictures_a, pictures_b, prompts, name, debias
     families.require(family, "pictures")
 
     def items(batches):
-        return [picture_item(pictures[i:i + 1], family) for pictures in batches for i in range(len(pictures))]
+        return (picture_item(pictures[i:i + 1], family) for pictures in batches for i in range(len(pictures)))  # one at a time in memory
     return _make_reference_dial(clip, model, items(pictures_a), items(pictures_b), prompts, name,
                                 "pictures", debias, nuisance_dims)
 
@@ -745,32 +745,45 @@ def make_video_dial(clip, model, videos_a, videos_b, prompt, name, debias=True, 
     return dial, report + f"; every clip cut to {samples} samples at up to 2 fps (equal timestamps on both sides); audio excluded"
 
 
+READ_BYTES = 2 * 2 ** 30  # encoded prompts kept in RAM before the model reads them (one full-size H3 picture is about 80 MB)
+
+
 def _make_reference_dial(clip, model, items_a, items_b, prompts, name, source, debias, nuisance_dims):
     family = families.of_model(model)
     families.require(family, source)
     path = family.text
     dm = model.model.diffusion_model
-    items_a, items_b = list(items_a), list(items_b)
     nuisance = nuisance_pairs("") if debias else []
-    # everything through the encoder before the model loads, so the two never take turns on the card
-    read = {(p, i): family.reader.encode(clip, p, item) for i, item in enumerate(items_a + items_b) for p in prompts}
-    read.update({(t, None): family.reader.encode(clip, t) for t in dict.fromkeys(t for pair in nuisance for t in pair)})
-    comfy.model_management.load_models_gpu([model])
-    device = comfy.model_management.get_torch_device()
-    dtype = model.model.get_dtype_inference()
-    proj = dm.get_submodule(path.pre) if path.pre else None
+    read, means = {}, {}
 
-    def encode(text, i=None):
-        ctx, mask = read[(text, i)]
-        ctx = ctx.to(device, dtype)
-        return path.refine(dm, proj(ctx) if proj is not None else ctx)[mask.to(device)].float().mean(0)
+    def pool():
+        """The model's side of everything read so far: each prompt's mean over its text rows after the refiner."""
+        comfy.model_management.load_models_gpu([model])
+        device, dtype = comfy.model_management.get_torch_device(), model.model.get_dtype_inference()
+        proj = dm.get_submodule(path.pre) if path.pre else None
+        for key in list(read):
+            ctx, mask = read.pop(key)
+            ctx = ctx.to(device, dtype)
+            means[key] = path.refine(dm, proj(ctx) if proj is not None else ctx)[mask.to(device)].float().mean(0)
 
-    means = [torch.stack([encode(p, i) for p in prompts]).mean(0) for i in range(len(items_a) + len(items_b))]
-    a, b = torch.stack(means[:len(items_a)]), torch.stack(means[len(items_a):])
+    # the encoder reads in batches before the model loads, so the two take few turns on the card and RAM stays bounded
+    counts = []
+    for side, items in enumerate((items_a, items_b)):
+        counts.append(0)
+        for item in items:
+            for p in prompts:
+                read[(side, counts[-1], p)] = family.reader.encode(clip, p, item)
+            counts[-1] += 1
+            if sum(ctx.numel() * ctx.element_size() for ctx, _ in read.values()) > READ_BYTES:
+                pool()
+    for text in dict.fromkeys(t for pair in nuisance for t in pair):
+        read[text] = family.reader.encode(clip, text)
+    pool()
+    a, b = (torch.stack([torch.stack([means[(side, i, p)] for p in prompts]).mean(0) for i in range(n)]) for side, n in enumerate(counts))
     paired = len(a) == len(b)
     diffs = b - a if paired else None
     raw = diffs.mean(0) if paired else b.mean(0) - a.mean(0)
-    basis = nuisance_basis(nuisance, encode, nuisance_dims) if debias else None
+    basis = nuisance_basis(nuisance, means.__getitem__, nuisance_dims) if debias else None
     vec = raw - basis @ (basis.T @ raw) if basis is not None else raw
     removed = 1 - float(vec.norm().square() / raw.norm().square().clamp_min(1e-12))
     agree = None

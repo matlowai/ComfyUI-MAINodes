@@ -22,6 +22,11 @@ const SWEEP_STEPS = [0.25, 0.5, 1];
 // blocks per model family until a run reports the model's count (dials/families.py n_blocks; tests/test_dial_families.py compares them)
 const FAMILY_BLOCKS = { "MiniMax H3": 50, "Ideogram 4.6": 34, "MAGI-2": 40 };
 const RACK_FAMILY = { MAIDialRack: null, MAIDialMagi2Rack: "MAGI-2" };  // rack nodes; a rack for one family names it
+// The count the last run reported (HyperFlow H3 Flash has 47, other H3 models 50), unless the rack now sits on another family.
+function rackBlocks(node) {
+  const family = connectedFamily(node), { dialBlocks: seen, dialBlocksFamily: on = "MiniMax H3" } = node.properties ?? {};
+  return seen && (!family || family === on) ? seen : FAMILY_BLOCKS[family] ?? 50;
+}
 const BLOCK_PRESETS = [
   ["all", "every block: the plain post-refiner hook", () => true],
   ["none", "no block: the row adds nothing", () => false],
@@ -1432,7 +1437,7 @@ class DialRackUI {
   }
 
   blocksEditor(r, name) {
-    const w = r.blocks ? [...r.blocks] : Array(FAMILY_BLOCKS[connectedFamily(this.node)] ?? this.node.properties?.dialBlocks ?? 50).fill(1), n = w.length;
+    const w = r.blocks ? [...r.blocks] : Array(rackBlocks(this.node)).fill(1), n = w.length;
     const box = this.el("div", { display: "flex", flexDirection: "column", gap: "4px", padding: "6px", background: "#1b1d23",
       border: "1px solid #2f323b", borderRadius: "4px" }, this.list);
     const bar = this.el("div", { display: "flex", gap: "4px", alignItems: "center", flexWrap: "wrap" }, box);
@@ -2189,7 +2194,7 @@ app.registerExtension({
       if (this.dialRack) {
         this.dialRack.report = (message?.text || []).join("\n");
         const blocks = /block strengths over (\d+) model blocks/.exec(this.dialRack.report);
-        if (blocks) this.properties.dialBlocks = Number(blocks[1]);
+        if (blocks) Object.assign(this.properties, { dialBlocks: Number(blocks[1]), dialBlocksFamily: connectedFamily(this) ?? undefined });
         if (message?.timecurve) this.dialRack.curveAudio = message.timecurve[0];
         this.dialRack.render();
       }
