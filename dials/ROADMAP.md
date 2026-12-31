@@ -106,6 +106,11 @@ live inside the generation; a V2V pass is too slow to be the main route.
 - [ ] **Route 2 on H3:** the same two-copy bias in H3's packed layout, in place of route 1's second model call. Not started.
 - [ ] **MAGI-2 Turbo Unclamp and basins:** need its DMD2 turbo LoRAs on disk and a counterfactual pass. Not started.
 - [ ] **MAGI-2 and Ideogram probe banks**, so the dial editor and wheel work there. Not started.
+- [ ] **H3 Brick Dials: the `phrase` mask does nothing.** A row's `mask: {"kind": "phrase"}` is checked (`brick_dials/schema.py`) and
+      `resolve_phrase_tokens` exists, but `brick_dials_runtime.py` never reads it, so the row acts on the whole picture with only a
+      warning. Wire it up or refuse it (found 2026-12-31).
+- [ ] **Word masks from the model's own attention:** type "face" in the rack, no SAM and no first render. The extra prompt copy in
+      `regions.py` can carry the word; its attention against the picture tokens gives the mask. Untested idea.
 - [ ] **Masks and block strengths together**; pictures, blocks and masks on MOSS-Image and Krea 2. Not started.
 - [ ] **Route 2, blend inside attention (research):** two text copies (without / with the dial); video and audio tokens
       at time t mix their attention to them by M(t). Nearly free and per token at every step; needs a per-query
