@@ -301,8 +301,17 @@ def encoder(text_encoder="auto", clip=None):
     free = torch.cuda.mem_get_info(device)[0] / 2 ** 30 if device.type == "cuda" else 0
     made = backend("qwen_w4a8").W4A8JointTextEncoder(qwen_w4a8_path=path, tokenizer_dir=pipeline.find_tokenizer_dir(path, code, ""), device=device,
                                                      stream_layers=free < 26)  # 18 GB of weights: kept on the card when they fit
+    # The pack unloads the vision tower after every picture and clears its computed buffers (rotary positions) with it, which
+    # no file holds: put them back, or the second picture fails.
+    kept = [(module, name, value) for module in made.model.visual.modules() for name, value in module._buffers.items()
+            if value is not None and value.device.type != "meta"]
+
+    def encode(prompt, groups=()):
+        for module, name, value in kept:
+            module._buffers[name] = value
+        return made.encode(prompt, list(groups)).float().cpu()
     try:
-        yield lambda prompt, groups=(): made.encode(prompt, list(groups)).float().cpu()
+        yield encode
     finally:
         made.close()
 

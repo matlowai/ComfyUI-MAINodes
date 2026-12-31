@@ -12,7 +12,9 @@ import torch
 import torch.nn.functional as F
 
 SCOUT_STEPS = 4
-BLOCKS = None         # the blocks whose attention is averaged; None: all
+# The blocks whose attention is averaged; most of the others look away from the word. Chosen on one portrait and seed for "face" and "coat"
+# against SAM 3's masks (2026-12-31), then checked on a second seed: face .95, coat .77 (area under the curve; .5 is chance, all blocks give .5 to .6).
+BLOCKS = (2, 9, 10, 11, 14, 26, 29, 30)
 LOW, HIGH = .3, .6    # where the soft edge starts and ends, between the picture's median and the word's peak
 TAP = "mai_dial_tap"  # transformer_options: where a scouting run leaves its maps
 LAST = {}             # the last scouting run's maps, for inspection: {"grid", "maps": {(word, step, block): [tokens]}}
@@ -94,8 +96,9 @@ class Scout:
         LAST.update(grid=tap.grid, maps=tap.maps)
         masks = {}
         for w in found:
-            maps = [m for (word, _, block), m in tap.maps.items() if word == w and (BLOCKS is None or block in BLOCKS)]
-            masks[w] = to_mask(torch.stack(maps).mean(0).reshape(tap.grid))
+            maps = [m for (word, _, block), m in tap.maps.items() if word == w and block in BLOCKS]
+            # evened out first, so that no block counts for more because its shares are larger
+            masks[w] = to_mask(torch.stack([(m - m.mean()) / m.std().clamp_min(1e-9) for m in maps]).mean(0).reshape(tap.grid))
         filled = []
         for r in regions:
             if r.words:
