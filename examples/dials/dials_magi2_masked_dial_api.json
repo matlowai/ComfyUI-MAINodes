@@ -2,7 +2,18 @@
  "1": {
   "inputs": {
    "model": "w4a8_sharded",
-   "ram_gb": 6.0
+   "ram_gb": 6.0,
+   "vram_preset": "Auto (Detect GPU)",
+   "vram_cache_gb": 0.0,
+   "experts_per_batch": 64,
+   "token_chunk": 1024,
+   "prefetch": true,
+   "fast_grouped_mm": true,
+   "direct_io": true,
+   "model_path_override": "",
+   "progressive_experts_dir": "Auto",
+   "progressive_bpw": "Auto",
+   "keep_in_ram": false
   },
   "class_type": "MAGI2LoadModel",
   "_meta": {
@@ -20,7 +31,17 @@
    "name": "my_magi2_derelict",
    "evidence": "unknown",
    "useful": 0.0,
-   "overcook": 0.0
+   "overcook": 0.0,
+   "debias": true,
+   "nuisance_dims": 3,
+   "description": "",
+   "negative_label": "",
+   "positive_label": "",
+   "negative_useful": 0.0,
+   "negative_overcook": 0.0,
+   "pipeline": "",
+   "folder": "comfy/models/loras",
+   "text_encoder": "auto"
   },
   "class_type": "MAIDialMagi2Make",
   "_meta": {
@@ -82,7 +103,8 @@
    "dials.dial_0": [
     "2",
     0
-   ]
+   ],
+   "mask_audio": "keep"
   },
   "class_type": "MAIDialMagi2Rack",
   "_meta": {
@@ -92,7 +114,8 @@
  "7": {
   "inputs": {
    "text_encoder": "auto",
-   "prompt": "Two identical small white cottages stand side by side in a green meadow at noon under a blue sky, one on the left and one on the right. Tall grass sways in the wind. The camera is still. Soft wind and birdsong. No music or speech."
+   "prompt": "Two identical small white cottages stand side by side in a green meadow at noon under a blue sky, one on the left and one on the right. Tall grass sways in the wind. The camera is still. Soft wind and birdsong. No music or speech.",
+   "tokenizer_dir": ""
   },
   "class_type": "MAGI2W4A8TextEncode",
   "_meta": {
@@ -105,7 +128,8 @@
    "height": 352,
    "seconds": 2.0,
    "fps": 12.5,
-   "batch_size": 1
+   "batch_size": 1,
+   "vae_name": "auto"
   },
   "class_type": "MAGI2EmptyLatent",
   "_meta": {
@@ -130,7 +154,18 @@
    "steps": 8,
    "sampler_name": "unipc2_bh2_shifted",
    "scheduler": "magi2_shifted",
-   "speed_mode": "Exact"
+   "speed_mode": "Exact",
+   "live_metrics": true,
+   "top_k": 8,
+   "video_shift": 7.0,
+   "audio_shift": 3.0,
+   "attention_backend": "Default",
+   "spark_keep_percent": 30.0,
+   "preview_step": 0,
+   "save_resume_checkpoint": false,
+   "spark_warmup": "Flash H8",
+   "grow": "Off",
+   "show_simulations": false
   },
   "class_type": "MAGI2Sampler",
   "_meta": {
@@ -142,7 +177,12 @@
    "samples": [
     "9",
     0
-   ]
+   ],
+   "video_decoder": "auto",
+   "audio_decoder": "auto",
+   "tile_size": -1,
+   "audio_stats_override": "",
+   "clip_index": 0
   },
   "class_type": "MAGI2Decode",
   "_meta": {
@@ -162,7 +202,11 @@
    "fps": [
     "10",
     2
-   ]
+   ],
+   "bit_depth": "auto",
+   "color_space": "sRGB",
+   "chroma_subsampling": "auto",
+   "codec": "none"
   },
   "class_type": "CreateVideo",
   "_meta": {

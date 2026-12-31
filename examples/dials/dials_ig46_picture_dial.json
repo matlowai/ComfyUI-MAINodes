@@ -123,7 +123,7 @@
    "title": "day: farmhouse",
    "pos": [
     0,
-    640
+    710
    ],
    "size": [
     280,
@@ -164,7 +164,7 @@
    "title": "night: farmhouse",
    "pos": [
     0,
-    1010
+    1080
    ],
    "size": [
     280,
@@ -205,7 +205,7 @@
    "title": "day: street",
    "pos": [
     300,
-    640
+    710
    ],
    "size": [
     280,
@@ -246,7 +246,7 @@
    "title": "night: street",
    "pos": [
     300,
-    1010
+    1080
    ],
    "size": [
     280,
@@ -287,7 +287,7 @@
    "title": "day: harbour",
    "pos": [
     600,
-    640
+    710
    ],
    "size": [
     280,
@@ -328,7 +328,7 @@
    "title": "night: harbour",
    "pos": [
     600,
-    1010
+    1080
    ],
    "size": [
     280,

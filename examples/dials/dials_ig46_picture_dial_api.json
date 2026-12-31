@@ -123,7 +123,16 @@
    "group_b.b2": [
     "9",
     0
-   ]
+   ],
+   "prompt": "A video in the style and content of <Picture 1>.",
+   "debias": true,
+   "nuisance_dims": 3,
+   "description": "",
+   "negative_useful": 0.0,
+   "negative_overcook": 0.0,
+   "pipeline": "",
+   "folder_a": "none",
+   "folder_b": "none"
   },
   "class_type": "MAIDialMakeFromPictures",
   "_meta": {
@@ -140,7 +149,8 @@
    "dials.dial_0": [
     "10",
     0
-   ]
+   ],
+   "mask_words": ""
   },
   "class_type": "MAIDialRack",
   "_meta": {
@@ -269,7 +279,11 @@
     "19",
     0
    ],
-   "filename_prefix": "dials_ig46_picture_dial"
+   "filename_prefix": "dials_ig46_picture_dial",
+   "provider": "",
+   "system_version": "",
+   "ai_action": "auto",
+   "embed_workflow": true
   },
   "class_type": "MAIImageOut",
   "_meta": {

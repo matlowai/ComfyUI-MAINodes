@@ -44,7 +44,17 @@
    "name": "my_ig46_derelict",
    "evidence": "unknown",
    "useful": 0.0,
-   "overcook": 0.0
+   "overcook": 0.0,
+   "inject": "post_refiner (hook)",
+   "debias": true,
+   "nuisance_dims": 3,
+   "description": "",
+   "negative_label": "",
+   "positive_label": "",
+   "negative_useful": 0.0,
+   "negative_overcook": 0.0,
+   "pipeline": "",
+   "folder": "comfy/models/loras"
   },
   "class_type": "MAIDialMake",
   "_meta": {
@@ -106,7 +116,8 @@
    "dials.dial_0": [
     "4",
     0
-   ]
+   ],
+   "mask_words": ""
   },
   "class_type": "MAIDialRack",
   "_meta": {
@@ -235,7 +246,11 @@
     "16",
     0
    ],
-   "filename_prefix": "dials_ig46_masked_dial"
+   "filename_prefix": "dials_ig46_masked_dial",
+   "provider": "",
+   "system_version": "",
+   "ai_action": "auto",
+   "embed_workflow": true
   },
   "class_type": "MAIImageOut",
   "_meta": {
