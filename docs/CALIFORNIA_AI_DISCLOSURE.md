@@ -7,10 +7,28 @@
 
 - California's AI Transparency Act wants AI-made pictures, video and sound to carry a **hidden label** that says so.
 - **MAI Video Out** and **MAI Image Out** write that label into the file and sign it. It is on by default, runs on your computer, and needs no account.
-- The duties fall on people who **provide** an AI system in California and, from **January 1, 2027**, on sites that offer models for download and on large
-  platforms. We found no source that puts a duty on someone who only makes and shares a clip. Labelling is still a good habit, and platforms will start reading these labels.
-- If you run a service, sell access, or publish a model or an app that people in California can use, the law may cover **you**. Using these nodes does not by itself make you
-  compliant. Ask a lawyer.
+- The duties fall on whoever **provides** an AI system to people in California. Since September 2026 there is no minimum size, so **one person can count**. From
+  **January 1, 2027** there are also duties for sites that offer models for download and for large platforms.
+- **Not sure whether you count? Label it.** It costs nothing and it is already the default here.
+
+## Does it apply to me?
+
+The summaries we read quote the law as covering a person who "creates, codes, or otherwise produces" a generative AI system that is "publicly accessible" in California. So two
+questions: did you make the system, and can the public use it? Sharing a video is not the same as giving people the system. Our reading, not settled law:
+
+| you | covered? |
+|---|---|
+| run someone else's model at home and share the clips | probably not |
+| run a site, bot or app that others can generate with | likely yes, however small |
+| train and publish a model or a LoRA | unclear, could well be yes |
+| publish nodes or workflows | unclear |
+
+We found nothing that says whether putting together your own setup from models, LoRAs and workflows counts as "otherwise produces". If it matters to you, ask a lawyer.
+
+## What this project does about it
+
+Our save nodes sign and label by default, and our example workflows end in them. That is the part we can build. This is open source: anyone can swap the save node, edit the code or re-encode the
+file, and no node pack can prevent that. So we make labelling the easy path and are plain about its limits. We do not claim that this is all the law requires of anyone.
 
 ## What the law asks for
 
