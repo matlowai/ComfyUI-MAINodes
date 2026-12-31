@@ -27,8 +27,14 @@ We found nothing that says whether putting together your own setup from models, 
 
 ## What this project does about it
 
-Our save nodes sign and label by default, and our example workflows end in them. That is the part we can build. This is open source: anyone can swap the save node, edit the code or re-encode the
-file, and no node pack can prevent that. So we make labelling the easy path and are plain about its limits. We do not claim that this is all the law requires of anyone.
+MAINodes is one part of a system that somebody else puts together and runs. We do not provide that system, so the label does not name us, or a model's maker, as its provider. What we can supply
+is **provenance for the parts we can see**: which model files the workflow used, where each was published if we know, when it was saved, and that AI made it. Our save nodes write and sign
+that by default, and our example workflows end in them.
+
+**If you run it for other people, you are the one to fill in `provider`**, and to sign with your own key ([how](../README.md#signed-saves)).
+
+This is open source: anyone can swap the save node, edit the code or re-encode the file, and no node pack can prevent that. So we make labelling the easy path and are plain about its limits.
+We do not claim that this is all the law requires of anyone, or that publishing a model or LoRA is free of duties (see the table above).
 
 ## What the law asks for
 
@@ -48,7 +54,7 @@ Sources: [LCW on SB 1000](https://www.lcwlegal.com/news/sb-1000-expands-and-revi
 
 | the label should say | in the file | where it comes from |
 |---|---|---|
-| who provides the AI system | `provider` | you type it; blank is recorded as `unknown` |
+| who provides the AI system | `provider` | whoever runs it for others types it; blank is recorded as `unknown` |
 | the system's name and version | `system` | you type `system_version`, or the node reads the model's file name from the graph |
 | when it was made | `time` | your computer's clock |
 | a unique ID | `id` | new for every save |
@@ -57,11 +63,18 @@ Sources: [LCW on SB 1000](https://www.lcwlegal.com/news/sb-1000-expands-and-revi
 It is stored as [C2PA Content Credentials](https://c2pa.org/), the industry standard for this, together with the standard "made by AI" mark that other tools read. Prompts and
 folder paths are not part of the label. (The workflow that ComfyUI embeds in a file is separate; turn off `embed_workflow` to leave it out.)
 
+One more field goes beyond that list. `parts` names each model file the workflow used (base model, LoRAs, dials, text encoder, VAE) and the repository it was published in, when our
+[public registry](https://huggingface.co/datasets/MATLOWAI/model-provenance) lists that file name. A copy of the list ships with the nodes, so nothing is looked up online. It is matched **by name**, which does not prove the
+file is the same one, and it says what the workflow was set to use, not what ran. `parts_complete` is false if the workflow has a loader we cannot read.
+
+**File names become public.** If a LoRA's name is private, type your own `system_version`: files that are not in the public registry are then listed as `withheld`.
+
 ## How to use them
 
 1. End your workflow with **MAI Video Out** (or **MAI Video Out (VIDEO, signed)** in place of ComfyUI's Save Video) or **MAI Image Out** (in place of Save Image).
    Our example workflows already do.
-2. Type the **provider** and **system_version**, for example `MiniMax` / `MiniMax H3`, `Sand.ai` / `MAGI-2`, `Ideogram` / `Ideogram 4.6`. Add LoRAs if you used them. Change these when you load another model.
+2. The model files are read from your workflow. Type **system_version** if you want a clearer name (`MiniMax H3 + my LoRA`), or if the console says the model is unknown. Fill in **provider** only if you
+   run this for other people: that is you or your service, not the model's maker.
 3. Leave **ai_action** on `auto` for something generated from scratch. Pick `altered` if AI changed existing footage. Pick `non_generative` only for a plain trim or copy; it adds no label.
 4. Save MP4, MOV or PNG. WebM and MKV stay unsigned.
 5. Check the file in [MATLOWAI Verify](https://huggingface.co/spaces/MATLOWAI/verify), or with `c2patool yourfile.mp4`.

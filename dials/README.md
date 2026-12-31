@@ -389,7 +389,7 @@ takes a path the dials are not on, the run stops instead of returning a video wi
 its functions are wrapped in memory, and a model without a rack runs the pack's own code.
 
 **Saving:** the example workflows save through **MAI Video Out** and **MAI Image Out**, which sign the file (C2PA Content Credentials) and mark it as
-AI-generated. If you load another model, change `provider` and `system_version` on the save node. See [California's AI labelling law and the signed save nodes](../docs/CALIFORNIA_AI_DISCLOSURE.md).
+AI-generated. The label lists the model files the workflow uses; fill in `provider` only if you run it for other people. See [California's AI labelling law and the signed save nodes](../docs/CALIFORNIA_AI_DISCLOSURE.md).
 
 ## Adding a model
 

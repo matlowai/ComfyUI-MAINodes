@@ -247,8 +247,8 @@
     0
    ],
    "filename_prefix": "dials_ig46_masked_dial",
-   "provider": "Ideogram",
-   "system_version": "Ideogram 4.6",
+   "provider": "",
+   "system_version": "",
    "ai_action": "auto",
    "embed_workflow": true
   },

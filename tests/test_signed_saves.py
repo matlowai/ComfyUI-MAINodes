@@ -306,6 +306,18 @@ class SignedSaves(unittest.TestCase):
             self.assertEqual(status["unknown"], ["provider"])
             self.assertTrue(provenance.sign_file(path, ai_action=provenance.PASS_THROUGH)["skipped"])
 
+    def test_signed_file_carries_the_chain(self):
+        path = self.home / "chain.png"
+        Image.new("RGB", (16, 16)).save(path)
+        lora = lambda name: {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["b", 0], "lora_name": name, "strength_model": 1}}
+        prompt = {"b": {"class_type": "UNETLoader", "inputs": {"unet_name": "Base.safetensors"}}, "1": lora("A.safetensors"),
+                  "2": lora("pika_h3_flex_fl2va_v1_bf16.safetensors"), "out": {"class_type": "Save", "inputs": {"a": ["1", 0], "b": ["2", 0]}}}
+        self.assertEqual(provenance.sign_file(path, prompt=prompt, node_id="out")["unknown"], ["provider"])
+        claim = self.claims(path)["ai.matlowai.provenance"]
+        self.assertEqual((claim["provider"], claim["system_source"], claim["parts_complete"]), ("unknown", "workflow_parts", True))
+        self.assertIn({"role": "adapter", "file": "pika_h3_flex_fl2va_v1_bf16.safetensors", "published_at": "Comfy-Org/MiniMax-H3",
+                       "matched_by": "file name"}, claim["parts"])
+
     def test_unknown_label_and_private_notes(self):
         path = self.home / "unknown.png"
         Image.new("RGB", (16, 16)).save(path)

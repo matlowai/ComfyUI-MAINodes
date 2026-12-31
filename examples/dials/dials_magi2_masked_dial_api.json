@@ -222,9 +222,9 @@
    "filename_prefix": "video/dials_magi2_masked_dial",
    "format": "auto",
    "codec": "auto",
-   "provider": "Sand.ai",
-   "system_version": "MAGI-2",
    "format.codec": "auto",
+   "provider": "",
+   "system_version": "",
    "ai_action": "auto",
    "embed_workflow": true
   },

@@ -3,6 +3,7 @@ import datetime as dt
 import errno
 import stat
 from contextlib import contextmanager
+import functools
 import io
 import json
 import logging
@@ -310,6 +311,87 @@ def system_name(prompt, node_id, supplied=""):
         return "unknown"
 
 
+_PART_FIELDS = {**{kind: ("base", field) for kind, field in _BASE_FIELDS.items()},
+                "UnetLoaderGGUF": ("base", "unet_name"),
+                "CLIPLoader": ("text_encoder", "clip_name"), "VAELoader": ("vae", "vae_name")}
+_NONE = (None, "", "None", "none", "(native_base)")
+_MODEL_FILE = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth")
+
+
+@functools.lru_cache(1)
+def _registry():
+    try:
+        with open(Path(__file__).with_name("model_registry.json"), encoding="utf-8") as f:
+            return json.load(f)["files"]
+    except (OSError, ValueError, KeyError):
+        _LOG.warning("MAI disclosure: model_registry.json is missing. Parts are listed without where they were published.")
+        return {}
+
+
+def _node_parts(kind, x):
+    """Yield (role, file, strength) for one node. Strength 0 means the part is not used."""
+    if kind in _PART_FIELDS:
+        role, field = _PART_FIELDS[kind]
+        yield role, x.get(field), 1
+    if kind == "MAGI2LoadModel" and isinstance(x.get("model"), str):
+        yield "base", "MAGI-2 " + x["model"], 1  # the pack's own name for a build, not a file name
+    if kind in _DUAL or kind in _MODEL or kind == "MAIRenderPreset":
+        for port in (0, 1) if kind in _DUAL else (0,):
+            for _, raw, strength in _slots(kind, x, port):
+                yield "adapter", raw, strength
+    elif kind == "MAINodes_H3CrystalLoRAStack":
+        yield "adapter", x.get("lora_name"), x.get("strength") if x.get("enabled", True) else 0
+    elif kind == "MAIDialTurboUnclamp":
+        yield "adapter", x.get("lora_name"), x.get("strength")
+        yield "adapter", x.get("graft_lora_name"), x.get("graft_strength", 0)
+    elif kind == "MAIDialBasinRack":
+        yield "dial", x.get("basin_file"), x.get("strength")
+    elif kind == "MAIDialRack":
+        rows = [row for row in json.loads(x.get("rack") or "[]") if row.get("on")]
+        for row in [row for row in rows if row.get("solo")] or rows:
+            yield "dial", row.get("dial"), row.get("strength", 0)
+
+
+def part_chain(prompt, node_id, public_only=False):
+    """(parts, complete): the model files this output's graph names, and where each was published if the registry knows.
+
+    A set of parts, not an order, so passes with different LoRAs are fine. Read from the graph only: it says what was
+    configured, not what ran. public_only withholds file names the public registry does not already list.
+    """
+    graph = upstream(prompt, node_id)
+    parts, complete = {}, bool(graph)
+    for node in graph.values():
+        kind, x = node["class_type"], node["inputs"]
+        try:
+            found = list(_node_parts(kind, x))
+            for role, raw, strength in found:
+                if raw in _NONE or not _enabled(strength):
+                    continue
+                label = _label(raw)
+                repo = _registry().get(label)
+                if public_only and not repo:
+                    label = "withheld"
+                parts[role, label] = {"role": role, "file": label, **({"published_at": repo, "matched_by": "file name"} if repo else {})}
+        except (ValueError, TypeError, AttributeError):
+            complete = False
+            continue
+        known = kind in _PART_FIELDS or found or kind in ("MAINodes_H3ApplyLoRAStack", "MAIDialRack")
+        if not known and ("lora" in kind.lower() or "unetloader" in kind.lower() or "checkpointloader" in kind.lower()
+                          or any(isinstance(v, str) and v.lower().endswith(_MODEL_FILE) for v in x.values())):
+            complete = False
+    order = ("base", "adapter", "dial", "text_encoder", "vae")
+    chain = sorted(parts.values(), key=lambda part: order.index(part["role"]))
+    return chain[:32], complete and len(chain) <= 32
+
+
+def _chain_name(chain, complete):
+    """A system label for graphs whose passes use different LoRAs, which system_name leaves unknown."""
+    base = [part["file"] for part in chain if part["role"] == "base"]
+    if not complete or len(base) != 1:
+        return "unknown"
+    return _name(" + ".join(base + [part["file"] for part in chain if part["role"] == "adapter"]))
+
+
 def video_options(video, options):
     """Carry actual executed RelayVSR output through VIDEO pass-through nodes."""
     options = media_options(video, options)
@@ -372,7 +454,7 @@ ACTION_HELP = ("Auto assumes generated unless a RelayVSR export is recognized. I
 
 
 def options():
-    return {"provider": ("STRING", {"default": "", "tooltip": "Public system provider for this save only. Blank means unknown."}),
+    return {"provider": ("STRING", {"default": "", "tooltip": "Who provides the AI system this came from: fill it in if you run it for other people. Blank means unknown."}),
             "system_version": ("STRING", {"default": "", "tooltip": "Public model name and version, including adapters"}),
             "ai_action": (list(ACTIONS), {"tooltip": ACTION_HELP})}
 
@@ -414,6 +496,10 @@ def _sign_once(src, dst, suffix, provider="", system_version="", ai_action="auto
     import c2pa
     mime = _FORMATS[suffix]
     system = system_name(prompt, node_id, system_version)
+    chain, complete = part_chain(prompt, node_id, public_only=bool(system_version))
+    from_chain = system == "unknown" and not system_version
+    if from_chain:
+        system = _chain_name(chain, complete)
     if warn_unknown and system == "unknown":
         _LOG.warning("MAI disclosure: generation system/version unknown. Supply system_version.")
     if ai_action == "auto":
@@ -427,7 +513,9 @@ def _sign_once(src, dst, suffix, provider="", system_version="", ai_action="auto
               "id": str(uuid.uuid4())}
     fields["provider_source"] = "declared" if fields["provider"] != "unknown" else "unknown"
     fields["system_source"] = ("unknown" if system == "unknown" else
-                               "supplied" if system_version else "workflow_labels")
+                               "supplied" if system_version else "workflow_parts" if from_chain else "workflow_labels")
+    if chain:
+        fields["parts"], fields["parts_complete"] = chain, complete
     if warn_unknown and provider and fields["provider"] == "unknown":
         _LOG.warning("MAI disclosure: supplied provider was not usable. Recorded unknown.")
     source = "trainedAlgorithmicMedia" if created else "compositeWithTrainedAlgorithmicMedia"

@@ -5,7 +5,7 @@ open. Every graph comes in two flavours: `name.json` loads in the ComfyUI
 editor, `name_api.json` is the same graph in API form for scripts and
 coding agents.
 
-Use the [signed save nodes](../README.md#signed-saves) bundled with this checkout. MAI Video Out (VIDEO) accepts ComfyUI VIDEO connections. MAI Image Out writes PNGs. Specify the provider and model version when known. Select altered when editing real footage.
+Use the [signed save nodes](../README.md#signed-saves) bundled with this checkout. MAI Video Out (VIDEO) accepts ComfyUI VIDEO connections. MAI Image Out writes PNGs. Model files are read from the graph; fill in the provider only if you run it for other people. Select altered when editing real footage.
 
 The folder has three tiers:
 

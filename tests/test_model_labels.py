@@ -102,5 +102,59 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(p.system_name(g, "out"), "Base + Pika + A")
 
 
+class ChainTests(unittest.TestCase):
+    """The list of parts: every pass, no order, and where each part was published when the registry knows its name."""
+    PIKA, BASE = "pika_h3_flex_fl2va_v1_bf16.safetensors", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+
+    def chain(self, g, **kw):
+        parts, complete = p.part_chain(g, "out", **kw)
+        return [(x["role"], x["file"], x.get("published_at")) for x in parts], complete
+
+    def two_pass(self):
+        g = graph()
+        g["base"]["inputs"]["unet_name"], g["first"]["inputs"]["lora_name"] = self.BASE, "h3/" + self.PIKA
+        g["second"]["inputs"].update(model=["base", 0], lora_name="mine.safetensors")
+        g["out"] = node("SaveVideo", a=["first", 0], b=["second", 0])
+        return g
+
+    def test_passes_with_different_loras(self):
+        g = self.two_pass()
+        self.assertEqual(p.system_name(g, "out"), "unknown")
+        parts, complete = p.part_chain(g, "out")
+        self.assertTrue(complete)
+        self.assertEqual(p._chain_name(parts, complete), " + ".join((self.BASE, *sorted((self.PIKA, "mine.safetensors"),
+                         key=[x["file"] for x in parts].index))))
+        self.assertCountEqual(self.chain(g)[0], [("base", self.BASE, "Comfy-Org/MiniMax-H3"),
+                              ("adapter", self.PIKA, "Comfy-Org/MiniMax-H3"), ("adapter", "mine.safetensors", None)])
+
+    def test_own_label_withholds_private_names(self):
+        parts, _ = self.chain(self.two_pass(), public_only=True)
+        self.assertNotIn("mine", str(parts))
+        self.assertIn(("adapter", "withheld", None), parts)
+        self.assertIn(("adapter", self.PIKA, "Comfy-Org/MiniMax-H3"), parts)
+
+    def test_unused_parts_and_dials(self):
+        g = self.two_pass()
+        g["first"]["inputs"]["strength_model"] = 0
+        g["second"] = node("MAIDialRack", model=["base", 0], rack='[{"on":true,"dial":"d/h3_motion.safetensors","strength":1},'
+                           '{"on":false,"dial":"off.safetensors","strength":1},{"on":true,"input":"dial_0","strength":2}]')
+        self.assertEqual(self.chain(g), ([("base", self.BASE, "Comfy-Org/MiniMax-H3"),
+                                          ("dial", "h3_motion.safetensors", "MATLOWAI/H3-Dials")], True))
+
+    def test_gaps_are_reported(self):
+        for extra in (node("SomeLoraThing", model=["base", 0]), node("Odd", model=["base", 0], file="x.safetensors"),
+                      node("LoraLoaderModelOnly", model=["base", 0], lora_name="a", strength_model=["n", 0])):
+            g = self.two_pass()
+            g["n"], g["second"] = node("PrimitiveFloat", value=1), extra
+            parts, complete = p.part_chain(g, "out")
+            self.assertFalse(complete)
+            self.assertEqual(p._chain_name(parts, complete), "unknown")
+        self.assertEqual(p.part_chain(None, "out"), ([], False))
+
+    def test_magi2_build(self):
+        g = {"m": node("MAGI2LoadModel", model="w4a8_sharded"), "out": node("SaveVideo", video=["m", 0])}
+        self.assertEqual(p._chain_name(*p.part_chain(g, "out")), "MAGI-2 w4a8_sharded")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
