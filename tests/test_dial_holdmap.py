@@ -86,8 +86,8 @@ def check_sampler(dtype):
 
 def check_schema():
     inputs = nodes.DialRack.GET_SCHEMA().inputs
-    assert [i.id for i in inputs] == ["model", "rack", "dials", "curve_audio", "hold_map", "mask"]
-    assert inputs[-2].optional and inputs[-2].force_input and inputs[-2].get_io_type() == "STRING"  # Time Smear's socket
+    assert [i.id for i in inputs] == ["model", "rack", "dials", "curve_audio", "hold_map", "mask", "mask_words", "clip"]
+    assert inputs[-4].optional and inputs[-4].force_input and inputs[-4].get_io_type() == "STRING"  # Time Smear's socket
 
 
 def main():

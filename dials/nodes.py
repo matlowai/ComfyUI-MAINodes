@@ -11,7 +11,7 @@ import folder_paths
 import node_helpers
 from comfy_api.latest import io, ui
 
-from . import basins, blocks, core, envelopes, families, regions, routes, timecurve, turbo_unclamp
+from . import basins, blocks, core, envelopes, families, regions, routes, timecurve, turbo_unclamp, words
 
 routes.install()
 
@@ -90,6 +90,11 @@ class DialRack(io.ComfyNode):
                 io.Mask.Input("mask", optional=True,
                               tooltip="Self-attention mask: only this part of the picture reads the rack's dials; the rest reads your prompt as "
                                       "written. Grey is a partial effect. Chain racks for several regions. " + ", ".join(regions_on()) + "."),
+                io.String.Input("mask_words", default="", optional=True,
+                                tooltip="Mask by word, e.g. face, or: face, hands. The model's own self-attention finds it: the sampler runs a few steps, "
+                                        "reads where the word is, then starts again with the dials only there. Connect clip. With a mask too, both must agree. "
+                                        "Ideogram 4.6."),
+                io.Clip.Input("clip", optional=True, tooltip="The text encoder that wrote the prompt; needed for mask_words only."),
             ],
             outputs=[io.Model.Output()],
             hidden=[io.Hidden.unique_id],
@@ -110,15 +115,15 @@ class DialRack(io.ComfyNode):
         return tuple(files)
 
     @classmethod
-    def execute(cls, model, rack, dials=None, curve_audio=None, hold_map=None, mask=None) -> io.NodeOutput:
+    def execute(cls, model, rack, dials=None, curve_audio=None, hold_map=None, mask=None, mask_words="", clip=None) -> io.NodeOutput:
         rows = json.loads(rack or "[]")
         if not isinstance(rows, list):
             raise ValueError("rack must be a JSON list of rows")
         active = [r for r in rows if r.get("on", True) and (r.get("hold") or float(r.get("strength", 0)) != 0)]
         if any(r.get("solo") for r in active):
             active = [r for r in active if r.get("solo")]
-        if mask is not None:
-            m, report = cls.masked(model, active, dials, mask)
+        if mask is not None or words.parse(mask_words):
+            m, report = cls.masked(model, active, dials, mask, words.parse(mask_words), clip)
             return io.NodeOutput(m, ui=ui.PreviewText(report))
         if any(r.get("time") for r in active):
             return cls.timed(model, active, dials, curve_audio, hold_map)
@@ -166,7 +171,7 @@ class DialRack(io.ComfyNode):
         return m, report
 
     @classmethod
-    def masked(cls, model, active, dials, mask):
+    def masked(cls, model, active, dials, mask, wanted=(), clip=None):
         """Every row acts inside the mask only, through the model's self-attention (regions.py)."""
         family = families.of_model(model)
         families.require(family, "mask", "disconnect the rack's mask")
@@ -183,7 +188,12 @@ class DialRack(io.ComfyNode):
         if not applied:
             return model, core.rack_report(applied)
         report = core.rack_report(applied) + ("\n" + core.rack_hold_shift(applied, holds)[1] if holds else "")
-        m = regions.add_regions(model, [regions.rack_region(applied, holds, specs, mask)])
+        if wanted and clip is None:
+            raise ValueError("mask_words needs the text encoder: connect clip")
+        found = {w: words.word_prompt(clip, w) for w in wanted}
+        m = regions.add_regions(model, [regions.rack_region(applied, holds, specs, mask, found=found)])
+        if wanted:
+            return m, report + f"\nself-attention mask: the sampler looks for {', '.join(wanted)} in its first {words.SCOUT_STEPS} steps, then starts again"
         return m, report + f"\nself-attention mask: {float(mask.float().mean()):.0%} of the picture reads these dials"
 
     @classmethod

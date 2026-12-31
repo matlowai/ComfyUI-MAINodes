@@ -9,7 +9,8 @@ CPU only, no model files: a tiny instance of the real Ideogram4Transformer2DMode
   3. a region prompt at amount 1 on a white mask equals rendering that prompt, and leaves an unconditional pass alone;
   4. several racks add regions, holds and envelopes work inside a mask, and the original model is untouched;
   5. block strengths: all ones equals the plain dial, a late start changes the result, envelopes scale it;
-  6. mask_tokens: area averaging and the first-frame-alone clip mapping; attention_bias keeps copies apart.
+  6. a word mask: found by a short scouting run, and equal to the same mask given by hand;
+  7. mask_tokens: area averaging and the first-frame-alone clip mapping; attention_bias keeps copies apart.
 Exit code 0 = pass.
 """
 import importlib
@@ -142,6 +143,48 @@ def check_blocks(m, clip, dial):
     close(call(stepped, clip, step=3), call(m, clip, step=3), "block envelope, last step")
 
 
+def check_words(m, clip, dial):
+    """The word mask: the scouting run reads each block's attention, and the real run equals the same mask given by hand."""
+    words = importlib.import_module("mai_dials.words")
+
+    class Clip:  # a tokenizer with ComfyUI's shape: {name: [[(id, weight), ...]]}
+        def tokenize(self, text):
+            return {"t": [[(t, 1.) for t in ["<user>", *text.split(), "<end>"]]]}
+
+        def encode_from_tokens_scheduled(self, tokens):
+            return clip.encode_from_tokens_scheduled(" ".join(t for t, _ in tokens["t"][0]))
+    assert words.word_prompt(Clip(), "green coat")[1] == (5, 7) and words.parse(" face, hands,face,") == ["face", "hands"]
+    q, k = torch.zeros(1, 1, 6, 4), torch.zeros(1, 1, 6, 4)
+    q[0, 0, 4, 0], k[0, 0, 3, 0] = 10., 10.  # picture token 4 looks at the word in row 3
+    share = words.share_of_word(q, k, (0, 3), (3, 4), (4, 6), .5)[0]
+    assert share[0] > .99 and abs(float(share[1]) - .25) < 1e-6, share
+
+    ins = {"dial_0": dial}
+    rows = json.dumps([{"input": "dial_0", "strength": 1.5}])
+    racked = nodes.DialRack.execute(model=m, rack=rows, dials=ins, mask_words="fox", clip=Clip()).result[0]
+    wrapper, = racked.get_wrappers("sampler_sample", regions.KEY)
+    seen = []
+
+    def sampler(guider, sigmas, extra_args, callback, noise):
+        fake = racked.clone()
+        fake.model_options = extra_args["model_options"]
+        seen.append((len(sigmas) - 1, extra_args["model_options"]["transformer_options"][regions.KEY], callback))
+        return call(fake, clip, step=0)
+    out = wrapper(sampler, None, SIGMAS, {"model_options": racked.model_options}, "callback", torch.zeros(1, 4, 4, 6))
+    assert [(n, c) for n, _, c in seen] == [(3, None), (4, "callback")], "the scouting run is not a short, silent run before the real one"
+    maps = words.LAST["maps"]
+    assert {(w, b) for w, _, b in maps} == {("fox", 0), ("fox", 1), ("fox", 2)} and words.LAST["grid"] == (4, 6)
+    mask = seen[1][1][0].mask
+    assert mask.shape == (1, 4, 6) and not seen[1][1][0].words and 0 < float(mask.mean()) < 1
+    close(out, call(rack(m, json.loads(rows), ins, mask), clip, step=0), "a word mask against the same mask by hand")
+    assert racked.model_options["transformer_options"][regions.KEY][0].words, "the model's own region was changed"
+    half = nodes.DialRack.execute(model=m, rack=rows, dials=ins, mask=LEFT, mask_words="fox", clip=Clip()).result[0]
+    seen.clear()
+    wrapper(sampler, None, SIGMAS, {"model_options": half.model_options}, None, torch.zeros(1, 4, 4, 6))
+    assert torch.allclose(seen[1][1][0].mask[..., :3], mask[..., :3]) and float(seen[1][1][0].mask[..., 3:].max()) == 0, "mask and word do not both count"
+    fails(lambda: nodes.DialRack.execute(model=m, rack=rows, dials=ins, mask_words="fox"), "connect clip")
+
+
 def check_math():
     g = regions.mask_tokens(LEFT, 1, 4, 6).reshape(4, 6)
     assert torch.equal(g[:, :3], torch.ones(4, 3)) and torch.equal(g[:, 3:], torch.zeros(4, 3))
@@ -167,6 +210,7 @@ def main():
     check_mask(m, clip, dial, other)
     check_prompt(m, clip)
     check_blocks(m, clip, dial)
+    check_words(m, clip, dial)
     print("test_dial_regions: PASS")
 
 

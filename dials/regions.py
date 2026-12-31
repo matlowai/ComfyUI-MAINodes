@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 from comfy.patcher_extension import WrappersMP
 
-from . import blocks, core, families
+from . import blocks, core, families, words
 
 KEY = "mai_dial_regions"  # transformer_options: the model's regions; also the wrapper's key
 OFF = -60.0               # exp(-60): a copy this far down gets no attention
@@ -38,6 +38,7 @@ class Region:
     first: int = 0                             # model blocks that read the copy
     last: int = 10 ** 6
     options: dict = field(default_factory=dict)  # what only one family reads (clip time, audio)
+    words: dict = field(default_factory=dict)  # {word: words.word_prompt()}: the mask comes from the model's attention to these
 
     def shift(self, progress):
         """The copy's dial shift at this point of the sampling (0..1), or None."""
@@ -151,6 +152,8 @@ class Ideogram4Regions:
                     masks.append(text_mask if region.prompt is None else text_mask.new_ones(batch, f.shape[1]))
             length = rows[-1][1] + (refs.shape[1] if refs is not None else 0) + image.shape[1]
             gates = torch.stack([gate(r, *grid, i, options, batch) for i, r in enumerate(regions)])  # [regions, batch, tokens]
+            if words.TAP in options:
+                options[words.TAP]["grid"] = grid
             call.update(rows=rows, length=length, tokens=image.shape[1], gates=gates, bias={})
             return original(dm, torch.cat(copies, 1), refs, image, t, torch.cat([*at, positions[n:]]),
                             None if text_mask is None else torch.cat(masks, 1), grid, transformer_options=transformer_options)
@@ -182,6 +185,15 @@ class Ideogram4Regions:
         def attend(func, q, k, v, heads, mask=None, **kw):
             b, _, length, dim = q.shape
             scale = dim ** -0.5
+            tap = options.get(words.TAP)
+            if tap is not None:
+                step = min(range(len(tap["sigmas"])), key=lambda i: abs(tap["sigmas"][i] - float(options["sigmas"].flatten()[0])))
+                kinds = options.get("cond_or_uncond") or [0]
+                keep = [i for i in range(b) if kinds[i * len(kinds) // b] == 0]
+                for (word, (first, last)), (start, _) in zip(tap["words"], call["rows"][1:]):
+                    if keep:
+                        tap["maps"][(word, step, kw["transformer_options"]["block_index"])] = words.share_of_word(
+                            q[keep], k[keep], call["rows"][0], (start + first, start + last), (length - call["tokens"], length), scale).mean(0).cpu()
             extra_q, extra_k = bias(kw["transformer_options"]["block_index"], q.device, torch.float32)
             extra = extra_q.shape[-1]
             q = torch.cat((q, (extra_q / scale).to(q.dtype).expand(b, heads, -1, -1)), -1)
@@ -222,10 +234,13 @@ def add_regions(model, regions):
         raise ValueError(f"at most {MAX_REGIONS} masked dials or prompts on one model, got {len(options[KEY])}")
     m.remove_wrappers_with_key(WrappersMP.DIFFUSION_MODEL, KEY)
     m.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, KEY, Ideogram4Regions())
+    m.remove_wrappers_with_key(WrappersMP.SAMPLER_SAMPLE, KEY)
+    if any(r.words for r in options[KEY]):
+        m.add_wrapper_with_key(WrappersMP.SAMPLER_SAMPLE, KEY, words.Scout(KEY))
     return m
 
 
-def rack_region(applied, holds, specs, mask, amount=1.0):
+def rack_region(applied, holds, specs, mask, amount=1.0, found=None):
     """The rack's post rows as one region: holds and envelopes work as in a rack without a mask."""
     from . import envelopes
     if any(d["mode"] != "post" for _, d, _ in applied):
@@ -235,4 +250,4 @@ def rack_region(applied, holds, specs, mask, amount=1.0):
         terms = [(combined["vec"], 1.0, None)]
     else:
         terms = [(d["vec"], s, None if spec is None else envelopes.envelope_curve(spec)) for (_, d, s), spec in zip(applied, specs)]
-    return Region(" + ".join(label for label, _, _ in applied), terms, mask=mask, amount=amount)
+    return Region(" + ".join(label for label, _, _ in applied), terms, mask=mask, amount=amount, words=found or {})
