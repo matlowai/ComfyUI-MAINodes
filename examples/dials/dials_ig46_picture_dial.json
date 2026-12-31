@@ -123,7 +123,7 @@
    "title": "day: farmhouse",
    "pos": [
     0,
-    480
+    640
    ],
    "size": [
     280,
@@ -164,7 +164,7 @@
    "title": "night: farmhouse",
    "pos": [
     0,
-    860
+    1010
    ],
    "size": [
     280,
@@ -205,7 +205,7 @@
    "title": "day: street",
    "pos": [
     300,
-    480
+    640
    ],
    "size": [
     280,
@@ -246,7 +246,7 @@
    "title": "night: street",
    "pos": [
     300,
-    860
+    1010
    ],
    "size": [
     280,
@@ -287,7 +287,7 @@
    "title": "day: harbour",
    "pos": [
     600,
-    480
+    640
    ],
    "size": [
     280,
@@ -328,7 +328,7 @@
    "title": "night: harbour",
    "pos": [
     600,
-    860
+    1010
    ],
    "size": [
     280,
@@ -373,7 +373,7 @@
    ],
    "size": [
     420,
-    440
+    600
    ],
    "flags": {},
    "order": 9,
@@ -635,7 +635,8 @@
     "fixed"
    ],
    "widgets_values_named": {
-    "noise_seed": 21
+    "noise_seed": 21,
+    "control_after_generate": "fixed"
    }
   },
   {

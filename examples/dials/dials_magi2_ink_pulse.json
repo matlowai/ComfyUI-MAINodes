@@ -2,7 +2,7 @@
  "id": "206ba784-f0a6-50bb-b812-f8bd04c6e8ff",
  "revision": 0,
  "last_node_id": 10,
- "last_link_id": 10,
+ "last_link_id": 11,
  "nodes": [
   {
    "id": 1,
@@ -407,6 +407,7 @@
    ],
    "widgets_values_named": {
     "seed": 20261117,
+    "control_after_generate": "fixed",
     "steps": 16,
     "sampler_name": "unipc2_bh2_shifted",
     "scheduler": "magi2_shifted",
@@ -470,7 +471,9 @@
     {
      "name": "fps",
      "type": "FLOAT",
-     "links": []
+     "links": [
+      10
+     ]
     }
    ],
    "properties": {
@@ -517,6 +520,14 @@
      "type": "AUDIO",
      "link": 9,
      "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 10,
+     "widget": {
+      "name": "fps"
+     }
     }
    ],
    "outputs": [
@@ -524,7 +535,7 @@
      "name": "VIDEO",
      "type": "VIDEO",
      "links": [
-      10
+      11
      ]
     }
    ],
@@ -532,20 +543,14 @@
     "Node name for S&R": "CreateVideo"
    },
    "widgets_values": [
-    [
-     "7",
-     2
-    ],
+    30.0,
     "auto",
     "sRGB",
     "auto",
     "none"
    ],
    "widgets_values_named": {
-    "fps": [
-     "7",
-     2
-    ],
+    "fps": 30.0,
     "bit_depth": "auto",
     "color_space": "sRGB",
     "chroma_subsampling": "auto",
@@ -558,7 +563,7 @@
    "title": "Save",
    "pos": [
     2560,
-    400
+    500
    ],
    "size": [
     480,
@@ -571,7 +576,7 @@
     {
      "name": "video",
      "type": "VIDEO",
-     "link": 10
+     "link": 11
     }
    ],
    "outputs": [
@@ -693,6 +698,14 @@
   ],
   [
    10,
+   7,
+   2,
+   8,
+   2,
+   "FLOAT"
+  ],
+  [
+   11,
    8,
    0,
    9,

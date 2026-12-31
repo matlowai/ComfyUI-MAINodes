@@ -2,7 +2,7 @@
  "id": "571cab22-5bed-56bd-be94-f8c5a312ab4e",
  "revision": 0,
  "last_node_id": 13,
- "last_link_id": 13,
+ "last_link_id": 14,
  "nodes": [
   {
    "id": 1,
@@ -147,7 +147,7 @@
    "title": "Mask: nothing (black)",
    "pos": [
     420,
-    500
+    620
    ],
    "size": [
     300,
@@ -186,7 +186,7 @@
    "title": "Mask: left half (white)",
    "pos": [
     420,
-    660
+    780
    ],
    "size": [
     300,
@@ -225,7 +225,7 @@
    "title": "Left half only (or load your own mask)",
    "pos": [
     760,
-    500
+    620
    ],
    "size": [
     300,
@@ -535,6 +535,7 @@
    ],
    "widgets_values_named": {
     "seed": 42,
+    "control_after_generate": "fixed",
     "steps": 8,
     "sampler_name": "unipc2_bh2_shifted",
     "scheduler": "magi2_shifted",
@@ -598,7 +599,9 @@
     {
      "name": "fps",
      "type": "FLOAT",
-     "links": []
+     "links": [
+      13
+     ]
     }
    ],
    "properties": {
@@ -645,6 +648,14 @@
      "type": "AUDIO",
      "link": 12,
      "shape": 7
+    },
+    {
+     "name": "fps",
+     "type": "FLOAT",
+     "link": 13,
+     "widget": {
+      "name": "fps"
+     }
     }
    ],
    "outputs": [
@@ -652,7 +663,7 @@
      "name": "VIDEO",
      "type": "VIDEO",
      "links": [
-      13
+      14
      ]
     }
    ],
@@ -660,20 +671,14 @@
     "Node name for S&R": "CreateVideo"
    },
    "widgets_values": [
-    [
-     "10",
-     2
-    ],
+    30.0,
     "auto",
     "sRGB",
     "auto",
     "none"
    ],
    "widgets_values_named": {
-    "fps": [
-     "10",
-     2
-    ],
+    "fps": 30.0,
     "bit_depth": "auto",
     "color_space": "sRGB",
     "chroma_subsampling": "auto",
@@ -686,7 +691,7 @@
    "title": "Save",
    "pos": [
     2560,
-    400
+    500
    ],
    "size": [
     480,
@@ -699,7 +704,7 @@
     {
      "name": "video",
      "type": "VIDEO",
-     "link": 13
+     "link": 14
     }
    ],
    "outputs": [
@@ -845,6 +850,14 @@
   ],
   [
    13,
+   10,
+   2,
+   11,
+   2,
+   "FLOAT"
+  ],
+  [
+   14,
    11,
    0,
    12,

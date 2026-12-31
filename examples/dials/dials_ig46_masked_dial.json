@@ -199,7 +199,7 @@
    "title": "Mask: nothing (black)",
    "pos": [
     400,
-    500
+    620
    ],
    "size": [
     300,
@@ -238,7 +238,7 @@
    "title": "Mask: left half (white)",
    "pos": [
     400,
-    660
+    780
    ],
    "size": [
     300,
@@ -277,7 +277,7 @@
    "title": "Left half only (or load your own mask)",
    "pos": [
     740,
-    500
+    620
    ],
    "size": [
     300,
@@ -469,7 +469,8 @@
     "fixed"
    ],
    "widgets_values_named": {
-    "noise_seed": 11
+    "noise_seed": 11,
+    "control_after_generate": "fixed"
    }
   },
   {
