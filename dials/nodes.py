@@ -91,7 +91,7 @@ class DialRack(io.ComfyNode):
                               tooltip="Self-attention mask: only this part of the picture reads the rack's dials; the rest reads your prompt as "
                                       "written. Grey is a partial effect. Chain racks for several regions. " + ", ".join(regions_on()) + "."),
                 io.String.Input("mask_words", default="", optional=True,
-                                tooltip="Mask by word, e.g. face, or: face, hands. The model's own self-attention finds it: the sampler runs a few steps, "
+                                tooltip="Experimental. Mask by word, e.g. face, or: face, hands. The model's own self-attention finds it: the sampler runs a few steps, "
                                         "reads where the word is, then starts again with the dials only there. Connect clip. With a mask too, both must agree. "
                                         "Ideogram 4.6."),
                 io.Clip.Input("clip", optional=True, tooltip="The text encoder that wrote the prompt; needed for mask_words only."),

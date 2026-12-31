@@ -81,6 +81,8 @@ What works where (from `dials/families.py`; `python tests/test_dial_families.py 
 | Turbo Unclamp | yes | yes | yes | yes | no: needs a MAGI-2 turbo LoRA to split |
 | Basin Dial Rack | yes | yes | yes | yes | no: needs a basin file made from MAGI-2 turbo LoRAs |
 
+"Yes" means it is wired up, not that it is tuned: MAGI-2 support is early, see [MAGI-2](#magi-2) for what has been seen in renders.
+
 A missing feature stops with a short error that names the models it works on. The H3 probe bank
 (`dials/_probes/h3-probes-v1.json` and its 14 `h3p_*.safetensors` axes) is bundled with the node pack so the editor
 and wheel work out of the box; placing a bank under `models/loras/dials/_probes/` overrides the bundled copy. Each dial file records its family
@@ -303,13 +305,28 @@ every picture token reads a mix of them set by the mask. The mix is made inside 
 and a white mask is the plain dial. Picture tokens still see each other, so light and mood spread a little past the edge.
 
 On MAGI-2 a mask can be a clip (one picture per frame, e.g. from SAM tracking; it is fitted to the video's length), and
-clip-time curves use the same mechanism, so they cost no extra model calls. H3 has its own version of this: **H3 Brick Dials**
+clip-time curves use the same mechanism by default, so they cost no extra model calls (not reliable yet, see [MAGI-2](#magi-2)). H3 has its own version of this: **H3 Brick Dials**
 ([docs/H3_BRICK_DIALS.md](../docs/H3_BRICK_DIALS.md)).
+
+**mask_words** on the Dial Rack (Ideogram 4.6, experimental) finds the mask from a word instead: type `face` and connect the
+`clip` that wrote the prompt. In the first renders (2 seeds) "face" landed on the face, while "coat" barely changed the coat. For
+anything but faces, a mask from SAM is the safer choice for now.
 
 Not with: seamless tiling, another attention patch, or block strengths (Ideogram); Long Video, or an `attention_backend` other than
 Default or Flash H8 (MAGI-2). These stop with an error. Tests: `tests/test_dial_regions.py`, `tests/test_dial_magi2.py`.
 
 ## MAGI-2
+
+> **Early and under active development.** Try it, expect rough edges, and please report what breaks. Node inputs, defaults and
+> saved racks may still change. Everything below was seen on 1 seed at 640x352, 25 frames and 8 steps.
+>
+> | | so far |
+> |---|---|
+> | dial from prompts, whole clip | works: night and derelict at +2 |
+> | mask, or a second prompt in part of the video | works for things that belong to one object (one cottage of two turned to brick, or derelict). The rest of the scene still shifts a little, and scene light such as night spreads everywhere |
+> | dial from pictures | weak: day/night at +2 barely changed the clip; higher strengths not tried yet |
+> | dial from videos, block strengths, step envelopes, audio-driven curves | built and tested on CPU, not judged in renders |
+> | clip-time curves | not reliable yet: a night dial switched on halfway through a 2 s clip changed the whole clip. A second way (`"method": "blend"` in the row's `time`, as on H3, one more model call per step) is being tested |
 
 *MAGI-2 Load Model → **MAGI-2 Dial Rack** → MAGI-2 Sampler.* Make dials with **MAGI-2 Make Dial**: it runs only the text encoder and
 reads one small matrix from the checkpoint, so the 482B video model is never loaded. **From Pictures** and **From Videos** go through
@@ -451,7 +468,9 @@ the pairs also differed in framing and light. Treat this node as an experiment.
 ## Picture pairs
 
 On **Ideogram 4.6** the pictures go through the vision part of its Qwen3-VL-8B encoder and only the words after the picture count.
-Use `the image above` instead of `<Picture 1>` in your own sentence. The rest of this section describes H3.
+Use `the image above` instead of `<Picture 1>` in your own sentence. Picture dials need more strength than text dials there: a
+day/night dial from 6 picture pairs matched the text dial at 3 with 6 (framing `look`) or 9 (`content`), both ways, on 2 seeds of
+one scene. The rest of this section describes H3.
 
 Connect pictures to **Make Dial from Pictures** (`MAIDialMakeFromPictures`) with the H3 CLIP and MODEL: an IMAGE
 batch on `pictures_a` / `pictures_b`, and/or single pictures on the `group_a` / `group_b` sockets (a new socket appears
