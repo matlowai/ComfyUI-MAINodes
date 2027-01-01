@@ -1,0 +1,7 @@
+# Left out of the Comfy Registry download (100 MB limit). Everything stays on GitHub.
+# Demo clips and pictures for the README and the web pages. No node uses them.
+/assets/
+# Pictures and clips in the Snap notes. The documents stay: Snap points its agents at AGENT_START.md and SNAP_RULES.md.
+/docs/snap/**/*.png
+/docs/snap/**/*.jpg
+/docs/snap/**/*.mp4
