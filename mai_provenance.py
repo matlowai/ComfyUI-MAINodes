@@ -22,7 +22,7 @@ else:
 
 _LOCK = threading.Lock()
 _FORMATS = {".mp4": "video/mp4", ".mov": "video/quicktime", ".png": "image/png",
-            ".wav": "audio/wav", ".jpg": "image/jpeg", ".webp": "image/webp"}
+            ".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".jpg": "image/jpeg", ".webp": "image/webp"}
 _LABEL = "ai.matlowai.provenance"
 _LOG = logging.getLogger(__name__)
 
@@ -453,6 +453,28 @@ ACTION_HELP = ("Auto assumes generated unless a RelayVSR export is recognized. I
                "non_generative skips signing and adds no AI disclosure. Re-encoding may remove existing credentials.")
 
 
+SIGNING = ("on", "off: I accept responsibility for labelling")
+SIGNING_HELP = ("On signs the file with C2PA Content Credentials and marks it as made or altered with AI. Off saves it without that label, "
+                "in any format. It is your responsibility to determine whether you need the label, whether the embedded ComfyUI workflow is "
+                "enough, or whether nothing is needed in your jurisdiction. Consult your own counsel.")
+CANNOT_SIGN = ("webm", "mkv", "opus")
+
+
+def signing_option():
+    """Last input of a save node, so values stored by older workflows keep their places."""
+    return (list(SIGNING), {"default": SIGNING[0], "tooltip": SIGNING_HELP})
+
+
+def signing_problem(file_format, signing, ai_action=None):
+    """Why this choice would leave a file unlabelled by accident, or True. For a node's check before anything renders."""
+    if signing not in (None, *SIGNING):
+        return f"signing must be one of {SIGNING}"
+    if file_format in CANNOT_SIGN and signing in (None, SIGNING[0]) and ai_action != PASS_THROUGH:
+        good = "FLAC, MP3 or WAV" if file_format == "opus" else "MP4 (it can hold AV1) or MOV"
+        return f"{file_format} files cannot be signed yet. Choose {good}, or turn signing off on this node."
+    return True
+
+
 def options():
     return {"provider": ("STRING", {"default": "", "tooltip": "Who provides the AI system this came from: fill it in if you run it for other people. Blank means unknown."}),
             "system_version": ("STRING", {"default": "", "tooltip": "Public model name and version, including adapters"}),
@@ -571,10 +593,19 @@ def _skipped():
     return {"signed": False, "skipped": True, "action": "non_generative", "reason": reason}
 
 
+def _turned_off(kwargs):
+    """Take the switch out of the signer's options. A status when signing is off, else None."""
+    if kwargs.pop("signing", SIGNING[0]) != SIGNING[1]:
+        return None
+    return {"signed": False, "skipped": True, "action": "signing_off", "reason": "Signing was turned off for this save. The file has no AI label."}
+
+
 def sign_buffer(buf, suffix, **kwargs):
     """Vault plaintext stays in memory."""
     try:
         buf.seek(0)
+        if off := _turned_off(kwargs):
+            return buf, off
         if kwargs.get("ai_action") == PASS_THROUGH:
             return buf, _skipped()
         dst = io.BytesIO()
@@ -621,9 +652,10 @@ def record_failure(path, result):
 def sign_file(path, *, sidecar=True, **kwargs):
     """Keep the original until the signed sibling passes local validation."""
     path = Path(path)
-    if kwargs.get("ai_action") == PASS_THROUGH:
-        result = _skipped()
-        if sidecar:
+    off = _turned_off(kwargs)
+    if off or kwargs.get("ai_action") == PASS_THROUGH:
+        result = off or _skipped()
+        if sidecar and not off:
             record_failure(path, result)
         return result
     suffix = path.suffix.lower()
@@ -735,7 +767,7 @@ def staging(target):
 def finish(source, target, **options):
     result = sign_file(source, sidecar=False, **options)
     final = publish(source, target)
-    if not result["signed"]:
+    if not result["signed"] and result.get("action") != "signing_off":  # chosen in the node: no note beside each file
         record_failure(final, result)
     return final, result
 

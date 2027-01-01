@@ -49,7 +49,7 @@ function report({ detail }) {
     const parts = [];
     if (warning.unsupported || warning.missing || warning.failed) {
         parts.push("Saved unsigned. Affected renders are retained. See job history for details.");
-        if (warning.unsupported) parts.push("Choose MP4, MOV or PNG for signing.");
+        if (warning.unsupported) parts.push("Choose MP4, MOV, PNG, WebP, FLAC, MP3 or WAV for signing.");
         if (warning.missing) parts.push("Install MAINodes requirements.txt in ComfyUI’s Python environment and restart ComfyUI.");
         if (warning.failed) parts.push("Check the signing setup.");
     }
@@ -59,9 +59,92 @@ function report({ detail }) {
     if (warning.message.textContent !== text) warning.message.textContent = text;
 }
 
+// Turning signing off shows one notice. Accepting it is remembered for this ComfyUI user. Nothing turns signing back on.
+const ON = "on", ACCEPTED = "MAINodes.UnsignedSavesAccepted";
+const ABOUT = "https://github.com/matlowai/ComfyUI-MAINodes/blob/main/docs/CALIFORNIA_AI_DISCLOSURE.md";
+let accepted, asking;
+
+const signingWidget = node => node.comfyClass?.startsWith("MAI") &&
+    node.widgets?.find(w => w.name === "signing" && w.options?.values?.[0] === ON);
+
+async function hasAccepted() {
+    accepted ??= await api.getSetting(ACCEPTED).then(Boolean, () => false);
+    return accepted;
+}
+
+function ask() {
+    asking ??= new Promise(resolve => {
+        const box = document.createElement("dialog");
+        box.id = "mai-signing-notice";
+        box.setAttribute("aria-labelledby", "mai-signing-title");
+        box.style.cssText = "max-width:35rem;padding:1.4rem 1.6rem;border-radius:.6rem;border:1px solid #888;background:var(--comfy-menu-bg,#262626);color:var(--fg-color,#eee);font:15px/1.5 sans-serif";
+        const add = (tag, text, css = "", parent = box) => {
+            const el = document.createElement(tag);
+            el.textContent = text;
+            el.style.cssText = css;
+            parent.append(el);
+            return el;
+        };
+        add("h2", "Turn off signing?", "margin:0 0 .6rem;font-size:1.25rem").id = "mai-signing-title";
+        const para = (text, parent) => add("p", text, "margin:.6rem 0", parent);
+        para("MAINodes signs each file on your computer with C2PA Content Credentials, an open standard. The signed label says the file was made or altered with AI, " +
+            "when, and which model files the workflow used. Nothing is uploaded. It works with MP4, MOV, PNG, WebP, FLAC, MP3 and WAV.");
+        para("With signing off, files are saved in any format without that label. They still carry the ComfyUI workflow if embed_workflow is on and the format can hold it.");
+        para("It is your responsibility to determine what applies to you:");
+        const list = add("ul", "", "margin:.3rem 0 .6rem;padding-left:1.3rem");
+        for (const text of ["whether to keep signing on and use a format that supports it,",
+            "whether the ComfyUI workflow saved in the file is enough, or", "whether no label is needed in your jurisdiction."]) add("li", text, "margin:.2rem 0", list);
+        const last = para("Laws such as California’s AI Transparency Act may apply. This is not legal advice; consult your own counsel. ");
+        const link = add("a", "More about signing and the law", "color:#7cc4ff", last);
+        link.href = ABOUT;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const row = add("div", "", "display:flex;justify-content:flex-end;flex-wrap:wrap;gap:.6rem;margin-top:1.2rem");
+        const button = "padding:.5rem .9rem;border-radius:.4rem;border:1px solid #888;cursor:pointer;font:inherit;";
+        const keep = add("button", "Keep signing on", button + "background:#2f6f4f;color:#fff", row);
+        const off = add("button", "I understand, turn it off", button + "background:transparent;color:inherit", row);
+        keep.onclick = () => box.close();
+        off.onclick = () => box.close("accept");
+        box.onclose = () => {
+            const yes = box.returnValue === "accept";
+            box.remove();
+            asking = undefined;
+            if (yes) {
+                accepted = true;
+                api.storeSetting(ACCEPTED, new Date().toISOString()).catch(() => {});
+            }
+            resolve(yes);
+        };
+        document.body.append(box);
+        box.showModal();
+        keep.focus();
+    });
+    return asking;
+}
+
+async function checkSigning(node) {
+    const widget = signingWidget(node);
+    if (!widget || widget.value === ON || await hasAccepted()) return;
+    if (!await ask()) {
+        widget.value = ON;
+        node.setDirtyCanvas?.(true, true);
+    }
+}
+
 app.registerExtension({
     name: "MAINodes.Provenance",
     setup() {
         api.addEventListener("executed", report);
     },
+    nodeCreated(node) {
+        const widget = signingWidget(node);
+        if (!widget) return;
+        const before = widget.callback;
+        widget.callback = function (...args) {
+            const result = before?.apply(this, args);
+            checkSigning(node);
+            return result;
+        };
+    },
+    loadedGraphNode: checkSigning,
 });

@@ -85,12 +85,12 @@ file is the same one, and it says what the workflow was set to use, not what ran
 
 ## How to use them
 
-1. End your workflow with **MAI Video Out** (or **MAI Video Out (VIDEO, signed)** in place of ComfyUI's Save Video) or **MAI Image Out** (in place of Save Image).
+1. End your workflow with **MAI Video Out** (or **MAI Video Out (VIDEO, signed)** in place of ComfyUI's Save Video) or **MAI Image Out** (in place of Save Image), or **MAI Audio Out** (in place of Save Audio).
    Our example workflows already do.
 2. The model files are read from your workflow. Type **system_version** if you want a clearer name (`MiniMax H3 + my LoRA`), or if the console says the model is unknown. Fill in **provider** only if you
    run this for other people: that is you or your service, not the model's maker.
 3. Leave **ai_action** on `auto` for something generated from scratch. Pick `altered` if AI changed existing footage. Pick `non_generative` only for a plain trim or copy; it adds no label.
-4. Save MP4, MOV or PNG. WebM and MKV stay unsigned.
+4. Save MP4, MOV, PNG, WebP, FLAC, MP3 or WAV. WebM, MKV and Opus cannot be signed yet, so the nodes stop before rendering unless you turn signing off.
 5. Check the file in [MATLOWAI Verify](https://huggingface.co/spaces/MATLOWAI/verify), or with `c2patool yourfile.mp4`.
 
 ## What it does not do
@@ -99,6 +99,13 @@ file is the same one, and it says what the workflow was set to use, not what ran
   where that is technically feasible, and we do not claim this meets that on its own.
 - **It does not prove which model ran.** Provider and model are what you typed or what the graph says.
 - **The signature is your installation's own key**, so checkers show the signer as untrusted. The file can still be checked for changes.
-- **Other save nodes are not covered.** ComfyUI's own Save Video and Save Image do not add this label.
+- **Other save nodes are not covered.** ComfyUI's own Save Video, Save Image and Save Audio do not add this label.
+
+## Turning it off
+
+Each save node has a **signing** switch. Off saves the file in any format with no signature and no label. The first time you turn it off, a notice explains the method and that it is your
+responsibility to determine what applies to you: whether to keep signing on and use a format that supports it, whether the ComfyUI workflow saved in the file is enough, or whether no label is
+needed in your jurisdiction. Consult your own counsel. You accept the notice once. Scripts that use the API do so by sending the switch's full text, `off: I accept responsibility for labelling`.
+
 
 Settings, keys and troubleshooting: [Signed saves](../README.md#signed-saves).

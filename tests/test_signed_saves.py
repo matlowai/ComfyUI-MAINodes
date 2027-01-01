@@ -1,6 +1,7 @@
 """CPU-only integration tests. Run with python tests/test_signed_saves.py."""
 from concurrent.futures import ThreadPoolExecutor
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -317,6 +318,27 @@ class SignedSaves(unittest.TestCase):
         self.assertEqual((claim["provider"], claim["system_source"], claim["parts_complete"]), ("unknown", "workflow_parts", True))
         self.assertIn({"role": "adapter", "file": "pika_h3_flex_fl2va_v1_bf16.safetensors", "published_at": "Comfy-Org/MiniMax-H3",
                        "matched_by": "file name"}, claim["parts"])
+
+    def test_signing_switch(self):
+        on, off = provenance.SIGNING
+        for kind in provenance.CANNOT_SIGN:
+            self.assertIn("cannot be signed", provenance.signing_problem(kind, on))
+            self.assertIn("cannot be signed", provenance.signing_problem(kind, None))
+            self.assertIs(provenance.signing_problem(kind, off), True)
+            self.assertIs(provenance.signing_problem(kind, on, provenance.PASS_THROUGH), True)
+        for kind in ("mp4", "mov", "auto", "png", "webp", "flac", "mp3", "wav", None):
+            self.assertIs(provenance.signing_problem(kind, on), True)
+        self.assertIn("must be one of", provenance.signing_problem("mp4", "false"))
+        path = self.home / "off.png"
+        Image.new("RGB", (16, 16)).save(path)
+        before = path.read_bytes()
+        with self.assertNoLogs(provenance._LOG, level="WARNING"):
+            status = provenance.sign_file(path, signing=off)
+        self.assertEqual((status["signed"], status["skipped"], path.read_bytes()), (False, True, before))
+        self.assertFalse(list(self.home.glob("off*.provenance.json")))
+        buf, status = provenance.sign_buffer(io.BytesIO(before), ".png", signing=off)
+        self.assertEqual((status["action"], buf.read()), ("signing_off", before))
+        self.assertTrue(provenance.sign_file(path, signing=on, system_version="Example v1")["signed"])
 
     def test_unknown_label_and_private_notes(self):
         path = self.home / "unknown.png"

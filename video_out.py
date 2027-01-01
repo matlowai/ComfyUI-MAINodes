@@ -115,6 +115,7 @@ class MAIVideoOut:
                                "tooltip": "file stem under models/vae_approx used for the draft"}),
             **provenance.options(),
             "embed_workflow": provenance.workflow_option(),
+            "signing": provenance.signing_option(),
         }, "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"}}
 
     RETURN_TYPES = ("STRING", "STRING")

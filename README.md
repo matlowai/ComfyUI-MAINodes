@@ -17,7 +17,7 @@ and research nodes marked `(alpha)`.
 > **In California, or sharing AI video there? Save with MAI Video Out / MAI Image Out.** California's AI Transparency Act wants AI-made media to
 > carry a hidden label: who provides the system, which model, when, a unique ID, and that AI made or altered it. More of it starts on
 > **January 1, 2027**, for sites that offer models and for large platforms. These two nodes write that label into your file and sign it (C2PA), on by default and on your own
-> computer, and our example workflows use them. Use them in place of Save Video and Save Image. MAINodes is one part of the system, so it records the parts it can see (model files and
+> computer, and our example workflows use them. Use them in place of Save Video and Save Image, and MAI Audio Out in place of Save Audio. MAINodes is one part of the system, so it records the parts it can see (model files and
 > where they were published); if you run it for other people, fill in `provider` yourself. The label does not make a service compliant on its own. **[Who it applies to, how to use it, and its limits](docs/CALIFORNIA_AI_DISCLOSURE.md)**
 
 ![baseline vs inject 0.70 vs inject 0.50](assets/kitsune_threeway.gif)
@@ -221,9 +221,11 @@ This controls the embedded prompt, workflow and extra tags from this save. Off a
 
 [Check a saved file in MATLOWAI Verify](https://huggingface.co/spaces/MATLOWAI/verify) or use the local CLI below. Local file checks in the browser accept media up to 128 MiB. A public URL check contacts the source website. Verification can check the signed file and show reported labels. It cannot determine which model actually ran.
 
-MAI Video Out signs the final MP4 after encoding and audio muxing. Its VIDEO-input variant preserves ComfyUI Save Video settings. MAI Image Out signs PNGs. Draft MP4s, Compare and Seed Hunter previews, RelayVSR exports and the built-in Snap private and vault saves use the same signer. Vault media is signed in memory before encryption. Separate Snap installations and unrelated save nodes are outside this pack.
+MAI Video Out signs the final MP4 after encoding and audio muxing. Its VIDEO-input variant preserves ComfyUI Save Video settings. MAI Image Out signs PNG and WebP. MAI Audio Out signs FLAC, MP3 and WAV. Draft MP4s, Compare and Seed Hunter previews, RelayVSR exports and the built-in Snap private and vault saves use the same signer. Vault media is signed in memory before encryption. Separate Snap installations and unrelated save nodes are outside this pack.
 
 Signing is built into MAINodes. No separate node pack, verifier, catalog, account or API key is required. For a manual upgrade, run `python -m pip install -r requirements.txt` from this pack’s folder using ComfyUI’s Python environment, then restart ComfyUI. The new Python dependency is `c2pa-python`. Without it, the save nodes retain renders and report that they are unsigned. Signing needs Python 3.10 or newer and a supported c2pa-python wheel. The tested library version provides Windows x64 and ARM64, macOS Intel and Apple Silicon, and Linux glibc 2.28+ x64 and ARM64 wheels. Only Linux x64 was tested here. Signing runs offline. No account, upload or timestamp server is used.
+
+The **signing** switch on each save node is on by default. Off saves the file unsigned and unlabelled in any format; the first time, a notice asks you to accept that it is your responsibility to determine whether you need the label.
 
 No first-run form or account is required. Signing runs locally. Older global provider preferences are ignored. Check any explicit provider saved in a workflow before sharing or switching systems.
 
@@ -239,7 +241,7 @@ A local key and certificate are generated on first signed save under `~/.config/
 
 A valid signature with an **untrusted** certificate is expected for local keys. The file can be checked for changes while the signer’s identity remains unconfirmed. Sharing a public certificate fingerprint is optional. There is no trusted timestamp by default. Validation can fail after the signing certificate expires. An expired certificate needs replacement.
 
-MP4, MOV and PNG saves are checked before publication. Allow space for one extra output-sized file while signing. WebM and MKV stay unsigned, including WebM selected by Auto with AV1. To sign AV1 explicitly select MP4. If signing fails, the render is retained and a single dismissible warning summarizes problems across jobs. Successful saves and intentional skips do not open a panel. The console and a best-effort sidecar also report the failure. The ComfyUI history output includes `mai_provenance`, a list of per-file results with one-based indices and a `signed` flag. The original return sockets and Compare manifest are unchanged. A missing sidecar is reported separately. MAI Video Out also records status in its optional metadata file.
+Signed saves are checked before publication. Allow space for one extra output-sized file while signing. WebM, MKV and Opus cannot be signed yet: [the Content Credentials library](https://github.com/contentauth/c2pa-rs) does not support them. With signing on, MAI Video Out (VIDEO) and MAI Audio Out stop before rendering if you pick one. Auto saves AV1 as MP4. If signing fails, the render is retained and a single dismissible warning summarizes problems across jobs. Successful saves and intentional skips do not open a panel. The console and a best-effort sidecar also report the failure. The ComfyUI history output includes `mai_provenance`, a list of per-file results with one-based indices and a `signed` flag. The original return sockets and Compare manifest are unchanged. A missing sidecar is reported separately. MAI Video Out also records status in its optional metadata file.
 
 For incomplete or mismatched credentials, restore a valid matching pair from backup or configure a fresh pair through the environment variables above. Never overwrite an existing private key. Verify any replacement fingerprint independently. If publication fails because the filesystem will not accept a new file, check the console for a retained staging file before retrying.
 

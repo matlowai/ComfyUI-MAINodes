@@ -28,7 +28,11 @@ for (const snapFirst of [true, false]) {
     const originalQueue = api.queuePrompt;
     extension.setup();
     assert.equal(api.queuePrompt, originalQueue);
-    assert.equal(extension.nodeCreated, undefined);
+    // Only the signing switch is watched. Other nodes and widgets are left alone.
+    const other = {comfyClass:"SaveVideo",widgets:[{name:"signing",value:"off",options:{values:["on","off"]}},{name:"provider",value:""}]};
+    extension.nodeCreated(other);
+    assert.equal(other.widgets[0].callback, undefined);
+    assert.equal(other.widgets[1].value, "");
     assert.equal(extension.settings, undefined);
     if (!snapFirst) installSnap();
     const make = (kind, provider) => ({workflow:{privacy:true},output:{s:{class_type:kind,inputs:{seed:3,provider}}}});
