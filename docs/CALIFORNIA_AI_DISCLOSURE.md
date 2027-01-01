@@ -36,6 +36,19 @@ that by default, and our example workflows end in them.
 This is open source: anyone can swap the save node, edit the code or re-encode the file, and no node pack can prevent that. So we make labelling the easy path and are plain about its limits.
 We do not claim that this is all the law requires of anyone, or that publishing a model or LoRA is free of duties (see the table above).
 
+### What is feasible for us, and what is not
+
+The law asks for labelling "to the extent it is technically feasible". The write-ups we read disagree on how far that reaches, and none found an exemption for open models. This is where we stand:
+
+| | feasible here? | why |
+|---|---|---|
+| Sign and label a file when our code saves it | **yes, and it is on by default** | we control that step |
+| Weights and LoRAs that label their own output | no | a file of numbers cannot write a label, and whoever downloads it can change it |
+| Train a watermark into each model | no | it means retraining other people's large models, which is far beyond this project's budget |
+| Add a watermark after rendering | not well enough | in our limited tests it added noise to quiet audio and broke sync after trimming, and the message was not always recovered. In open source the method is public, which makes it easier to remove |
+
+So we sign. If a watermark turns up that holds up in open code without hurting the picture or sound, we will look at it again. Whether this is enough for you is a question for a lawyer.
+
 ## What the law asks for
 
 | since / from | who | what |
@@ -48,7 +61,8 @@ We do not claim that this is all the law requires of anyone, or that publishing 
 
 Sources: [LCW on SB 1000](https://www.lcwlegal.com/news/sb-1000-expands-and-revises-california-ai-transparency-requirements/),
 [Mayer Brown on AB 853](https://www.mayerbrown.com/en/insights/publications/2025/10/new-obligations-under-the-california-ai-transparency-act-and-companion-chatbot-law-add-to-the-compliance-list) (written before SB 1000),
-[Verystep on the label's five fields](https://verystep.com/guides/sb942-five-latent-disclosure-fields/).
+[Verystep on the label's five fields](https://verystep.com/guides/sb942-five-latent-disclosure-fields/),
+[Christophe Pettus on SB 1000 and open weights](https://thebuild.com/blog/sb-1000-everyone-is-a-covered-provider-now/) (August 2026, before it was signed).
 
 ## What the save nodes write
 
@@ -81,7 +95,7 @@ file is the same one, and it says what the workflow was set to use, not what ran
 
 ## What it does not do
 
-- **The label can be lost.** Re-encoding, screen recording and many upload sites remove it. There is no invisible watermark. The law asks for a label that is hard to remove
+- **The label can be lost.** Re-encoding, screen recording and many upload sites remove it. There is no invisible watermark ([why](#what-is-feasible-for-us-and-what-is-not)). The law asks for a label that is hard to remove
   where that is technically feasible, and we do not claim this meets that on its own.
 - **It does not prove which model ran.** Provider and model are what you typed or what the graph says.
 - **The signature is your installation's own key**, so checkers show the signer as untrusted. The file can still be checked for changes.
