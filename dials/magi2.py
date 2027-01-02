@@ -331,7 +331,9 @@ def scouted(spec, cond, run, fps, audio_fps):
 
 
 def attach(bundle, rows=(), added=(), blends=()):
-    """A copy of a MAGI2_MODEL bundle with these rows and regions on top of the ones it has."""
+    """A copy of a model bundle with these rows and regions on top of the ones it has. Both packs' bundles are plain dicts."""
+    if mamad8.is_home(bundle):
+        return mamad8.attach(bundle, rows, added, blends)
     install()
     old = bundle.get(KEY) or {}
     spec = {"rows": [*old.get("rows", []), *rows], "regions": [*old.get("regions", []), *added],
@@ -371,8 +373,12 @@ def time_regions(label, vec, strength, spec, features=None, mask=None):
 
 
 @contextlib.contextmanager
-def encoder(text_encoder="auto", clip=None):
-    """-> encode(prompt, reference groups) giving [tokens, 5120] features, with the encoder loaded once for all prompts."""
+def encoder(text_encoder="auto", clip=None, model=None):
+    """-> encode(prompt, reference groups) giving [tokens, 5120] features, with the encoder loaded once for all prompts.
+    model: the bundle the dial is made for; its own pack reads the prompts."""
+    if mamad8.is_home(model):
+        yield mamad8.Encoder(text_encoder, clip)
+        return
     pipeline = backend("pipeline")
     if clip is not None:
         def encode(prompt, groups=()):
@@ -409,8 +415,18 @@ def encoder(text_encoder="auto", clip=None):
         made.close()
 
 
+def saver(kind, model):
+    """A function that puts a picture tensor or a VIDEO into a file the model's own pack can read as a reference -> its path."""
+    if mamad8.is_home(model):
+        return {"image": mamad8.save_image, "video": mamad8.save_video}[kind]
+    pipeline = backend("pipeline")
+    return {"image": pipeline._save_ref_image_tensor, "video": pipeline._save_ref_video_input}[kind]
+
+
 def text_weight(bundle):
     """W of the checkpoint's text_embedder, [24576, 5120]: the only transformer weights a dial needs."""
+    if mamad8.is_home(bundle):
+        return mamad8.text_weight(bundle)
     import json
     from pathlib import Path
     from safetensors import safe_open
@@ -477,6 +493,10 @@ def make_dial(encode, space, pairs, subjects, name, debias=True, nuisance_dims=3
     prompts, weights, holds = core.parse_pairs(pairs, subjects)
     nuisance = core.nuisance_pairs(subjects) if debias else []
     cache = {}
+    if hasattr(encode, "together"):  # an encoder that reads its file once per call: all prompts in one
+        sides = [s for pp in (prompts, nuisance, *holds.values()) for pair in pp for s in pair]
+        texts = list(dict.fromkeys(t for s in sides for t, _ in core.side_terms(s)))
+        cache = {t: x.float().mean(0) for t, x in zip(texts, encode.together(texts))}
 
     def mean(text):
         if text not in cache:
@@ -492,11 +512,14 @@ def make_dial(encode, space, pairs, subjects, name, debias=True, nuisance_dims=3
 
 def make_reference_dial(encode, space, items_a, items_b, prompts, name, source, debias=True, nuisance_dims=3):
     """items: reference groups ({"image_path": ...} or {"video_path": ...}); every kept row comes after the picture, so all have read it."""
-    side = lambda items: torch.stack([torch.stack([encode(p, [item]).float().mean(0) for p in prompts]).mean(0) for item in items])
+    together = getattr(encode, "together", lambda texts, groups=(): [encode(t, groups) for t in texts])
+    side = lambda items: torch.stack([torch.stack([x.float().mean(0) for x in together(prompts, [item])]).mean(0) for item in items])
     a, b = side(items_a), side(items_b)
     paired = len(a) == len(b)
     diffs = b - a if paired else (b.mean(0) - a.mean(0))[None]
-    nuisance = [encode(y).float().mean(0) - encode(x).float().mean(0) for x, y in core.nuisance_pairs("")] if debias else []
+    generic = core.nuisance_pairs("") if debias else []
+    read = together([t for pair in generic for t in pair]) if generic else []
+    nuisance = [y.float().mean(0) - x.float().mean(0) for x, y in zip(read[::2], read[1::2])]
     meta = {"pairs": [[i, i] for i in range(len(a))] if paired else [], "source": source, "prompt": "\n".join(prompts),
             f"n_{source}_a": len(a), f"n_{source}_b": len(b), "paired_by_index": paired, "token_pooling": "prompt rows after the reference"}
     dial, report = direction(space, diffs, [1.0] * len(diffs), name, meta, nuisance, None, nuisance_dims)
@@ -515,3 +538,6 @@ def row_specs(applied, specs, profiles):
         out.append({"vec": dial["vec"], "strength": strength, "curve": None if spec is None else envelopes.envelope_curve(spec),
                     "blocks": None if blocks is None else [float(w) for w in blocks]})
     return out
+
+
+from . import mamad8  # noqa: E402  at the end: it builds on Run and biased_attention above

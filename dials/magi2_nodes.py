@@ -6,10 +6,34 @@ from comfy_api.latest import io, ui
 
 from . import core, families, follow, magi2, nodes, regions, timecurve, words
 
-Model = io.Custom("MAGI2_MODEL")
-Cond = io.Custom("MAGI2_COND")
+# One socket for both packs that run MAGI-2: MAGI-2-ComfyUI (MAGI2_MODEL) and ComfyUI-MAGI2-Mamad (MAGI2_HOME_MODEL). A model leaves as
+# the kind it came in, and magi2.attach picks the runtime by looking at it.
+Model = io.Custom("MAGI2_MODEL,MAGI2_HOME_MODEL")
+Cond = io.Custom("MAGI2_COND,CONDITIONING,MAGI2_TEXT")
 FAMILY = families.FAMILIES["MAGI-2"]
 ENCODER_TIP = "auto finds the Qwen3.5-27B file in models/text_encoders; or its file name."
+
+
+def prompt_of(text):
+    """The words of an encoded prompt, if its node passed them on."""
+    try:
+        return None if text is None else text["prompt"]
+    except (KeyError, TypeError, IndexError):
+        return None
+
+
+def features_of(text):
+    """[tokens, 5120] of an encoded prompt: a dict (MAGI-2-ComfyUI), ComfyUI's CONDITIONING, or a tensor."""
+    if isinstance(text, dict):
+        found = text["text"]
+    elif isinstance(text, (list, tuple)):
+        found = text[0][0]
+    else:
+        found = text
+    found = found[0] if found.ndim == 3 else found
+    if found.shape[-1] != magi2.DIM:
+        raise ValueError(f"the second prompt was not encoded for MAGI-2: its features are {found.shape[-1]} wide, not {magi2.DIM}")
+    return found
 
 
 class Magi2DialRack(io.ComfyNode):
@@ -118,7 +142,7 @@ class Magi2DialRegion(io.ComfyNode):
                         "For a dial in part of the video, connect a mask to the MAGI-2 Dial Rack instead.",
             inputs=[
                 Model.Input("model"),
-                Cond.Input("cond", tooltip="The region's own prompt, from MAGI-2 Text Encode. Write it as a whole scene that fits the main prompt."),
+                Cond.Input("cond", tooltip="The region's own prompt, from the text node of your MAGI-2 pack. Write it as a whole scene that fits the main prompt."),
                 io.Mask.Input("mask", optional=True, tooltip="Where the second prompt is read: one picture, or a clip of masks. Grey mixes the two. "
                                                              "Optional when follow_words or on_sound is used; with them, both must agree."),
                 io.Float.Input("amount", default=1.0, min=0.0, max=1.0, step=0.05, tooltip="How much of the main prompt the region gives up."),
@@ -131,25 +155,26 @@ class Magi2DialRegion(io.ComfyNode):
                 io.Boolean.Input("on_sound", default=False, optional=True,
                                  tooltip="The second prompt switches on when the clip's own sound hits (a punch, a clash) and fades after it."),
                 io.Float.Input("fade", default=.55, min=.05, max=5., step=.05, optional=True, tooltip="on_sound: how slowly it fades, in seconds."),
+                Cond.Input("main_text", optional=True, tooltip="Only for follow_words with the MAGI-2 Home nodes: your main prompt, from MAGI-2 Home Text Encode."),
             ],
             outputs=[Model.Output()],
         )
 
     @classmethod
-    def execute(cls, model, cond, mask=None, amount=1.0, audio="keep", first_block=0, last_block=39, follow_words="", on_sound=False, fade=.55) -> io.NodeOutput:
+    def execute(cls, model, cond, mask=None, amount=1.0, audio="keep", first_block=0, last_block=39, follow_words="", on_sound=False, fade=.55, main_text=None) -> io.NodeOutput:
         if amount == 0:
             return io.NodeOutput(model, ui=ui.PreviewText("region prompt off (amount 0): model unchanged"))
         found = words.parse(follow_words)
         if mask is None and not found and not on_sound:
             raise ValueError("say where or when the second prompt is read: connect a mask, type follow_words, or turn on on_sound")
-        options = {"audio": audio == "follow", **({"follow": {"words": found, "sound": bool(on_sound), "fade": float(fade)}} if found or on_sound else {})}
-        region = regions.Region("region prompt", prompt=cond["text"], mask=mask, amount=amount, first=first_block, last=last_block, options=options)
+        options = {"audio": audio == "follow", **({"follow": {"words": found, "sound": bool(on_sound), "fade": float(fade), "prompt": prompt_of(main_text)}} if found or on_sound else {})}
+        region = regions.Region("region prompt", prompt=features_of(cond), mask=mask, amount=amount, first=first_block, last=last_block, options=options)
         if "follow" in options:
             return io.NodeOutput(magi2.attach(model, added=[region]), ui=ui.PreviewText(
-                f"region prompt: {len(cond['text'])} tokens" + (f", follows {', '.join(found)}" if found else "") + (f", on when the sound hits, fades over {fade:g} s" if on_sound else "")
+                f"region prompt: {len(region.prompt)} tokens" + (f", follows {', '.join(found)}" if found else "") + (f", on when the sound hits, fades over {fade:g} s" if on_sound else "")
                 + f"; the sampler runs {follow.SCOUT_STEPS} steps to find out, then starts again (what it found is in the console)"))
         return io.NodeOutput(magi2.attach(model, added=[region]), ui=ui.PreviewText(
-            f"region prompt: {len(cond['text'])} tokens, read by {float(mask.float().mean()) * amount:.0%} of the video, blocks {first_block}-{last_block}; sound: {audio}"))
+            f"region prompt: {len(region.prompt)} tokens, read by {float(mask.float().mean()) * amount:.0%} of the video, blocks {first_block}-{last_block}; sound: {audio}"))
 
 
 def saved(dial, report, name, info, texts, folder=None):
@@ -189,7 +214,7 @@ class Magi2MakeDial(io.ComfyNode):
         if name:
             core.check_dial_name(name)
         core.parse_pairs(pairs, subjects)  # a typing mistake shows before the encoder loads
-        with magi2.encoder(text_encoder, clip) as encode:
+        with magi2.encoder(text_encoder, clip, model) as encode:
             dial, report = magi2.make_dial(encode, magi2.Space(magi2.text_weight(model)), pairs, subjects, name or "unsaved", debias, nuisance_dims)
         return saved(dial, report, name, info, [pairs, subjects], roots.get(folder))
 
@@ -222,9 +247,9 @@ class Magi2MakeDialFromPictures(io.ComfyNode):
             core.check_dial_name(name)
         a, b = nodes.picture_sides(pictures_a, pictures_b, group_a, group_b, folder_a, folder_b)
         prompts = nodes.framed(FAMILY, framing, prompt)
-        save = magi2.backend("pipeline")._save_ref_image_tensor
+        save = magi2.saver("image", model)
         items = [[{"image_path": save(p[i:i + 1])} for p in side for i in range(len(p))] for side in (a, b)]
-        with magi2.encoder(text_encoder) as encode:
+        with magi2.encoder(text_encoder, model=model) as encode:
             dial, report = magi2.make_reference_dial(encode, magi2.Space(magi2.text_weight(model)), *items, prompts, name or "unsaved", "pictures", debias, nuisance_dims)
         return saved(dial, report, name, info, prompts)
 
@@ -255,9 +280,9 @@ class Magi2MakeDialFromVideos(io.ComfyNode):
         info = nodes.info_from(**info)
         if name:
             core.check_dial_name(name)
-        save = magi2.backend("pipeline")._save_ref_video_input
+        save = magi2.saver("video", model)
         items = [[{"video_path": save(videos[k])} for k in sorted(videos, key=lambda x: int(x.rsplit("_", 1)[1]))] for videos in (videos_a, videos_b)]
-        with magi2.encoder(text_encoder) as encode:
+        with magi2.encoder(text_encoder, model=model) as encode:
             dial, report = magi2.make_reference_dial(encode, magi2.Space(magi2.text_weight(model)), *items, [prompt], name or "unsaved", "videos", debias, nuisance_dims)
         return saved(dial, report, name, info, [prompt])
 

@@ -325,7 +325,9 @@ Default or Flash H8 (MAGI-2). These stop with an error. Tests: `tests/test_dial_
 > **Early and under active development.** Try it, expect rough edges, and please report what breaks. Node inputs, defaults and
 > saved racks may still change. Everything below was seen on 1 seed per scene.
 
-Needs the [MAGI-2-ComfyUI](https://github.com/alisson-anjos/MAGI-2-ComfyUI) pack and its models (non-commercial licence). Clips:
+Needs one of two packs and its models (non-commercial licence): [MAGI-2-ComfyUI](https://github.com/alisson-anjos/MAGI-2-ComfyUI) by
+alisson-anjos or [ComfyUI-MAGI2-Mamad](https://github.com/mamad8c/ComfyUI-MAGI2-Mamad) ("MAGI-2 Home") by mamad8. The same dial nodes and
+the same dial files work with both, see [MAGI-2 Home](#with-the-magi-2-home-nodes). Clips:
 [Dials on MAGI-2](https://matlowai.github.io/ComfyUI-Dials/magi2.html).
 
 ### Which tool for what
@@ -365,6 +367,19 @@ In the curve editor pick **fast** (default) or **blend**:
 | blend | 22 min 53 s (1.9x) | H3's way, two predictions mixed per latent frame; stayed closer to the clip without the dial |
 
 A curve on MAGI-2 is on for every step unless `"steps"` says otherwise.
+
+### With the MAGI-2 Home nodes
+
+*MAGI-2 Home Load Model → **MAGI-2 Dial Rack** → MAGI-2 Home Sampler*, or *→ MAGI-2 Home for KSampler → KSampler*. The H3 and Ideogram nodes
+(*Apply Dial*, *Dial Rack*) do not fit this model, and dials made for H3 do not work on MAGI-2.
+
+- For `follow_words`, also connect your main prompt's text encoder to **main_text**. `follow_words` and `on_sound` need *MAGI-2 Home Sampler*.
+- These stop with a message, because the dials would be wrong or missing there: *Run Together*, *Shortcuts*, a clip computed in pieces, a
+  LoRA with `sound_when` after the picture, *MAGI-2 Home Attention* other than full with a mask, second prompt or time curve, and a negative
+  prompt with a mask, second prompt or fast time curve.
+- A stopped clip starts again from its first step while dials are on.
+- For a change of the whole scene at one moment (day to night), use the time curve method **blend**: with **fast** the night also showed
+  before the switch (1 seed, 384x224).
 
 ### What to expect
 
